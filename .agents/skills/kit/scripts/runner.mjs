@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { beginReview, gate, readTask, saveReview, snapshot, taskDir, updateTask } from './store.mjs';
-import { inspectCodex, runCodex } from './transport.mjs';
+import { inspectCodex, readChildTurn, runCodex } from './transport.mjs';
 
 const text = { type: 'string' };
 const list = (items) => ({ type: 'array', items });
@@ -182,9 +182,7 @@ function baseline(root, id, run) {
   return before;
 }
 
-function deliveryRecord(root, id, run, parsed, error) {
-  const after = snapshot(root);
-  const before = baseline(root, id, run);
+function deliveryRecord(root, id, run, parsed, error, before = baseline(root, id, run), after = snapshot(root)) {
   const afterFile = saveFile(root, id, run.id + '-' + randomUUID() + '.after.json', after);
   return {
     ...parsed,
@@ -206,37 +204,109 @@ function deliveryRecord(root, id, run, parsed, error) {
   };
 }
 
-export function reconcile(root, id) {
+function archiveRun(state, delivery, evidence) {
+  const run = state.run;
+  if (delivery) state.delivery = delivery;
+  if (run.action === 'review-plan') delete state.reviewTickets.plan;
+  (state.runs ??= []).push({ ...run, status: 'interrupted', delivery, recovery: evidence });
+  for (const q of state.questions.filter(q => q.runId === run.id && !q.answer)) q.closed = true;
+  state.run = null;
+}
+
+function savedResponse(root, id, run) {
+  if (run.rawFile !== run.id + '.raw.txt' || !run.rawHash) return null;
+  try {
+    const response = readFileSync(join(taskDir(root, id), run.rawFile), 'utf8');
+    if (createHash('sha256').update(response).digest('hex') === run.rawHash) return response;
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+  }
+  return null;
+}
+
+async function recover(root, id, deps, retry) {
   const state = readTask(root, id),
     run = state.run;
   if (!run || runIsLive(run)) throw Error('仅能核对已中断且已停止的运行');
-  let delivery;
-  if (run.action !== 'review-plan') {
-    const before = baseline(root, id, run);
-    if (run.threadId || snapshot(root).hash !== before.hash) {
-      delivery = deliveryRecord(root, id, run, null, run.error || '运行已中断，交付情况待核对');
+  if (run.action === 'review-plan') {
+    owned(root, id, run.id, s => archiveRun(s));
+    return { action: run.action, next: run.action, resumeReviewRunId: run.threadId ? run.id : null };
+  }
+  const before = baseline(root, id, run);
+  const unsent = run.dispatch === 'unsent' && !run.turnId && !run.rawFile;
+  let history = { status: 'unavailable' };
+  if (!unsent && run.threadId) {
+    try {
+      history = await (deps.readTurn ?? readChildTurn)({ cwd: root, threadId: run.threadId, turnId: run.turnId, signal: deps.signal });
+    } catch (error) {
+      deps.signal?.throwIfAborted();
+      history.error = error.message;
     }
   }
-  owned(root, id, run.id, (s) => {
-    if (delivery) s.delivery = delivery;
-    if (run.action === 'review-plan') delete s.reviewTickets.plan;
-    (s.runs ??= []).push({ ...s.run, status: 'interrupted', delivery });
-    for (const q of s.questions.filter((q) => q.runId === run.id && !q.answer)) q.closed = true;
-    s.run = null;
+  const after = snapshot(root);
+  const response = savedResponse(root, id, run);
+  const evidence = { dispatch: run.dispatch ?? 'unknown', threadStatus: history.status, turnId: history.turnId ?? run.turnId,
+    historyError: history.error, savedResponseVerified: response !== null, beforeHash: before.hash, currentHash: after.hash };
+  if (unsent && before.hash === after.hash) {
+    if (retry) {
+      const options = { skipReview: run.skipReview, ids: run.ids, focus: run.focus, reviewToken: run.reviewToken,
+        approvalMode: run.approvalMode };
+      const delivery = await launchStage(root, id, run.action, options, deps, { run, after, evidence });
+      return { action: run.action, next: 'review', retry: true, delivery, evidence };
+    }
+    owned(root, id, run.id, s => archiveRun(s, undefined, evidence));
+    return { action: run.action, next: run.action, evidence };
+  }
+  // A second app-server can reconstruct a still-running turn as interrupted.
+  // Keep the writer claim until completion, a verified reply, or explicit reconciliation.
+  const terminal = ['completed', 'failed'].includes(history.status);
+  if (history.status === 'inProgress' || (!unsent && !terminal && response === null && !deps.confirmedStopped)) {
+    return { action: run.action, next: 'inspect', evidence };
+  }
+  return owned(root, id, run.id, s => {
+    let parsed;
+    let error = run.error || '运行已中断，交付情况待核对';
+    const reportText = response ?? history.text;
+    if (reportText) {
+      if (response === null) s.run.rawFile = saveFile(root, id, run.id + '-' + randomUUID() + '.raw.txt', reportText);
+      if ((history.status === 'completed' || (!terminal && response !== null)) &&
+          run.model === run.actualModel && run.effort === run.actualEffort) {
+        try {
+          const candidate = JSON.parse(reportText);
+          completeReport(candidate, s);
+          parsed = candidate;
+          error = null;
+        } catch (err) { error = err.message; }
+      }
+    }
+    const delivery = deliveryRecord(root, id, s.run, parsed, error, before, after);
+    if (parsed) delivery.artifact = saveFile(root, id, run.id + '-' + randomUUID() + '.md', parsed.markdown);
+    archiveRun(s, delivery, evidence);
+    return { action: run.action, delivery, next: 'review', evidence };
   });
-  return {
-    action: run.action,
-    delivery,
-    next: delivery ? 'review' : run.action,
-    resumeReviewRunId: run.action === 'review-plan' && run.threadId ? run.id : null,
-  };
 }
 
-export async function execute(root, id, action, options = {}, deps = {}) {
+export function reconcile(root, id, deps = {}) {
+  return recover(root, id, deps, false);
+}
+
+export function resumeWrite(root, id, deps = {}) {
+  return recover(root, id, deps, true);
+}
+
+export function execute(root, id, action, options = {}, deps = {}) {
+  return launchStage(root, id, action, options, deps);
+}
+
+async function launchStage(root, id, action, options, deps, retry) {
   const writing = action !== 'review-plan';
   if (!['review-plan', 'implement', 'fix'].includes(action)) throw Error('未知执行阶段');
   const initial = readTask(root, id);
-  if (initial.run || initial.draft || initial.questions.some((q) => !q.answer && !q.closed))
+  if (retry && (initial.run?.id !== retry.run.id || initial.run.dispatch !== 'unsent' ||
+      runIsLive(initial.run) || initial.plan?.version !== retry.run.planVersion)) {
+    throw Error('中断的运行或计划已变化，请重新读取状态。');
+  }
+  if ((!retry && initial.run) || initial.draft || initial.questions.some((q) => !q.answer && !q.closed))
     throw Error('请先 $kit resume 处理进行中的阶段');
   if (!initial.plan) throw Error('请先 $kit plan');
   if (action === 'fix' && options.focus?.trim() && (!Array.isArray(options.ids) || !options.ids.length)) {
@@ -248,8 +318,10 @@ export async function execute(root, id, action, options = {}, deps = {}) {
   if (action === 'fix' && options.reviewToken !== undefined && options.reviewToken !== initial.resultReview?.token) {
     throw Error('成果审查已更新，请刷新并重新确认本次修复目标。');
   }
+  let captured = retry?.after;
+  const workspaceHash = () => (captured ??= snapshot(root)).hash;
   if (writing) {
-    const check = gate(root, id, action, options);
+    const check = gate(root, id, action, options, retry ? { ...initial, run: null } : initial, workspaceHash);
     if (!check.ok) throw Error(check.reason);
   }
   const catalog = await (deps.inspect ?? inspectCodex)({ cwd: root });
@@ -279,6 +351,7 @@ export async function execute(root, id, action, options = {}, deps = {}) {
     if (writing && s.revision !== initial.revision) {
       throw Error('执行前任务或审查已变化，请刷新当前审查并重新确认目标。');
     }
+    if (retry) archiveRun(s, undefined, retry.evidence);
     if (
       s.run ||
       s.draft ||
@@ -289,9 +362,9 @@ export async function execute(root, id, action, options = {}, deps = {}) {
       s.questions.some((q) => !q.answer && !q.closed)
     )
       throw Error('任务已变化，请读取状态后重试');
-    const check = writing ? gate(root, id, action, options) : { ok: true };
+    const check = writing ? gate(root, id, action, options, s, workspaceHash) : { ok: true };
     if (!check.ok) throw Error(check.reason);
-    const before = snapshot(root);
+    const before = captured ?? snapshot(root);
     if ((check.hash ?? ticket?.hash) !== before.hash) throw Error('开始运行前项目内容已变化');
     const beforeFile = saveFile(root, id, runId + '.before.json', before);
     s.model = { model: selected.id, effort, source: catalog.hostSettings ? 'session' : saved.source, hostThreadId };
@@ -311,6 +384,9 @@ export async function execute(root, id, action, options = {}, deps = {}) {
       ids: check.ids ?? [],
       reviewToken: action === 'fix' ? initial.resultReview.token : undefined,
       skipReview: options.skipReview === true,
+      approvalMode: options.approvalMode === 'auto' ? 'auto' : 'inherit',
+      dispatch: writing ? 'unsent' : undefined,
+      retryOf: retry?.run.id,
     };
     return s.run;
   });
@@ -323,8 +399,8 @@ export async function execute(root, id, action, options = {}, deps = {}) {
       effort,
       writing,
       threadId: resumeThread,
-      approvalMode: options.approvalMode === 'auto' ? 'auto' : 'inherit',
       prompt: promptFor(action, launch, { ...options, ids: run.ids }),
+      approvalMode: run.approvalMode,
       schema: writing ? deliverySchema : reviewSchema,
       signal: deps.signal,
       onThread: async (threadId, details) => {
@@ -341,11 +417,16 @@ export async function execute(root, id, action, options = {}, deps = {}) {
           throw Error('子线程启动时实际模型或思考强度与主会话不一致。');
         }
       },
+      onTurnSending: writing ? () => owned(root, id, runId, s => { s.run.dispatch = 'sending'; }) : undefined,
+      onTurnAcknowledged: writing ? turnId => owned(root, id, runId, s => {
+        Object.assign(s.run, { dispatch: 'acknowledged', turnId });
+      }) : undefined,
       onQuestions: (questions, signal) => ask(root, id, runId, action, questions, signal ?? deps.signal, notify),
     });
     const rawFile = saveFile(root, id, runId + '.raw.txt', result.text);
+    const rawHash = createHash('sha256').update(result.text).digest('hex');
     owned(root, id, runId, (s) => {
-      Object.assign(s.run, { rawFile, threadId: result.threadId, actualModel: result.model, actualEffort: result.effort });
+      Object.assign(s.run, { rawFile, rawHash, threadId: result.threadId, actualModel: result.model, actualEffort: result.effort });
     });
     if (result.model !== selected.id || result.effort !== effort) {
       throw Error('子线程实际模型或思考强度与主会话不一致，已保留原始报告。');

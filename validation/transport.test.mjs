@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { inspectCodex, runCodex } from '../.agents/skills/kit/scripts/transport.mjs';
+import { inspectCodex, readChildTurn, runCodex } from '../.agents/skills/kit/scripts/transport.mjs';
 
 const fixture = fileURLToPath(new URL('./fixtures/transport-server.mjs', import.meta.url));
 process.env.CODEX_THREAD_ID = 'kit-host-for-inspect';
@@ -18,6 +18,20 @@ async function setup(t, scenario) {
   return { messages, options: { cwd, command: [process.execPath, fixture, scenario, log],
     model: 'second', effort: 'high', prompt: 'Return the result.', writing: false, schema } };
 }
+
+test('an aliased workspace sends its physical root and can read its child history', async t => {
+  const { options, messages } = await setup(t, 'normal');
+  const links = await mkdtemp(path.join(tmpdir(), 'kit-alias-'));
+  t.after(() => rm(links, { recursive: true, force: true }));
+  const alias = path.join(links, 'project');
+  await symlink(options.cwd, alias, 'junction');
+  const result = await runCodex({ ...options, cwd: alias });
+  const request = (await messages()).find(m => m.method === 'thread/start').params;
+  assert.deepEqual(request.runtimeWorkspaceRoots, [await realpath(options.cwd)]);
+  assert.equal(request.cwd, request.runtimeWorkspaceRoots[0]);
+  const turn = await readChildTurn({ ...options, cwd: alias, threadId: result.threadId });
+  assert.equal(turn.status, 'completed');
+});
 
 test('inspection reads every catalog page and limits credential information to account type', async t => {
   const { options } = await setup(t, 'normal');
@@ -68,6 +82,37 @@ test('an approved native decision lets a workspace write stage finish', async t 
   const start = (await messages()).find(m=>m.method==='thread/start').params;
   assert.equal(start.sandbox, 'workspace-write');
   assert.equal(start.approvalsReviewer, 'auto_review');
+});
+
+test('dispatch journal distinguishes pre-send failure, lost response, and acknowledged turn', async t => {
+  for (const scenario of ['journal-failed', 'lost-ack', 'approved']) {
+    const { options, messages } = await setup(t, scenario);
+    const events = [];
+    const run = runCodex({ ...options, writing: true,
+      onThread: () => events.push('thread'),
+      onTurnSending: () => {
+        events.push('sending');
+        if (scenario === 'journal-failed') throw Error('journal failed');
+      },
+      onTurnAcknowledged: turnId => events.push(turnId),
+    });
+    if (scenario === 'approved') await run;
+    else await assert.rejects(run, scenario === 'lost-ack' ? /exited/ : /journal failed/);
+    assert.equal((await messages()).some(m => m.method === 'turn/start'), scenario !== 'journal-failed');
+    assert.deepEqual(events, scenario === 'approved' ? ['thread', 'sending', 'kit-turn'] : ['thread', 'sending']);
+  }
+});
+
+test('history recovery reads an identified child and never starts or resumes a turn', async t => {
+  const { options, messages } = await setup(t, 'normal');
+  assert.deepEqual(await readChildTurn({ ...options, threadId: 'kit-thread', turnId: 'kit-turn' }),
+    { turnId: 'kit-turn', status: 'completed', text: '{"ok":true}' });
+  const wire = await messages();
+  assert.deepEqual(wire.find(m => m.method === 'thread/read').params, { threadId: 'kit-thread', includeTurns: true });
+  assert.ok(!wire.some(m => ['thread/start', 'thread/resume', 'turn/start'].includes(m.method)));
+  await assert.rejects(readChildTurn({ ...options, threadId: 'kit-thread', turnId: 'different' }), /match/);
+  const foreign = await setup(t, 'foreign');
+  await assert.rejects(readChildTurn({ ...foreign.options, threadId: 'other-thread' }), /verify/);
 });
 
 test('a writing stage resumes the dedicated child and inherits approval settings', async t => {

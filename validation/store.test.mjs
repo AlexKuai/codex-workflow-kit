@@ -90,11 +90,45 @@ test('legacy task records and real thread bindings remain selectable and continu
   const key = createHash('sha256').update('old-session').digest('hex');
   fs.writeFileSync(path.join(root,'.codex-workflow','sessions',key + '.json'),JSON.stringify({id}));
   assert.equal(store.activeTask(root,'old-session'),id);
-  assert.deepEqual(store.taskSummaries(root),[{id,title:'Validate the form',stage:'plan'}]);
+  assert.deepEqual(store.taskSummaries(root), [{ id, title: 'Validate the form', stage: 'plan',
+    updatedAt: original.createdAt, current: false, nextStep: '继续规划' }]);
   const continued = store.continuePlan(root,id,'New context');
   assert.equal(continued.notes,'Existing research');
   assert.equal(continued.focus,'Existing draft focus');
   assert.deepEqual(continued.supplements,['New context']);
+});
+
+test('listing tasks uses state only and sorts timestamp ties by id', t => {
+  const { root, id } = workspace(t);
+  const other = store.createTask(root, 'Other task', 'other');
+  const ids = [id, other].sort();
+  for (const taskId of ids) {
+    const record = store.readTask(root, taskId);
+    record.createdAt = '2026-02-01T00:00:00.000Z';
+    delete record.updatedAt;
+    record.questions.push({ id: 'Q1', answer: null });
+    fs.writeFileSync(path.join(store.taskDir(root, taskId), 'state.json'), JSON.stringify(record));
+  }
+  const readDirectory = fs.readdirSync;
+  t.mock.method(fs, 'readdirSync', (directory, ...args) => {
+    assert.notEqual(path.resolve(directory), fs.realpathSync(root), 'list must not scan the project');
+    return readDirectory(directory, ...args);
+  });
+  const rows = store.taskSummaries(root, other);
+  assert.deepEqual(rows.map(row => row.id), ids);
+  assert.deepEqual(rows.filter(row => row.current).map(row => row.id), [other]);
+  assert.equal(rows[0].nextStep, '等待回答 1 个问题');
+});
+
+test('legacy result draft requires fresh browser evidence', t => {
+  const { root, id } = workspace(t);
+  store.savePlan(root, id, plan);
+  store.updateTask(root, id, s => { s.delivery = { id: 'delivery', planVersion: 1 }; });
+  const old = store.beginReview(root, id, 'result', { draft: true });
+  store.updateTask(root, id, s => { delete s.draft.evidenceVersion; });
+  assert.throws(() => store.saveReview(root, id, 'result', old, clear), /restart-review/);
+  const fresh = store.beginReview(root, id, 'result', { draft: true, refresh: true });
+  assert.equal(store.saveReview(root, id, 'result', fresh, clear).token, fresh.token);
 });
 
 test('concurrent identical creation requests publish and bind exactly one task', async t => {
@@ -152,7 +186,7 @@ test('plan continuation preserves full supplements, questions, previous plans an
   assert.deepEqual(store.taskSummary(store.readTask(root,id)),summary);
   assert.ok(summary.title.length && summary.title.length < requirement.length);
   assert.equal(summary.stage,'plan');
-  store.savePlan(root,id,{...plan,baseVersion:0});
+  store.savePlan(root,id,{...plan,baseVersion:0,taskId:id,draftRevision:store.readTask(root,id).draft.draftRevision});
   const second = 'Second addition';
   const reopened = store.continuePlan(root,id,second);
   assert.equal(reopened.phase,'plan');
@@ -203,7 +237,7 @@ test('a new planning task can be resumed immediately from its first published st
   const id = store.createTask(root, 'Initial plan', 'planning', { planning: true });
   const state = store.readTask(root, store.activeTask(root, 'planning'));
   assert.equal(state.id, id);
-  assert.deepEqual(state.draft, { phase: 'plan', baseVersion: 0, focus: 'Initial plan' });
+  assert.deepEqual(state.draft, { phase: 'plan', taskId: id, draftRevision: 0, baseVersion: 0, focus: 'Initial plan' });
   assert.equal(state.revision, 0);
 });
 
@@ -328,7 +362,7 @@ test('saving a draft consumes its questions, ticket and phase in the same state 
   });
   assert.throws(() => store.savePlan(root, id, { ...plan, baseVersion: 0 }));
   store.updateTask(root, id, s => { s.questions[0].answer = 'yes'; });
-  store.savePlan(root, id, { ...plan, baseVersion: 0 });
+  store.savePlan(root, id, { ...plan, baseVersion: 0, taskId: id, draftRevision: store.readTask(root, id).draft.draftRevision });
   assert.equal(store.readTask(root, id).draft, null);
   store.updateTask(root, id, s => { s.delivery = { id: 'run', planVersion: 1 }; });
   const ticket = store.beginReview(root, id, 'result', { draft: true, focus: 'forms' });
@@ -411,6 +445,22 @@ test('workflow directory links are refused and source links are inventoried with
   fs.symlinkSync(outside, dir, 'junction');
   assert.throws(() => store.updateTask(root, id, state => { state.model = 'test'; }));
   assert.deepEqual(fs.readdirSync(outside), ['private']);
+});
+
+test('state readers retry an unlinked inode but reject a multiply linked file', t => {
+  const { root, id } = workspace(t);
+  const file = path.join(store.taskDir(root, id), 'state.json');
+  const lstat = fs.lstatSync;
+  let hits = 0;
+  t.mock.method(fs, 'lstatSync', (name, options) => {
+    const stat = lstat(name, options);
+    if (name === file && ++hits === 1) stat.nlink = 0n;
+    return stat;
+  });
+  assert.equal(store.readTask(root, id).id, id);
+  assert.equal(hits, 2);
+  fs.linkSync(file, path.join(root, 'second-link'));
+  assert.throws(() => store.readTask(root, id), /Unsafe workflow file/);
 });
 
 test('independent writer processes serialize updates and failed updates roll back', async t => {

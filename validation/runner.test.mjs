@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { execute, requireSupportedEffort, reconcile } from '../.agents/skills/kit/scripts/runner.mjs';
+import { execute, requireSupportedEffort, reconcile, resumeWrite } from '../.agents/skills/kit/scripts/runner.mjs';
 import {
   createTask,
   readTask,
@@ -43,6 +43,8 @@ test('interrupted writes keep actual changes for review and cannot be replayed',
   const { root, id, inspect } = configuredTask(t);
   const transport = async (options) => {
     await options.onThread('writer', { model: 'm', effort: 'low' });
+    options.onTurnSending();
+    options.onTurnAcknowledged('partial-turn');
     writeFileSync(join(root, 'note.txt'), 'partial');
     throw Error('child exited');
   };
@@ -51,7 +53,9 @@ test('interrupted writes keep actual changes for review and cannot be replayed',
     /child exited/,
   );
   assert.equal(readTask(root, id).run.status, 'interrupted');
-  const recovered = reconcile(root, id);
+  const readTurn = async () => ({ turnId: 'partial-turn', status: 'interrupted' });
+  assert.equal((await resumeWrite(root, id, { readTurn })).next, 'inspect');
+  const recovered = await reconcile(root, id, { readTurn, confirmedStopped: true });
   assert.equal(recovered.delivery.changesDetected, true);
   assert.equal(recovered.next, 'review');
   await assert.rejects(
@@ -81,6 +85,157 @@ test('a worker reads exact answers from the persistent question journal', async 
   };
   await execute(root, id, 'review-plan', {}, { transport, inspect, notify });
   assert.equal(readTask(root, id).questions[0].answer, '中文');
+});
+
+const noteReport = {
+  outcome: 'completed', markdown: 'Wrote note', unfinished: [],
+  deliverables: [{ id: 'D1', status: 'completed', evidence: 'note.txt' }],
+  verification: [{ description: 'read note', status: 'passed', evidence: 'note.txt' }],
+};
+
+async function interruptedWrite(options) {
+  await options.onThread('child', { model: options.model, effort: options.effort });
+  throw Error('interrupted before turn/start');
+}
+
+async function writeNote(options) {
+  await options.onThread('retry-child', { model: options.model, effort: options.effort });
+  options.onTurnSending();
+  options.onTurnAcknowledged('retry-turn');
+  writeFileSync(join(options.cwd, 'note.txt'), 'note');
+  return { model: options.model, effort: options.effort, threadId: 'retry-child', text: JSON.stringify(noteReport) };
+}
+
+test('resume atomically replaces a verified unsent run and rechecks host settings and options', async t => {
+  const { root, id, inspect } = configuredTask(t);
+  await assert.rejects(execute(root, id, 'implement', { skipReview: true, approvalMode: 'auto', focus: 'note content' },
+    { inspect, transport: interruptedWrite }), /before turn/);
+  const interrupted = readTask(root, id).run;
+  assert.equal(interrupted.dispatch, 'unsent');
+  assert.equal(interrupted.threadId, 'child');
+  await assert.rejects(resumeWrite(root, id, { inspect: async () => ({ models: [] }) }));
+  assert.equal(readTask(root, id).run.id, interrupted.id);
+  const recovered = await resumeWrite(root, id, {
+    inspect, readTurn: () => assert.fail('unsent turn lookup'), transport(options) {
+      assert.equal(options.approvalMode, 'auto');
+      assert.match(options.prompt, /note content/);
+      return writeNote(options);
+    },
+  });
+  assert.equal(recovered.retry, true);
+  assert.equal(recovered.delivery.status, 'needs-review');
+  const { runs, run } = readTask(root, id);
+  assert.equal(run, null);
+  assert.equal(runs[0].id, interrupted.id);
+  assert.equal(runs[1].retryOf, interrupted.id);
+  assert.equal(runs[1].dispatch, 'acknowledged');
+  assert.equal(runs[1].turnId, 'retry-turn');
+});
+
+test('an unsent retry refuses baseline drift before and during launch', async t => {
+  const { root, id, inspect } = configuredTask(t);
+  await assert.rejects(execute(root, id, 'implement', { skipReview: true }, { inspect, transport: interruptedWrite }));
+  await assert.rejects(resumeWrite(root, id, { inspect: async () => {
+    writeFileSync(join(root, 'other.txt'), 'changed during inspection');
+    return inspect();
+  }, transport: () => assert.fail('wrote over a changed baseline') }), /Workspace changed/);
+  assert.equal(readTask(root, id).run.dispatch, 'unsent');
+  const recovered = await resumeWrite(root, id, { transport: () => assert.fail('replayed') });
+  assert.equal(recovered.delivery.changesDetected, true);
+  assert.equal(recovered.delivery.status, 'needs-inspection');
+});
+
+test('lost acknowledgements and legacy journals retain uncertainty until terminal evidence or operator inspection', async t => {
+  const { root, id, inspect } = configuredTask(t);
+  await assert.rejects(execute(root, id, 'implement', { skipReview: true }, { inspect, transport: async options => {
+    await options.onThread('child', { model: 'm', effort: 'low' });
+    options.onTurnSending();
+    throw Error('lost acknowledgement');
+  } }));
+  const runId = readTask(root, id).run.id;
+  for (const status of ['empty', 'unavailable', 'inProgress', 'interrupted']) {
+    const readTurn = async () => {
+      if (status === 'unavailable') throw Error('cannot access history');
+      return { status };
+    };
+    const result = await resumeWrite(root, id, { readTurn, transport: () => assert.fail('replayed ambiguous turn') });
+    assert.equal(result.next, 'inspect');
+    assert.equal(result.evidence.threadStatus, status);
+    assert.equal(readTask(root, id).run.id, runId);
+    if (status === 'inProgress') assert.equal((await reconcile(root, id, { readTurn, confirmedStopped: true })).next, 'inspect');
+  }
+  updateTask(root, id, state => { delete state.run.dispatch; delete state.run.threadId; });
+  assert.equal((await reconcile(root, id)).next, 'inspect');
+  assert.equal(readTask(root, id).run.id, runId);
+  assert.equal((await reconcile(root, id, { confirmedStopped: true })).delivery.status, 'needs-inspection');
+});
+
+for (const action of ['implement', 'fix']) {
+  test(action + ' never replays an uncertain or acknowledged turn on resume', async t => {
+    for (const acknowledged of [false, true]) {
+      const { root, id, inspect } = configuredTask(t);
+      if (action === 'fix') {
+        updateTask(root, id, s => { s.delivery = { id: 'prior', planVersion: 1 }; });
+        const ticket = beginReview(root, id, 'result');
+        saveReview(root, id, 'result', ticket, {
+          markdown: 'note.txt is missing',
+          findings: [{ id: 'R1', blocking: true, kind: 'defect', description: 'Missing note', evidence: 'note.txt' }],
+        });
+      }
+      const transport = async options => {
+        await options.onThread('child', { model: options.model, effort: options.effort });
+        options.onTurnSending();
+        if (acknowledged) options.onTurnAcknowledged('child-turn');
+        throw Error('stopped after dispatch');
+      };
+      await assert.rejects(execute(root, id, action, { skipReview: true }, { inspect, transport }), /after dispatch/);
+      const recovery = await resumeWrite(root, id, {
+        readTurn: async ({ turnId }) => {
+          assert.equal(turnId, acknowledged ? 'child-turn' : undefined);
+          return { status: 'inProgress', turnId: 'child-turn' };
+        },
+        transport: () => assert.fail('duplicate dispatch'),
+      });
+      assert.equal(recovery.next, 'inspect');
+      assert.equal(readTask(root, id).run.dispatch, acknowledged ? 'acknowledged' : 'sending');
+    }
+  });
+}
+
+test('resume recovers a completed report from history after a lost acknowledgement', async t => {
+  const { root, id, inspect } = configuredTask(t);
+  await assert.rejects(execute(root, id, 'implement', { skipReview: true }, { inspect, transport: async options => {
+    await options.onThread('child', { model: 'm', effort: 'low' });
+    options.onTurnSending();
+    throw Error('disconnected');
+  } }));
+  const readTurn = async ({ threadId, turnId }) => {
+    assert.equal(threadId, 'child');
+    assert.equal(turnId, undefined);
+    return { turnId: 'actual-turn', status: 'completed', text: JSON.stringify(noteReport) };
+  };
+  const result = await resumeWrite(root, id, { readTurn, transport: () => assert.fail('replayed finished turn') });
+  assert.equal(result.delivery.status, 'needs-review');
+  assert.equal(result.delivery.markdown, noteReport.markdown);
+  assert.equal(result.delivery.changesDetected, false);
+  assert.equal(readTask(root, id).runs.at(-1).recovery.turnId, 'actual-turn');
+});
+
+test('a hash-verified saved response establishes a stopped turn while history is offline', async t => {
+  const { root, id, inspect } = configuredTask(t);
+  const malformed = async options => {
+    await options.onThread('child', { model: 'm', effort: 'low' });
+    options.onTurnSending();
+    options.onTurnAcknowledged('turn');
+    return { threadId: 'child', model: 'm', effort: 'low', text: 'incomplete report' };
+  };
+  await assert.rejects(execute(root, id, 'implement', { skipReview: true }, { inspect, transport: malformed }));
+  const readTurn = async () => { throw Error('offline'); };
+  const recovered = await resumeWrite(root, id, { readTurn, transport: () => assert.fail('replayed') });
+  assert.equal(recovered.next, 'review');
+  assert.equal(recovered.evidence.savedResponseVerified, true);
+  assert.equal(recovered.delivery.status, 'needs-inspection');
+  assert.ok(recovered.delivery.rawFile);
 });
 
 test('child review, implementation, result review and targeted fix form a manual loop', async (t) => {
@@ -154,11 +309,17 @@ test('child review, implementation, result review and targeted fix form a manual
     status:'changes-requested',markdown:'Confirmed original issue',
     findings:[{id:'R1',kind:'defect',blocking:true,description:'wrong greeting',evidence:'hello.txt'}],
   });
-  await execute(root, id, 'fix', { ids: ['R1'], focus: 'Only repair wrong greeting',reviewToken:restored.token }, { inspect, transport });
+  await assert.rejects(execute(root, id, 'fix', { ids: ['R1'], focus: 'Only repair wrong greeting',reviewToken:restored.token },
+    { inspect, transport: interruptedWrite }), /before turn/);
+  await resumeWrite(root, id, { inspect, transport });
   assert.equal(calls.length, 3);
   assert.match(calls[2].prompt, /R1/);
   assert.match(calls[2].prompt, /Only repair wrong greeting/);
   assert.equal(readTask(root, id).delivery.outcome, 'completed');
+  const retried = readTask(root, id).runs.at(-1);
+  assert.equal(retried.action, 'fix');
+  assert.equal(retried.reviewToken, restored.token);
+  assert.deepEqual(retried.ids, ['R1']);
   await assert.rejects(execute(root, id, 'fix', {}, { inspect, transport }));
 });
 

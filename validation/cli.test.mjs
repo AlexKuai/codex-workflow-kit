@@ -67,7 +67,9 @@ for (const git of [false, true])
     };
     const task = cli('new', request);
     assert.equal(cli('$kit-new', request).creationReplay, true);
-    assert.equal(cli('plan', { focus: '输出 UTF-8' }).baseVersion, 0);
+    const supplemented = cli('plan', { focus: '输出 UTF-8' });
+    assert.equal(supplemented.baseVersion, 0);
+    assert.ok(supplemented.draftRevision > task.draft.draftRevision);
     assert.equal(cli('list')[0].title, request.title);
     assert.equal(cli('review-help').commands.length, 2);
     const [q] = cli('ask', { questions: [{ id: 'language', question: '语言？', options: ['中文', '英文'] }] });
@@ -81,15 +83,30 @@ for (const git of [false, true])
       acceptance: ['UTF-8 中文问候'],
       baseVersion: 0,
     };
-    cli('save-plan', plan);
+    const original = task.draft;
+    const latest = cli('resume').draft;
+    const credentials = (d) => ({ taskId: d.taskId, draftRevision: d.draftRevision, baseVersion: d.baseVersion });
+    assert.ok(latest.draftRevision > supplemented.draftRevision);
+    assert.throws(() => cli('save-plan', { ...plan, ...credentials(supplemented) }), /草稿/);
+    assert.throws(() => cli('save-plan', { ...plan, ...credentials(original) }), /草稿/);
+    const other = cli('new', { ...request, requestId: 'other', title: 'Other task' });
+    assert.throws(() => cli('save-plan', { ...plan, ...credentials(latest) }), /草稿/);
+    assert.equal(original.draftRevision, other.draft.draftRevision);
+    assert.throws(() => cli('save-plan', { ...plan, ...credentials(original) }), /草稿/);
+    const listed = cli('list');
+    assert.equal(listed[0].id, other.id);
+    assert.equal(listed[0].current, true);
+    assert.equal(cli('list', {}, 'two').some(row => row.current), false);
+    cli('use', { id: task.id });
+    cli('save-plan', { ...plan, ...credentials(latest) });
     assert.equal(cli('status').planVersion, 1);
     assert.equal(cli('help').task.hostSessionId, 'one');
     assert.equal(cli('help').task.taskId, task.id);
     assert.equal(cli('status', {}, 'two').task, null);
     cli('use', { id: task.id }, 'two');
     assert.equal(cli('status', {}, 'two').id, task.id);
-    cli('revise-plan', { focus: '补充编码' });
-    cli('save-plan', { ...plan, markdown: '生成 UTF-8 问候', baseVersion: 1 });
+    const revision = cli('revise-plan', { focus: '补充编码' });
+    cli('save-plan', { ...plan, markdown: '生成 UTF-8 问候', ...credentials(revision) });
     assert.equal(cli('status').planVersion, 2);
     assert.ok(existsSync(join(root, '.codex-workflow')));
 
@@ -102,6 +119,7 @@ for (const git of [false, true])
     assert.equal(draft.focus, '核实 UTF-8');
     assert.equal(draft.phase, 'review');
     const incomplete = {
+      ticket: draft.ticket,
       status: 'incomplete',
       markdown: '浏览器环境不可用',
       findings: [],
@@ -111,11 +129,16 @@ for (const git of [false, true])
     assert.throws(() => cli('save-review', { ...incomplete, status: 'passed' }));
     writeFileSync(join(root, 'hello.txt'), '你好');
     assert.throws(() => cli('save-review', incomplete), /Workspace changed/);
-    assert.notEqual(cli('restart-review').ticket.token, draft.ticket.token);
-    assert.equal(cli('save-review', incomplete).status, 'incomplete');
+    const fresh = cli('restart-review', {}, 'two');
+    assert.notEqual(fresh.ticket.token, draft.ticket.token);
+    assert.throws(() => cli('save-review', incomplete));
+    assert.equal(cli('resume').draft.ticket.token, fresh.ticket.token);
+    assert.equal(cli('save-review', { ...incomplete, ticket: fresh.ticket }).status, 'incomplete');
     assert.equal(cli('status').resultReview, 'incomplete');
     writeFileSync(join(root, 'hello.txt'), '再见');
-    assert.equal(cli('status').resultReview, 'stale');
+    const stale = cli('status');
+    assert.equal(stale.resultReview, 'stale');
+    assert.equal(stale.nextStep, '重新评审当前交付');
 
     // Partial upgrades must be diagnosed even when only a thin entry is missing.
     rmSync(join(skills, 'kit-unlock', 'SKILL.md'));
