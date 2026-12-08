@@ -1,0 +1,30 @@
+{
+  "version": "2.0.0",
+  "files": {
+    "kit/LICENSE": "28436626659250987e9654d4a9a9c1b47beb357392fe7975e973cf1b05eef855",
+    "kit/references/browser.md": "7133926b4a72676b2b8e8304508bf262ec589c2f9dae265d32dbbb2f2bfd9219",
+    "kit/references/protocol.md": "409ef3688a6aa157c0caf7463ee239678193b8708bc4b6929e22eebb0856d366",
+    "kit/scripts/commands.mjs": "f622538a482c12922e4a3bb536de4ac298b9bf8dcc957653e5a28b54ecd10b3d",
+    "kit/scripts/kit.mjs": "3d8e8fc5ff241ec6deefa20bca4a0f6ff62df7b77839da7bd0d991aec2b40879",
+    "kit/scripts/runner.mjs": "94dcac66813dc2ac1761c03b9b6827691b73631bb309ac4596a99a7e9e3623ab",
+    "kit/scripts/snapshot.mjs": "52abe7d93874772f87c15461b343d4bcd125922e02d8450609d337109f97c12b",
+    "kit/scripts/store.mjs": "aed6ebc62600e21648415bcaa2d23917f5e63113b86a4760198d02012e6958e8",
+    "kit/scripts/transport.mjs": "287c1cd352b4dcf101f611708782fc868d504d0eaeed046c11dab4929d22697a",
+    "kit/SKILL.md": "97b79288a41410bdf10afe8a711c6298e58ebd4ecb8f968aea7a2eaf3c6a169b",
+    "kit-new/SKILL.md": "a0c235a7ab5ae611386a85de2bcc1abc0ed13602e9784c6c70254206629a786f",
+    "kit-plan/SKILL.md": "00f402e6db3cb0355d24d55ca18676a60da915c0ba0dcedfee9fe4974789262d",
+    "kit-review-plan/SKILL.md": "71628f30806c1e969d77bc606df880e89c5e5fbceec70558978b98aad8d8f34d",
+    "kit-revise-plan/SKILL.md": "1134b1c583dfcf773338b75b27605d4352401294d0ad78dcaa6989d9b2a2f683",
+    "kit-implement/SKILL.md": "fd246cc0d2a2607ead9440041cf0f93b391efae661453789b579c8ce2f4865d6",
+    "kit-review-result/SKILL.md": "1cc83be69d0c80d0a51e8513b9e87f1d185581fd993e55c493f1595ebf627313",
+    "kit-fix/SKILL.md": "9dec4e2e42930f1b4115896797017994d112bd448ac8bb7a37c67bd2dd9b5be5",
+    "kit-status/SKILL.md": "97989150256cf7d04ca833678b4cb740186b7b0f77f4d1fbda996eadded592ef",
+    "kit-list/SKILL.md": "f927914d317bee7b10e3220897d48e69f8aab37d6a570538ec51fcdb4de29da9",
+    "kit-use/SKILL.md": "1d8b02f5c9a4af18950ddad6cd98dadac5d8a827a7a28b80253ae0646d5523a9",
+    "kit-resume/SKILL.md": "bd707a2f30e95cf5ed3e040da33f747cebceb9a12ab74f6b972cd910a3d1f577",
+    "kit-doctor/SKILL.md": "fdf244b02d1410c28b22e3c60d1ccc4156ec7259679776263b9a4290d7948ea7",
+    "kit-unlock/SKILL.md": "c1331ea80aa438807abc282f1e5624dd7b5ea0c569c583d3b64e6447ab7b28a1",
+    "kit-review-help/SKILL.md": "8d2905be54024ba65193553ae7331ae2189d664269599321587eb0e12e884f9c",
+    "kit-model/SKILL.md": "50fa29ac8b42a5036725bd515d4ed21cbafdce0b2bcc38701d7080508447ce29"
+  }
+}

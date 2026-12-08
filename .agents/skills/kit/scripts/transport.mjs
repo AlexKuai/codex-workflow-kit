@@ -1,0 +1,319 @@
+import { spawn, spawnSync } from 'node:child_process';
+import { accessSync, constants, existsSync, statSync } from 'node:fs';
+import path from 'node:path';
+import { createInterface } from 'node:readline';
+
+const clientName = 'codex-workflow-kit';
+const isWindows = process.platform === 'win32';
+const asError = reason => reason instanceof Error ? reason : new Error(String(reason));
+
+function nativeCommand() {
+  // Windows npm installations expose a .cmd shim. Run its JS entry point without cmd.exe.
+  for (const directory of (process.env.PATH ?? '').split(path.delimiter)) {
+    const folder = directory.replace(/^"|"$/g, '');
+    if (!path.isAbsolute(folder)) continue;
+    if (!isWindows) {
+      const executable = path.join(folder, 'codex');
+      try {
+        accessSync(executable, constants.X_OK);
+        if (statSync(executable).isFile()) return [executable];
+      } catch { /* continue the PATH search */ }
+      continue;
+    }
+    const native = path.join(folder, 'codex.exe');
+    if (existsSync(native)) return [native];
+    const npmEntry = path.join(folder, 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
+    if (existsSync(npmEntry)) return [process.execPath, npmEntry];
+  }
+  throw new Error('Codex CLI executable was not found on PATH.');
+}
+
+class AppServer {
+  constructor({ cwd, command = nativeCommand() }) {
+    this.nextId = 1;
+    this.pending = new Map();
+    this.lifetime = new AbortController();
+    this.stopped = new Promise(resolve => { this.resolveStop = resolve; });
+    this.child = spawn(command[0], [...command.slice(1), 'app-server'], {
+      cwd, env: { ...process.env, CODEX_KIT_CHILD: '1' }, stdio: ['pipe', 'pipe', 'pipe'],
+      detached: !isWindows, windowsHide: true, shell: false,
+    });
+    this.child.stderr.resume(); // Diagnostics may contain account or local configuration details.
+    this.child.stdin.on('error', error => this.stop(error));
+    this.child.on('error', error => this.stop(error));
+    this.exited = new Promise(resolve => {
+      this.child.once('error', resolve);
+      this.child.once('exit', (code, signal) => {
+        this.stop(new Error('Codex app-server exited (' + (signal ?? code) + ').'));
+        resolve();
+      });
+    });
+    this.lines = createInterface({ input: this.child.stdout, crlfDelay: Infinity });
+    this.lines.on('line', line => {
+      if (!line.trim() || this.failure) return;
+      try { this.dispatch(JSON.parse(line)); } catch (error) { this.stop(error); }
+    });
+  }
+
+  send(message) {
+    if (!this.child.stdin.destroyed && !this.child.stdin.writableEnded) {
+      this.child.stdin.write(JSON.stringify(message) + '\n');
+    }
+  }
+
+  stop(reason) {
+    if (this.failure) return;
+    this.failure = asError(reason);
+    this.lifetime.abort(this.failure);
+    for (const entry of this.pending.values()) entry.reject(this.failure);
+    this.pending.clear();
+    this.resolveStop(this.failure);
+  }
+
+  dispatch(message) {
+    const { id, method, params = {} } = message;
+    if (method && id !== undefined) {
+      Promise.resolve().then(() => {
+        if (!this.onRequest) throw new Error('Blocked unexpected app-server request: ' + method);
+        return this.onRequest(method, params);
+      }).then(result => this.send({ id, result }), error => {
+        this.send({ id, error: { code: -32000, message: asError(error).message } });
+        this.stop(error);
+      });
+    } else if (method) {
+      this.onEvent?.(method, params);
+    } else if (this.pending.has(id)) {
+      const entry = this.pending.get(id);
+      this.pending.delete(id);
+      if (message.error) entry.reject(new Error(entry.method + ': ' + (message.error.message || 'request failed')));
+      else entry.resolve(message.result);
+    }
+  }
+
+  request(method, params, timeoutMs = 60_000) {
+    if (this.failure) return Promise.reject(this.failure);
+    const id = this.nextId++;
+    let timer;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { method, resolve, reject });
+      timer = setTimeout(() => this.stop(new Error('Codex timed out waiting for ' + method)), timeoutMs);
+      this.send({ method, id, params });
+    }).finally(() => clearTimeout(timer));
+  }
+
+  async initialize() {
+    const result = await this.request('initialize', {
+      clientInfo: { name: clientName, title: 'Codex Workflow Kit', version: '1.0' },
+      capabilities: { experimentalApi: true, optOutNotificationMethods: [
+        'item/agentMessage/delta', 'item/reasoning/textDelta', 'item/commandExecution/outputDelta',
+      ] },
+    });
+    this.send({ method: 'initialized' });
+    return result;
+  }
+
+  async close() {
+    this.child.stdin.end();
+    // Some versions keep MCP descendants' pipes alive after the server exits.
+    const timer = setTimeout(() => {
+      const { pid, exitCode, signalCode } = this.child;
+      if (!pid || exitCode !== null || signalCode !== null) return;
+      if (isWindows) spawnSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: 2500 });
+      else try { process.kill(-pid, 'SIGKILL'); } catch { /* exited during shutdown */ }
+      this.child.kill('SIGKILL');
+    }, 1500);
+    try { await this.exited; } finally {
+      clearTimeout(timer);
+      this.lines.close();
+      for (const stream of this.child.stdio) stream?.destroy();
+    }
+  }
+}
+
+async function withServer(options, action) {
+  options.signal?.throwIfAborted();
+  const server = new AppServer(options);
+  const aborted = () => server.stop(options.signal.reason ?? new Error('Codex run aborted.'));
+  options.signal?.addEventListener('abort', aborted, { once: true });
+  const deadline = setTimeout(() => server.stop(new Error('Codex stage deadline exceeded.')), options.timeoutMs ?? 2 * 60 * 60_000);
+  try {
+    return await Promise.race([
+      server.initialize().then(info => action(server, info)),
+      server.stopped.then(error => { throw error; }),
+    ]);
+  } finally {
+    clearTimeout(deadline);
+    options.signal?.removeEventListener('abort', aborted);
+    if (server.failure && server.turn?.turnId) server.send({ id: server.nextId++, method: 'turn/interrupt', params: server.turn });
+    await server.close();
+  }
+}
+
+async function collectPages(server, method, params) {
+  const result = [];
+  const seen = new Set();
+  let cursor;
+  do {
+    const page = await server.request(method, { ...params, cursor });
+    result.push(...page.data);
+    cursor = page.nextCursor;
+    if (cursor && seen.has(cursor)) throw new Error(method + ' repeated a pagination cursor.');
+    seen.add(cursor);
+  } while (cursor);
+  return result;
+}
+
+export async function inspectCodex(options) {
+  const command = options.command ?? nativeCommand();
+  return withServer({ ...options, command }, async (server, info) => {
+    const { config } = await server.request('config/read', { cwd: options.cwd });
+    const hostId = process.env.CODEX_THREAD_ID;
+    const [catalog, account, host] = await Promise.all([
+      collectPages(server, 'model/list', { modelProvider: config.model_provider ?? undefined }),
+      server.request('account/read', { refreshToken: false }),
+      hostId && process.env.CODEX_KIT_CHILD !== '1'
+        ? server.request('thread/read', { threadId: hostId, includeTurns: false }).catch(() => null)
+        : null,
+    ]);
+    const models = catalog.map(item => ({
+      id: item.model || item.id, efforts: item.supportedReasoningEfforts.map(option => option.reasoningEffort),
+      defaultEffort: item.defaultReasoningEffort,
+    }));
+    const defaultModel = catalog.find(item => item.isDefault);
+    const model = config.model || defaultModel?.model || defaultModel?.id || null;
+    // Unloaded threads expose only the last persisted settings, which can predate this turn.
+    const thread = host?.thread;
+    const hostSettings = thread?.id === hostId && thread?.status?.type === 'active' &&
+      thread.originator !== clientName && thread.model && thread.reasoningEffort
+      ? { model: thread.model, effort: thread.reasoningEffort } : null;
+    const cli = info.userAgent?.split(' ')[0] ?? null;
+    return { model, effort: config.model_reasoning_effort || models.find(item => item.id === model)?.defaultEffort || null,
+      models, hostSettings, cli, cliPath: command[0] === process.execPath && command[1] ? command[1] : command[0],
+      cliVersion: cli?.split('/')[1] ?? null, accountType: account.account?.type ?? null,
+      requiresOpenaiAuth: account.requiresOpenaiAuth, playwrightConfigured: Boolean(config.mcp_servers?.playwright && config.mcp_servers.playwright.enabled !== false) };
+  });
+}
+
+function stageConfig(config, options) {
+  const isolated = {
+    'shell_environment_policy.set.CODEX_KIT_CHILD': '1',
+    'features.default_mode_request_user_input': true,
+    'features.multi_agent': false, 'features.multi_agent_v2': false,
+  };
+  if (options.effort) isolated.model_reasoning_effort = options.effort;
+  if (options.writing) {
+    isolated['sandbox_workspace_write.writable_roots'] = [];
+    return isolated;
+  }
+  // A filesystem sandbox alone does not constrain an MCP server or installed app.
+  for (const feature of ['plugins', 'apps', 'browser_use', 'computer_use', 'skill_mcp_dependency_install']) {
+    isolated['features.' + feature] = false;
+  }
+  for (const name of Object.keys(config.mcp_servers ?? {})) {
+    if (!/^[\w-]+$/.test(name)) throw new Error('Blocked: cannot isolate an MCP server with a nonstandard name.');
+    isolated['mcp_servers.' + name + '.enabled'] = false;
+  }
+  return isolated;
+}
+
+function samePath(left, right) {
+  if (!left || !right) return false;
+  return path.relative(path.resolve(left), path.resolve(right)) === '';
+}
+
+async function startThread(server, options) {
+  const { cwd, writing, model, threadId, approvalMode = 'inherit' } = options;
+  if (!['auto', 'inherit'].includes(approvalMode)) throw new Error('Unknown Codex approval mode.');
+  const { config } = await server.request('config/read', { cwd });
+  if (writing && config.sandbox_mode === 'read-only') throw new Error('Blocked by configured read-only sandbox.');
+  if (threadId) {
+    if ([process.env.CODEX_THREAD_ID, process.env.CODEX_SESSION_ID].includes(threadId)) throw new Error('Refusing to resume the host thread.');
+    const { thread } = await server.request('thread/read', { threadId, includeTurns: false });
+    if (thread.id !== threadId || thread.originator !== clientName || !samePath(thread.cwd, cwd)) {
+      throw new Error('Resume requires a dedicated Workflow Kit child thread from this workspace.');
+    }
+  }
+  const params = { cwd, runtimeWorkspaceRoots: [path.resolve(cwd)], sandbox: writing ? 'workspace-write' : 'read-only', model,
+    config: stageConfig(config, options), developerInstructions: 'Execute only the assigned Workflow Kit stage in this workspace. Never invoke Kit commands, launch another Codex, delegate to other agents, or change Kit state. Ask genuine questions via request_user_input. Report any unavailable required permission.' };
+  if (!writing) params.approvalPolicy = 'never';
+  else if (approvalMode === 'auto') params.approvalsReviewer = 'auto_review';
+  const started = threadId
+    ? await server.request('thread/resume', { ...params, threadId, excludeTurns: true })
+    : await server.request('thread/start', params);
+  const expectedSandbox = writing ? 'workspaceWrite' : 'readOnly';
+  if (started.sandbox?.type !== expectedSandbox || !samePath(started.cwd, cwd)) {
+    throw new Error('Blocked: Codex did not apply the requested workspace and ' + expectedSandbox + ' sandbox.');
+  }
+  // The platform's implicit temporary directories have separate flags. These lists
+  // identify explicit roots; no stage needs an additional persistent write scope.
+  const roots = [...(started.runtimeWorkspaceRoots ?? []), ...(started.sandbox.writableRoots ?? [])];
+  if (roots.some(root => !path.isAbsolute(root) || !samePath(root, cwd))) {
+    throw new Error('Blocked: Codex returned a workspace or writable root outside the requested project scope.');
+  }
+  if (!writing && started.approvalPolicy !== 'never') throw new Error('Blocked: read-only review could escalate outside its sandbox.');
+  if (writing && approvalMode === 'auto' && !['auto_review', 'guardian_subagent'].includes(started.approvalsReviewer)) {
+    throw new Error('Blocked: native automatic approval review was unavailable.');
+  }
+  if (!started.thread?.id || (threadId && started.thread.id !== threadId)) throw new Error('Codex returned an unexpected thread.');
+  if (model && started.model !== model) throw new Error('Codex could not select the requested model: ' + model);
+  if (options.effort && started.reasoningEffort !== options.effort) {
+    throw new Error('Codex selected reasoning effort ' + started.reasoningEffort + ' instead of ' + options.effort + '.');
+  }
+  if (!writing) {
+    const servers = await collectPages(server, 'mcpServerStatus/list', { threadId: started.thread.id, detail: 'toolsAndAuthOnly' });
+    const active = servers.filter(server => server.runtimeStatus !== 'disabled' || Object.keys(server.tools ?? {}).length);
+    if (active.length) throw new Error('Blocked: MCP servers remain active in read-only review: ' + active.map(s => s.name).join(', '));
+  }
+  return started;
+}
+
+export async function runCodex(options) {
+  if (process.env.CODEX_KIT_CHILD === '1') throw new Error('Recursive Kit invocation from a child stage is blocked.');
+  return withServer(options, async server => {
+    const started = await startThread(server, options);
+    const threadId = started.thread.id;
+    const details = { model: started.model, effort: started.reasoningEffort ?? options.effort,
+      approvalPolicy: started.approvalPolicy, approvalsReviewer: started.approvalsReviewer };
+    await options.onThread?.(threadId, details);
+    let text;
+    let complete;
+    const finished = new Promise(resolve => { complete = resolve; });
+    const early = [];
+    function event(method, p) {
+      if (p.threadId !== threadId) return;
+      const id = p.turnId ?? p.turn?.id;
+      if (!server.turn) {
+        if (['item/completed', 'item/autoApprovalReview/completed', 'turn/completed'].includes(method)) early.push([method, p]);
+        return;
+      }
+      if (id !== server.turn.turnId) return;
+      if (method === 'item/completed' && p.item?.type === 'agentMessage' && p.item.phase !== 'commentary') text = p.item.text;
+      if (method === 'item/autoApprovalReview/completed' && p.review?.status !== 'approved') {
+        server.stop(new Error('Blocked by automatic approval review: ' + (p.review?.rationale || p.review?.status || 'denied')));
+      }
+      if (method === 'turn/completed') complete(p.turn);
+    }
+    server.onEvent = event;
+    server.onRequest = async (method, p) => {
+      if (method === 'item/tool/requestUserInput' && p.threadId === threadId && options.onQuestions) {
+        const answers = await options.onQuestions(p.questions, server.lifetime.signal);
+        for (const q of p.questions) {
+          if (!Array.isArray(answers?.[q.id]?.answers) || !answers[q.id].answers.some(v => typeof v === 'string' && v.trim())) {
+            throw new Error('Blocked: missing user answer for ' + q.id);
+          }
+        }
+        return { answers };
+      }
+      throw new Error('Blocked: Codex requires host approval or interaction for ' + method + '.');
+    };
+    const { turn } = await server.request('turn/start', { threadId, effort: options.effort,
+      input: [{ type: 'text', text: options.prompt, text_elements: [] }], outputSchema: options.schema });
+    if (!turn?.id) throw new Error('Codex returned no active turn ID.');
+    server.turn = { threadId, turnId: turn.id };
+    for (const [method, params] of early) event(method, params);
+    const final = await finished;
+    if (final.status !== 'completed') throw new Error('Codex turn ' + final.status + ': ' + (final.error?.message || 'no result'));
+    if (typeof text !== 'string' || !text.trim()) throw new Error('Codex completed the turn without a final answer.');
+    return { text, threadId, model: details.model, effort: details.effort };
+  });
+}

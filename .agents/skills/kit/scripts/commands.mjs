@@ -1,0 +1,36 @@
+// This catalog drives terminal help, the README command table and the sibling
+// skills that Codex discovers. The sibling skills contain no workflow logic.
+export const commands = [
+  ['help', '', '显示本项目的命令、当前绑定任务和建议的下一步。'],
+  ['new', '<需求描述>', '根据完整需求命名并创建任务，绑定到当前会话，开始规划与问答。'],
+  ['plan', '[补充需求或讨论内容]', '继续当前任务的规划，保存补充需求或重新规划。'],
+  ['review-plan', '[关注点]', '由独立 Codex CLI 只读评审当前计划，解答待决问题后保存意见。'],
+  ['revise-plan', '[修改重点]', '由当前会话根据已保存的计划评审和修改重点修订计划。'],
+  ['implement', '', '授权独立 CLI 执行当前计划。缺少有效评审时可先评审或明确跳过本次评审。'],
+  ['review-result', '[关注点或验证要求]', '由当前会话评审实际成果，涉及网页时使用 Playwright MCP 验证指定场景。'],
+  [
+    'fix',
+    '[问题编号或修改重点]',
+    '由独立 CLI 修复当前成果评审中指定的问题。省略参数时修复全部已确认的范围内缺陷。',
+  ],
+  ['status', '', '查看主会话与任务绑定、阶段、实际模型、执行报告和待处理事项。'],
+  ['list', '', '列出本项目已有任务的名称、ID 和阶段。'],
+  ['use', '<任务ID>', '把选定的已有任务绑定到当前主会话。'],
+  ['resume', '', '接续当前任务的草稿、问答或中断记录，核对已经开始的写入。'],
+  ['doctor', '', '检查技能完整性、CLI 路径和版本、登录类型、模型、MCP、快照规则及 Git 状态。'],
+  ['unlock', '', '核实锁持有者已经退出后，清理当前任务遗留的锁。'],
+  ['review-help', '', '查看计划评审和成果评审的参数、分工及使用时机。'],
+  ['model', '', '查看或校准当前主会话的模型与推理强度，供独立 CLI 原样使用。'],
+].map(([name, args, description]) => ({
+  name,
+  command: name === 'help' ? '$kit' : '$kit-' + name,
+  args,
+  description,
+}));
+
+export function actionName(input = 'help') {
+  const name = input === '$kit' ? 'help' : input.replace(/^\$?kit-/, '');
+  if (name === 'review-result') return 'review';
+  if (name === 'unlock') return 'recover-lock';
+  return name;
+}

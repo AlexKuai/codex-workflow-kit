@@ -1,0 +1,88 @@
+# Codex 工作流 Kit
+
+在同一个 Codex 终端手动推进规划、计划评审、计划修订、实现、成果评审和修复。当前主会话负责规划、修订和成果评审，网页由主会话通过 Playwright MCP 验收。计划评审、实现和修复交给独立的 Codex CLI，两端使用相同的模型与推理强度。
+
+## 安装
+
+需要 Node.js 20+ 和已登录、支持 App Server 的 Codex CLI。Windows 实测 CLI 0.174.0。普通文件夹和 Git 项目都可使用。网页验收还需要主会话能调用 Playwright MCP。
+
+1. 将本包的 **`.agents/skills/` 合并复制** 到目标项目的同名目录，包括 `kit/` 以及全部 `kit-*/` 目录。升级时保留项目自己的其他技能和 `.codex-workflow/` 任务数据。
+2. 在目标项目根目录运行诊断并启动默认交互模式：
+
+   ```powershell
+   node .agents/skills/kit/scripts/kit.mjs doctor
+   codex --approve-for-me --enable default_mode_request_user_input
+   ```
+
+3. 在 Codex 对话中输入 `$kit-` 筛选各阶段技能，或用 `/skills` 查看。输入 `$kit` 查看完整帮助、当前任务和建议的下一步。自动审批受宿主环境和组织策略约束；产品决策优先用原生问题卡片，卡片不可用时提供编号文本选项。
+
+## 命令速查
+
+`<…>` 必填，`[…]` 选填。表中每个连字符入口也可写成 `$kit` 加空格与阶段名，例如 `$kit review-plan 重点检查数据库迁移`。旧写法 `$kit review` 等同于 `$kit-review-result`。
+
+<!-- kit-commands -->
+| 命令 | 用途 |
+| --- | --- |
+| `$kit` | 显示本项目的命令、当前绑定任务和建议的下一步。 |
+| `$kit-new <需求描述>` | 根据完整需求命名并创建任务，绑定到当前会话，开始规划与问答。 |
+| `$kit-plan [补充需求或讨论内容]` | 继续当前任务的规划，保存补充需求或重新规划。 |
+| `$kit-review-plan [关注点]` | 由独立 Codex CLI 只读评审当前计划，解答待决问题后保存意见。 |
+| `$kit-revise-plan [修改重点]` | 由当前会话根据已保存的计划评审和修改重点修订计划。 |
+| `$kit-implement` | 授权独立 CLI 执行当前计划。缺少有效评审时可先评审或明确跳过本次评审。 |
+| `$kit-review-result [关注点或验证要求]` | 由当前会话评审实际成果，涉及网页时使用 Playwright MCP 验证指定场景。 |
+| `$kit-fix [问题编号或修改重点]` | 由独立 CLI 修复当前成果评审中指定的问题。省略参数时修复全部已确认的范围内缺陷。 |
+| `$kit-status` | 查看主会话与任务绑定、阶段、实际模型、执行报告和待处理事项。 |
+| `$kit-list` | 列出本项目已有任务的名称、ID 和阶段。 |
+| `$kit-use <任务ID>` | 把选定的已有任务绑定到当前主会话。 |
+| `$kit-resume` | 接续当前任务的草稿、问答或中断记录，核对已经开始的写入。 |
+| `$kit-doctor` | 检查技能完整性、CLI 路径和版本、登录类型、模型、MCP、快照规则及 Git 状态。 |
+| `$kit-unlock` | 核实锁持有者已经退出后，清理当前任务遗留的锁。 |
+| `$kit-review-help` | 查看计划评审和成果评审的参数、分工及使用时机。 |
+| `$kit-model` | 查看或校准当前主会话的模型与推理强度，供独立 CLI 原样使用。 |
+<!-- end-kit-commands -->
+
+例如，在同一会话里依次使用以下命令。每行是一次独立的对话输入。
+
+```text
+$kit-new 为计数器增加键盘操作
+$kit-plan 保留已有鼠标操作
+$kit-review-plan 重点检查焦点和按键重复触发
+$kit-revise-plan 采纳评审中关于长按的意见
+$kit-implement
+$kit-review-result 用浏览器验证回车、单击和长按
+$kit-fix 优先修复键盘导航
+$kit-review-result 复测上一轮的键盘导航问题
+```
+
+用 `$kit-new` 可在同一会话创建第二个任务。用 `$kit-list` 查找名称和 ID，再用 `$kit-use <任务ID>` 切回。**从第一版升级时**，原先用于创建任务的 `$kit plan <需求>` 改写为 `$kit-new <需求>`。新版 `$kit plan` 和 `$kit-plan` 都在当前绑定任务上继续规划。已有任务和历史报告保留。
+
+升级会更新参与快照的技能文件。若 `$kit-status` 显示旧评审已过期，请在同一任务上重新评审当前版本。先前靠缺省标识建立绑定的任务仍可在 `$kit-list` 中找到，用 `$kit-use` 将其关联到实际主会话。
+
+## 关闭终端后继续
+
+在原项目根目录任选一条。以下第三条的占位符替换为主会话实际 ID。
+
+```powershell
+# 打开 Codex 原生会话选择器
+codex resume --approve-for-me --enable default_mode_request_user_input
+# 恢复当前目录最近一次交互会话
+codex resume --last --approve-for-me --enable default_mode_request_user_input
+# 精确恢复原主会话
+codex resume <Codex主会话ID> --approve-for-me --enable default_mode_request_user_input
+```
+
+已经在 Codex 内时输入 `/resume` 并选回原会话。恢复聊天后，输入 `$kit-status` 即可读取该主会话**最后绑定的任务**；`$kit-resume` 继续该任务的未答问题、草稿或中断记录。新开或 fork 的会话先用 `$kit-list`、`$kit-use <任务ID>` 接手。状态中分别列出主会话 ID、任务 ID 和子线程 ID。聊天历史、工作流阶段和当前项目文件各自保存。
+
+## 模型和执行记录
+
+运行子阶段前优先核实主会话当前生效的模型与推理强度。例如主会话是 `high`，独立 CLI 也使用 `high`。取不到实际会话设置时，Kit 提供配置候选供你确认一次；`/model` 临时切换后可通过 `$kit-model` 校准。新会话接手时重新核实可用基准。子 CLI 无法应用该组合时会说明原因。第一版的降档记录仅用于查看历史。
+
+项目的 `.codex-workflow/` 保存需求、问答、版本化计划、评审、执行报告及文件内容指纹。快照涵盖未提交、未跟踪和非 Git 文件，跳过项目根的工作流状态以及各级 `.git`、`node_modules`、`.venv`、`__pycache__`、`.playwright-mcp`。原始文件恢复依赖项目自己的备份。按项目约定决定运行数据是否纳入版本管理。
+
+## 验证与来源
+
+在本仓库运行 `node --test validation/*.test.mjs` 和 `node validation/manifest.mjs`。后者检查技能入口、README 命令表和文件完整性清单；维护者修改命令定义后可执行 `node validation/manifest.mjs --write` 重新生成。现场验收记录见 [validation](validation)。
+
+新版实测覆盖原生会话恢复、命令补全、独立 CLI 同强度执行和网页修复复测。[终端实测](validation/V2-TERMINAL-SMOKE.md) · [完整流程实测](validation/V2-WORKFLOW-SMOKE.md)
+
+设计参考 [chatgpt-claude-workflow-kit](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/tree/8cbd986c1688053bf4363002f72b998818430e97)。交付包附 [MIT 许可证](.agents/skills/kit/LICENSE)。[Codex 技能说明](https://developers.openai.com/codex/skills) · [Codex CLI 参考](https://developers.openai.com/codex/cli/reference)

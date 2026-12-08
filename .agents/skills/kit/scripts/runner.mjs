@@ -1,0 +1,377 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { beginReview, gate, readTask, saveReview, snapshot, taskDir, updateTask } from './store.mjs';
+import { inspectCodex, runCodex } from './transport.mjs';
+
+const text = { type: 'string' };
+const list = (items) => ({ type: 'array', items });
+const choice = (...values) => ({ type: 'string', enum: values });
+const record = (properties) => ({
+  type: 'object',
+  additionalProperties: false,
+  properties,
+  required: Object.keys(properties),
+});
+const finding = record({
+  id: text,
+  kind: choice('defect', 'suggestion', 'environment', 'test'),
+  blocking: { type: 'boolean' },
+  description: text,
+  evidence: text,
+});
+const reviewSchema = record({
+  status: choice('passed', 'changes-requested', 'blocked'),
+  markdown: text,
+  findings: list(finding),
+});
+const outcome = choice('completed', 'partial', 'blocked');
+const deliverySchema = record({
+  outcome,
+  markdown: text,
+  deliverables: list(record({ id: text, status: outcome, evidence: text })),
+  verification: list(
+    record({ description: text, status: choice('passed', 'failed', 'blocked', 'not-applicable'), evidence: text }),
+  ),
+  unfinished: list(text),
+});
+
+export function requireSupportedEffort(effort, supported) {
+  if (typeof effort !== 'string' || !effort || !supported?.includes(effort)) {
+    throw Error('模型目录未列出该思考强度，请通过 $kit model 核对。');
+  }
+  return effort;
+}
+
+function validateShape(value, schema, path = 'result') {
+  if (schema.type === 'array') {
+    if (!Array.isArray(value)) throw Error(path + ' 必须是数组');
+    value.forEach((item, index) => validateShape(item, schema.items, path + '[' + index + ']'));
+  } else if (schema.type === 'object') {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error(path + ' 必须是对象');
+    for (const key of Object.keys(schema.properties))
+      validateShape(value[key], schema.properties[key], path + '.' + key);
+  } else if (
+    typeof value !== schema.type ||
+    (schema.enum && !schema.enum.includes(value)) ||
+    (typeof value === 'string' && !value.trim())
+  ) {
+    throw Error('无效字段 ' + path);
+  }
+}
+
+function promptFor(action, state, options) {
+  const instructions = {
+    'review-plan':
+      '在只读沙箱中独立评审计划。对照源码、原始需求、范围、验收项及已答决策。逐条提供证据，标出阻塞问题。不要修改项目。',
+    implement: '执行获准的当前计划，只修改约定范围内的交付物，实际运行适当测试，并逐项报告证据。',
+    fix: '先在当前成果中核实指定问题，只修复本轮选中的范围内问题，重跑相关检查。对所有计划交付项报告当前状态。',
+  };
+  const payload = {
+    requirement: state.requirement,
+    supplements: state.supplements?.length ? state.supplements : undefined,
+    plan: state.plan,
+    decisions: state.questions.filter((q) => q.answer),
+    focus: options.focus || undefined,
+    planReview: state.planReview || undefined,
+  };
+  if (action === 'fix') {
+    payload.previousDelivery = state.delivery;
+    payload.selectedFindings = state.resultReview.findings.filter((f) => options.ids.includes(f.id));
+  }
+  return [
+    instructions[action],
+    '你是独立执行者。使用当前工作目录；工作流元数据由主终端保存。不要调用 $kit、修改技能或写 .codex-workflow。按输出 schema 用中文回复。若需用户做决定，优先调用 request_user_input；不可用则报告 blocked 并写出具体问题。',
+    action === 'review-plan'
+      ? '每个发现写明依据和具体影响。'
+      : 'unfinished 仅记录本次子 CLI 尚未完成的职责。后续主会话独立评审和 MCP 验收不属于本轮未完成项。completed 时 unfinished 必须为空，并至少报告一项有证据的检查；partial 或 blocked 需列明原因。',
+    JSON.stringify(payload),
+  ].join('\n\n');
+}
+
+function saveFile(root, id, filename, value) {
+  writeFileSync(
+    join(taskDir(root, id), filename),
+    typeof value === 'string' ? value : JSON.stringify(value, null, 2),
+    { flag: 'wx' },
+  );
+  return filename;
+}
+
+function owned(root, id, runId, fn) {
+  return updateTask(root, id, (s) => {
+    if (s.run?.id !== runId) throw Error('当前执行已结束或被接管');
+    return fn(s);
+  });
+}
+
+function alive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === 'EPERM';
+  }
+}
+
+export function runIsLive(run) {
+  return !!run && ['running', 'waiting'].includes(run.status) && alive(run.pid);
+}
+
+export function addQuestions(state, phase, questions, runId = null) {
+  if (!Array.isArray(questions) || !questions.length) throw Error('questions 不能为空');
+  const seen = new Set();
+  return questions.map((q) => {
+    const prompt = q.question ?? q.prompt;
+    if (typeof q.id !== 'string' || !q.id || seen.has(q.id) || typeof prompt !== 'string' || !prompt.trim())
+      throw Error('问题必须有唯一 id 和正文');
+    seen.add(q.id);
+    const entry = { id: randomUUID(), key: q.id, phase, runId, prompt, options: q.options ?? [], answer: null };
+    state.questions.push(entry);
+    return entry;
+  });
+}
+
+async function ask(root, id, runId, phase, questions, signal, notify) {
+  const entries = owned(root, id, runId, (s) => {
+    s.run.status = 'waiting';
+    return addQuestions(s, phase, questions, runId);
+  });
+  notify({ event: 'questions', questions: entries });
+  for (;;) {
+    signal?.throwIfAborted();
+    const state = readTask(root, id);
+    if (state.run?.id !== runId || !['waiting', 'running'].includes(state.run.status))
+      throw Error('子任务已结束或失去控制权');
+    const answers = entries.map((e) => state.questions.find((q) => q.id === e.id));
+    if (answers.every((q) => q?.answer)) {
+      owned(root, id, runId, (s) => {
+        s.run.status = 'running';
+      });
+      return Object.fromEntries(answers.map((q) => [q.key, { answers: [q.answer] }]));
+    }
+    await delay(500, undefined, { signal });
+  }
+}
+
+function completeReport(parsed, state) {
+  validateShape(parsed, deliverySchema);
+  const expected = state.plan.deliverables.map((x) => x.id).sort();
+  const actual = parsed.deliverables.map((x) => x.id).sort();
+  if (JSON.stringify(expected) !== JSON.stringify(actual)) throw Error('执行报告未逐项覆盖计划交付物');
+  if (
+    parsed.outcome === 'completed' &&
+    (parsed.unfinished.length ||
+      !parsed.verification.length ||
+      parsed.deliverables.some((d) => d.status !== 'completed') ||
+      parsed.verification.some((v) => ['failed', 'blocked'].includes(v.status)))
+  )
+    throw Error('执行报告的完成状态与验证证据矛盾');
+  if (parsed.outcome !== 'completed' && !parsed.unfinished.length) throw Error('执行报告缺少未完成原因');
+}
+
+function baseline(root, id, run) {
+  if (!/^[0-9a-f-]{36}$/.test(run.id) || run.beforeFile !== run.id + '.before.json')
+    throw Error('执行前快照引用无效');
+  const before = JSON.parse(readFileSync(join(taskDir(root, id), run.beforeFile), 'utf8'));
+  const computed = createHash('sha256').update(JSON.stringify(before.entries)).digest('hex');
+  if (computed !== before.hash || (run.beforeHash && before.hash !== run.beforeHash))
+    throw Error('执行前快照内容发生变化');
+  return before;
+}
+
+function deliveryRecord(root, id, run, parsed, error) {
+  const after = snapshot(root);
+  const before = baseline(root, id, run);
+  const afterFile = saveFile(root, id, run.id + '-' + randomUUID() + '.after.json', after);
+  return {
+    ...parsed,
+    id: run.id,
+    action: run.action,
+    planVersion: run.planVersion,
+    threadId: run.threadId,
+    model: run.model,
+    effort: run.effort,
+    beforeHash: before.hash,
+    afterHash: after.hash,
+    beforeFile: run.beforeFile,
+    afterFile,
+    changesDetected: before.hash !== after.hash,
+    outcome: parsed?.outcome ?? 'blocked',
+    error: error || null,
+    rawFile: run.rawFile ?? null,
+    status: error ? 'needs-inspection' : 'needs-review',
+  };
+}
+
+export function reconcile(root, id) {
+  const state = readTask(root, id),
+    run = state.run;
+  if (!run || runIsLive(run)) throw Error('仅能核对已中断且已停止的运行');
+  let delivery;
+  if (run.action !== 'review-plan') {
+    const before = baseline(root, id, run);
+    if (run.threadId || snapshot(root).hash !== before.hash) {
+      delivery = deliveryRecord(root, id, run, null, run.error || '运行已中断，交付情况待核对');
+    }
+  }
+  owned(root, id, run.id, (s) => {
+    if (delivery) s.delivery = delivery;
+    if (run.action === 'review-plan') delete s.reviewTickets.plan;
+    (s.runs ??= []).push({ ...s.run, status: 'interrupted', delivery });
+    for (const q of s.questions.filter((q) => q.runId === run.id && !q.answer)) q.closed = true;
+    s.run = null;
+  });
+  return {
+    action: run.action,
+    delivery,
+    next: delivery ? 'review' : run.action,
+    resumeReviewRunId: run.action === 'review-plan' && run.threadId ? run.id : null,
+  };
+}
+
+export async function execute(root, id, action, options = {}, deps = {}) {
+  const writing = action !== 'review-plan';
+  if (!['review-plan', 'implement', 'fix'].includes(action)) throw Error('未知执行阶段');
+  const initial = readTask(root, id);
+  if (initial.run || initial.draft || initial.questions.some((q) => !q.answer && !q.closed))
+    throw Error('请先 $kit resume 处理进行中的阶段');
+  if (!initial.plan) throw Error('请先 $kit plan');
+  if (action === 'fix' && options.focus?.trim() && (!Array.isArray(options.ids) || !options.ids.length)) {
+    throw Error('请先把修复重点对应到本次成果审查的缺陷 ID；有歧义时向用户澄清。');
+  }
+  if (action === 'fix' && options.focus?.trim() && !options.reviewToken) {
+    throw Error('解析修复重点时请传入所依据的成果审查 reviewToken。');
+  }
+  if (action === 'fix' && options.reviewToken !== undefined && options.reviewToken !== initial.resultReview?.token) {
+    throw Error('成果审查已更新，请刷新并重新确认本次修复目标。');
+  }
+  if (writing) {
+    const check = gate(root, id, action, options);
+    if (!check.ok) throw Error(check.reason);
+  }
+  const catalog = await (deps.inspect ?? inspectCodex)({ cwd: root });
+  const hostThreadId = process.env.CODEX_THREAD_ID;
+  const saved = initial.model;
+  const confirmedHere = hostThreadId && saved?.hostThreadId === hostThreadId && ['confirmed', 'session'].includes(saved.source);
+  const settings = catalog.hostSettings ?? (confirmedHere ? saved : null);
+  if (!settings) throw Error('请先用 $kit model 核实当前主会话的模型和思考强度。');
+  const selected = catalog.models.find((m) => m.id === settings.model);
+  if (!selected) throw Error('子 CLI 无法使用主会话模型 ' + settings.model + '，请核对登录和 $kit model');
+  const effort = requireSupportedEffort(settings.effort, selected.efforts);
+  let resumeThread;
+  if (options.resumeReviewRunId) {
+    const previous = initial.runs?.find(
+      (r) =>
+        r.id === options.resumeReviewRunId && r.status === 'interrupted' && r.planVersion === initial.plan.version,
+    );
+    if (action !== 'review-plan' || previous?.action !== 'review-plan' || !previous.threadId)
+      throw Error('未找到与当前计划匹配的中断评审');
+    resumeThread = previous.threadId;
+  }
+  const ticket = writing ? null : beginReview(root, id, 'plan');
+  const launch = readTask(root, id);
+  const runId = randomUUID(),
+    startedAt = new Date().toISOString();
+  const run = updateTask(root, id, (s) => {
+    if (writing && s.revision !== initial.revision) {
+      throw Error('执行前任务或审查已变化，请刷新当前审查并重新确认目标。');
+    }
+    if (
+      s.run ||
+      s.draft ||
+      s.plan.version !== initial.plan.version ||
+      JSON.stringify(s.model) !== JSON.stringify(initial.model) ||
+      s.revision !== launch.revision ||
+      (!writing && s.reviewTickets.plan?.token !== ticket.token) ||
+      s.questions.some((q) => !q.answer && !q.closed)
+    )
+      throw Error('任务已变化，请读取状态后重试');
+    const check = writing ? gate(root, id, action, options) : { ok: true };
+    if (!check.ok) throw Error(check.reason);
+    const before = snapshot(root);
+    if ((check.hash ?? ticket?.hash) !== before.hash) throw Error('开始运行前项目内容已变化');
+    const beforeFile = saveFile(root, id, runId + '.before.json', before);
+    s.model = { model: selected.id, effort, source: catalog.hostSettings ? 'session' : saved.source, hostThreadId };
+    s.run = {
+      id: runId,
+      action,
+      status: 'running',
+      pid: process.pid,
+      startedAt,
+      model: selected.id,
+      effort,
+      planVersion: s.plan.version,
+      hostThreadId,
+      focus: options.focus || undefined,
+      beforeHash: before.hash,
+      beforeFile,
+      ids: check.ids ?? [],
+      reviewToken: action === 'fix' ? initial.resultReview.token : undefined,
+      skipReview: options.skipReview === true,
+    };
+    return s.run;
+  });
+  const notify = deps.notify ?? (() => {});
+  try {
+    notify({ event: 'started', run });
+    const result = await (deps.transport ?? runCodex)({
+      cwd: root,
+      model: selected.id,
+      effort,
+      writing,
+      threadId: resumeThread,
+      approvalMode: options.approvalMode === 'auto' ? 'auto' : 'inherit',
+      prompt: promptFor(action, launch, { ...options, ids: run.ids }),
+      schema: writing ? deliverySchema : reviewSchema,
+      signal: deps.signal,
+      onThread: async (threadId, details) => {
+        owned(root, id, runId, (s) =>
+          Object.assign(s.run, {
+            threadId,
+            actualModel: details?.model,
+            actualEffort: details?.effort,
+            approvalPolicy: details?.approvalPolicy,
+            approvalsReviewer: details?.approvalsReviewer,
+          }),
+        );
+        if (details?.model !== selected.id || details?.effort !== effort) {
+          throw Error('子线程启动时实际模型或思考强度与主会话不一致。');
+        }
+      },
+      onQuestions: (questions, signal) => ask(root, id, runId, action, questions, signal ?? deps.signal, notify),
+    });
+    const rawFile = saveFile(root, id, runId + '.raw.txt', result.text);
+    owned(root, id, runId, (s) => {
+      Object.assign(s.run, { rawFile, threadId: result.threadId, actualModel: result.model, actualEffort: result.effort });
+    });
+    if (result.model !== selected.id || result.effort !== effort) {
+      throw Error('子线程实际模型或思考强度与主会话不一致，已保留原始报告。');
+    }
+    const current = readTask(root, id),
+      parsed = JSON.parse(result.text);
+    let report;
+    if (writing) {
+      completeReport(parsed, current);
+      report = deliveryRecord(root, id, current.run, parsed);
+      report.artifact = saveFile(root, id, runId + '.md', parsed.markdown);
+    } else {
+      validateShape(parsed, reviewSchema);
+      report = saveReview(root, id, 'plan', ticket, parsed);
+    }
+    owned(root, id, runId, (s) => {
+      if (writing) s.delivery = report;
+      (s.runs ??= []).push({ ...s.run, status: 'completed', delivery: writing ? report : undefined });
+      s.run = null;
+    });
+    return report;
+  } catch (e) {
+    owned(root, id, runId, (s) => {
+      s.run.status = 'interrupted';
+      s.run.error = e.message;
+    });
+    throw Error(e.message + '；请用 $kit resume 核对本次运行。', { cause: e });
+  }
+}
