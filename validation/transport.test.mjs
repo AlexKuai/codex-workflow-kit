@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { inspectCodex, runCodex } from '../.agents/skills/kit/scripts/transport.mjs';
+import { inspectCodex, readChildTurn, runCodex } from '../.agents/skills/kit/scripts/transport.mjs';
 
 const fixture = fileURLToPath(new URL('./fixtures/transport-server.mjs', import.meta.url));
 process.env.CODEX_THREAD_ID = 'kit-host-for-inspect';
@@ -68,6 +68,37 @@ test('an approved native decision lets a workspace write stage finish', async t 
   const start = (await messages()).find(m=>m.method==='thread/start').params;
   assert.equal(start.sandbox, 'workspace-write');
   assert.equal(start.approvalsReviewer, 'auto_review');
+});
+
+test('dispatch journal distinguishes pre-send failure, lost response, and acknowledged turn', async t => {
+  for (const scenario of ['journal-failed', 'lost-ack', 'approved']) {
+    const { options, messages } = await setup(t, scenario);
+    const events = [];
+    const run = runCodex({ ...options, writing: true,
+      onThread: () => events.push('thread'),
+      onTurnSending: () => {
+        events.push('sending');
+        if (scenario === 'journal-failed') throw Error('journal failed');
+      },
+      onTurnAcknowledged: turnId => events.push(turnId),
+    });
+    if (scenario === 'approved') await run;
+    else await assert.rejects(run, scenario === 'lost-ack' ? /exited/ : /journal failed/);
+    assert.equal((await messages()).some(m => m.method === 'turn/start'), scenario !== 'journal-failed');
+    assert.deepEqual(events, scenario === 'approved' ? ['thread', 'sending', 'kit-turn'] : ['thread', 'sending']);
+  }
+});
+
+test('history recovery reads an identified child and never starts or resumes a turn', async t => {
+  const { options, messages } = await setup(t, 'normal');
+  assert.deepEqual(await readChildTurn({ ...options, threadId: 'kit-thread', turnId: 'kit-turn' }),
+    { turnId: 'kit-turn', status: 'completed', text: '{"ok":true}' });
+  const wire = await messages();
+  assert.deepEqual(wire.find(m => m.method === 'thread/read').params, { threadId: 'kit-thread', includeTurns: true });
+  assert.ok(!wire.some(m => ['thread/start', 'thread/resume', 'turn/start'].includes(m.method)));
+  await assert.rejects(readChildTurn({ ...options, threadId: 'kit-thread', turnId: 'different' }), /match/);
+  const foreign = await setup(t, 'foreign');
+  await assert.rejects(readChildTurn({ ...foreign.options, threadId: 'other-thread' }), /verify/);
 });
 
 test('a writing stage resumes the dedicated child and inherits approval settings', async t => {

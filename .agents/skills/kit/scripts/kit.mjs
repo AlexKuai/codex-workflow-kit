@@ -139,6 +139,19 @@ function resultReport(report) {
   return report;
 }
 
+async function withRunEvents(start) {
+  const controller = new AbortController();
+  const stop = () => controller.abort(Error('收到中断信号'));
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
+  try {
+    return await start({ signal: controller.signal, notify: event => process.stderr.write(JSON.stringify(event) + '\n') });
+  } finally {
+    process.removeListener('SIGINT', stop);
+    process.removeListener('SIGTERM', stop);
+  }
+}
+
 async function main() {
   const argv = process.argv.slice(2);
   if (argv[0] === '$kit' && argv.length > 1 && !argv[1].startsWith('--')) argv.shift();
@@ -156,7 +169,7 @@ async function main() {
   const p = readInput(args);
   if (action === 'review-help')
     return { commands: commands.filter((c) => ['review-plan', 'review-result'].includes(c.name)) };
-  if (action === 'list') return store.taskSummaries(root);
+  if (action === 'list') return store.taskSummaries(root, store.activeTask(root));
   if (action === 'use') {
     const selected = p.id ?? p.focus?.trim();
     if (!selected) fail('用法：$kit-use <任务ID>。用 $kit-list 查看已有任务。');
@@ -190,7 +203,7 @@ async function main() {
     fail('当前主会话未绑定任务，请使用 $kit-new <需求描述> 或 $kit-use <任务ID>');
   }
   if (action === 'plan') return store.continuePlan(root, id, p.focus ?? p.requirement ?? '');
-  const state = store.readTask(root, id);
+  let state = store.readTask(root, id);
   const update = (fn) => store.updateTask(root, id, fn);
   if (action === 'recover-lock') return store.recoverStateLock(root, id);
   const unanswered = state.questions.filter((q) => !q.answer && !q.closed);
@@ -207,8 +220,10 @@ async function main() {
       if (!currentHash) return 'unverified';
       return currentHash === review.hash ? review.status : 'stale';
     };
+    const planReview = verdict(state.planReview);
+    const resultReview = verdict(state.resultReview);
     return {
-      ...store.taskSummary(state),
+      ...store.taskSummary(state, id, { planReview, resultReview, implementation, repair, live: runner.runIsLive(state.run) }),
       taskId: id,
       hostSessionId: store.sessionId(),
       childThreadId: state.run ? (state.run.threadId ?? null) : (lastRun?.threadId ?? null),
@@ -225,8 +240,8 @@ async function main() {
             hostThreadId: state.model.hostThreadId ?? null,
           }
         : null,
-      planReview: verdict(state.planReview),
-      resultReview: verdict(state.resultReview),
+      planReview,
+      resultReview,
       latestRun: lastRun
         ? {
             action: lastRun.action,
@@ -240,7 +255,7 @@ async function main() {
       delivery: state.delivery?.outcome,
       run: state.run ? { ...state.run, live: runner.runIsLive(state.run) } : null,
       draft: state.draft ?? null,
-      pending: unanswered,
+      pending: state.questions.filter(q => !q.answer && !q.closed),
       lastDecision: state.questions.filter((q) => !q.closed && !q.runId).at(-1),
       implementation,
       repair,
@@ -260,19 +275,27 @@ async function main() {
       next = ['blocked', 'changes-requested'].includes(task.planReview) ? '$kit-revise-plan' : '$kit-review-plan';
     return { commands, task, next };
   }
+  if (action === 'resume' && ['implement', 'fix'].includes(state.run?.action) && !runner.runIsLive(state.run)) {
+    const recovery = await withRunEvents(deps => runner.resumeWrite(root, id, deps));
+    state = store.readTask(root, id);
+    return { ...summary(), recovery };
+  }
   if (action === 'status' || action === 'resume') return summary();
   if (action === 'context') return { id, taskDir: store.taskDir(root, id), state };
-  if (action === 'reconcile') return runner.reconcile(root, id);
+  if (action === 'reconcile') return runner.reconcile(root, id, { confirmedStopped: p.confirmedStopped === true });
   if (action === 'answer') {
     if (!Array.isArray(p.answers) || !p.answers.length) fail('需要答案');
     return update((s) => {
+      let changed = false;
       for (const a of p.answers) {
         const q = s.questions.find((item) => item.id === a.id && !item.closed);
         if (!q || typeof a.answer !== 'string' || !a.answer.trim() || (q.answer && q.answer !== a.answer))
           fail('答案缺失、冲突或问题已关闭');
+        if (q.answer !== a.answer.trim()) changed = true;
         q.answer = a.answer.trim();
       }
-      return { pending: s.questions.filter((q) => !q.answer && !q.closed) };
+      if (changed && ['plan', 'revise-plan'].includes(s.draft?.phase)) s.draft.draftRevision = s.revision + 1;
+      return { pending: s.questions.filter((q) => !q.answer && !q.closed), draft: s.draft };
     });
   }
   if (action === 'ask')
@@ -282,7 +305,8 @@ async function main() {
       return runner.addQuestions(s, s.draft?.phase ?? p.phase, p.questions);
     });
   if (action === 'model') {
-    if (state.run) fail('当前运行结束后才能更换模型');
+    const lockedModel = run => run && (run.dispatch !== 'unsent' || runner.runIsLive(run));
+    if (lockedModel(state.run)) fail('当前运行结束后才能更换模型');
     const { inspectCodex } = await import('./transport.mjs');
     const info = await inspectCodex({ cwd: root });
     if (!p.model && !p.effort)
@@ -303,7 +327,7 @@ async function main() {
     const supported = info.models.find((m) => m.id === p.model)?.efforts ?? [];
     runner.requireSupportedEffort(p.effort, supported);
     return update((s) => {
-      if (s.run) fail('当前运行结束后才能更换模型');
+      if (lockedModel(s.run)) fail('当前运行结束后才能更换模型');
       return (s.model = { model: p.model, effort: p.effort, hostThreadId: store.sessionId(), source: p.source });
     });
   }
@@ -311,12 +335,11 @@ async function main() {
     if (state.run || state.draft || unanswered.length) fail('请先 $kit resume');
     if (!state.plan || (action === 'review' && !state.delivery)) fail('该阶段缺少计划或执行结果');
     if (action === 'review') {
-      store.beginReview(root, id, 'result', { draft: true, focus: p.focus ?? '' });
-      return store.readTask(root, id).draft;
+      return store.beginReview(root, id, 'result', { draft: true, returnDraft: true, focus: p.focus ?? '' });
     }
     return update((s) => {
       if (s.run || s.draft || s.plan.version !== state.plan.version) fail('任务已变化');
-      return (s.draft = { phase: action, baseVersion: s.plan.version, focus: p.focus ?? '' });
+      return (s.draft = { phase: action, taskId: id, draftRevision: s.revision + 1, baseVersion: s.plan.version, focus: p.focus ?? '' });
     });
   }
   if (action === 'save-plan' || action === 'save-review') {
@@ -324,32 +347,19 @@ async function main() {
     if (!draft || state.run || unanswered.length) fail('需要与当前阶段匹配的草稿和已回答的决策');
     let saved;
     if (action === 'save-plan' && ['plan', 'revise-plan'].includes(draft.phase)) {
-      if (p.baseVersion !== draft.baseVersion) fail('计划草稿版本错误');
-      saved = store.savePlan(root, id, p);
+      saved = store.savePlan(root, id, p, { requireDraft: true });
     } else if (action === 'save-review' && draft.phase === 'review') {
-      saved = store.saveReview(root, id, 'result', draft.ticket, resultReport(p));
+      const { ticket, ...report } = p;
+      saved = store.saveReview(root, id, 'result', ticket, resultReport(report));
     } else fail('当前草稿属于另一阶段');
     return saved;
   }
   if (action === 'restart-review') {
     if (state.draft?.phase !== 'review' || state.run) fail('没有进行中的成果评审');
-    store.beginReview(root, id, 'result', { draft: true, refresh: true });
-    return store.readTask(root, id).draft;
+    return store.beginReview(root, id, 'result', { draft: true, refresh: true, returnDraft: true });
   }
   if (['implement', 'fix', 'review-plan'].includes(action)) {
-    const controller = new AbortController();
-    const stop = () => controller.abort(Error('收到中断信号'));
-    process.once('SIGINT', stop);
-    process.once('SIGTERM', stop);
-    try {
-      return await runner.execute(root, id, action, p, {
-        signal: controller.signal,
-        notify: (event) => process.stderr.write(JSON.stringify(event) + '\n'),
-      });
-    } finally {
-      process.removeListener('SIGINT', stop);
-      process.removeListener('SIGTERM', stop);
-    }
+    return withRunEvents(deps => runner.execute(root, id, action, p, deps));
   }
   fail('未知操作 ' + action);
 }
@@ -357,6 +367,6 @@ async function main() {
 try {
   out(await main());
 } catch (e) {
-  process.stderr.write(JSON.stringify({ error: e.message }) + '\n');
+  process.stderr.write(JSON.stringify({ error: e.message, latestDraft: e.latestDraft, decisions: e.decisions }) + '\n');
   process.exitCode = 1;
 }

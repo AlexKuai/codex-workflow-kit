@@ -117,7 +117,7 @@ function conciseTitle(title, requirement) {
 
 function publishTask(root, id, requirement, { planning, title, creationKey } = {}) {
   const parent = directory(root, ['.codex-workflow', 'tasks'], true);
-  const draft = planning ? { phase: 'plan', baseVersion: 0, focus: requirement } : null;
+  const draft = planning ? { phase: 'plan', taskId: id, draftRevision: 0, baseVersion: 0, focus: requirement } : null;
   const state = {
     id, revision: 0, createdAt: now(), requirement, title: conciseTitle(title, requirement), supplements: [], creationKey,
     model: null, plan: null, planReview: null,
@@ -185,6 +185,11 @@ export function createPlanningTask(root, requirement, { requestId, title } = {},
 export function readTask(root, id) {
   const state = JSON.parse(readFile(path.join(taskDir(root, id), 'state.json')));
   if (state.id !== id || !Number.isSafeInteger(state.revision) || state.revision < 0) throw Error('Invalid workflow task state');
+  // Derive a stable credential for an existing planning draft on first access.
+  // The next mutation persists it along with the original notes and answers.
+  if (['plan', 'revise-plan'].includes(state.draft?.phase) && state.draft.draftRevision == null) {
+    Object.assign(state.draft, { taskId: id, draftRevision: state.revision });
+  }
   return state;
 }
 
@@ -295,17 +300,40 @@ export function listTasks(root) {
   catch (error) { if (error.code === 'ENOENT') return []; throw error; }
 }
 
-export function taskSummary(state) {
+function nextStep(state, verified) {
+  const pending = state.questions.filter(q => !q.closed && q.answer == null).length;
+  if (pending) return '等待回答 ' + pending + ' 个问题';
+  if (state.run) return state.run.status === 'interrupted' || verified?.live === false ? '接续中断的运行' : '查看运行状态';
+  if (state.draft) return { plan: '继续规划', 'revise-plan': '继续修订计划', review: '继续成果评审' }[state.draft.phase];
+  if (!state.plan) return '开始规划';
+  if (state.delivery?.planVersion === state.plan.version) {
+    const review = state.resultReview;
+    if (!review || review.deliveryId !== state.delivery.id) return '交付已就绪，待评审';
+    if (verified?.resultReview === 'stale') return '重新评审当前交付';
+    if (verified?.resultReview === 'unverified') return '核对成果评审是否仍有效';
+    if (review.status === 'passed') return verified ? '成果评审已通过' : '核对已通过的成果评审是否仍有效';
+    if (review.findings.some(f => f.kind === 'defect')) return verified?.repair?.ok ? '按成果评审修复缺陷' : '核对已记录的待修缺陷';
+    return '继续核对成果评审';
+  }
+  if (!state.planReview) return '评审计划';
+  if (verified?.planReview === 'stale') return '重新评审当前计划';
+  if (state.planReview.status !== 'passed') return '根据评审修订计划';
+  return verified?.implementation?.ok ? '按已评审计划实现' : '核对计划评审是否仍有效';
+}
+
+export function taskSummary(state, currentId = null, verified) {
   let stage = 'plan';
   if (state.planReview) stage = 'review-plan';
   if (state.delivery && state.delivery.planVersion === state.plan?.version) stage = state.delivery.action || 'implement';
   if (state.resultReview && state.resultReview.deliveryId === state.delivery?.id) stage = 'review';
   stage = state.run?.action || state.draft?.phase || stage;
-  return { id: state.id, title: conciseTitle(state.title, state.requirement), stage };
+  return { id: state.id, title: conciseTitle(state.title, state.requirement), stage, current: state.id === currentId,
+    updatedAt: state.updatedAt ?? state.createdAt, nextStep: nextStep(state, verified) };
 }
 
-export function taskSummaries(root) {
-  return listTasks(root).map(id => taskSummary(readTask(root, id)));
+export function taskSummaries(root, currentId = null) {
+  return listTasks(root).map(id => taskSummary(readTask(root, id), currentId))
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id));
 }
 
 export function continuePlan(root, id, focus = '') {
@@ -316,7 +344,12 @@ export function continuePlan(root, id, focus = '') {
     }
     state.supplements ??= [];
     if (focus.trim()) state.supplements.push(focus);
-    state.draft ??= { phase: 'plan', baseVersion: state.plan?.version ?? 0, focus: focus.trim() ? focus : state.requirement };
+    if (!state.draft) {
+      state.draft = { phase: 'plan', taskId: id, draftRevision: state.revision + 1,
+        baseVersion: state.plan?.version ?? 0, focus: focus.trim() ? focus : state.requirement };
+    } else if (focus.trim()) {
+      state.draft.draftRevision = state.revision + 1;
+    }
     state.draft.supplements = [...state.supplements];
     return state.draft;
   });
@@ -335,6 +368,7 @@ export function updateTask(root, id, mutate) {
   return locked(dir, id, () => {
     const state = readTask(root, id);
     const wasWriting = writingRun(state.run);
+    const previousRunId = state.run?.id;
     const revision = state.revision;
     const result = mutate(state);
     if (result && typeof result.then === 'function') throw Error('Task state updates must be synchronous');
@@ -342,7 +376,7 @@ export function updateTask(root, id, mutate) {
     state.revision = revision + 1;
     state.updatedAt = now();
     const publish = () => writeJson(path.join(dir, 'state.json'), state);
-    if (!wasWriting && writingRun(state.run)) {
+    if (writingRun(state.run) && (!wasWriting || previousRunId !== state.run.id)) {
       // Another task has its own state lock. Serialize only the transition
       // into writing so both tasks cannot pass the check before publishing.
       locked(directory(root, ['.codex-workflow']), id, () => {
@@ -375,7 +409,7 @@ function ensureArtifact(root, state, record) {
 
 const pendingQuestions = state => state.questions.some(q => !q.closed && q.answer == null);
 
-export function savePlan(root, id, input) {
+export function savePlan(root, id, input, { requireDraft = false } = {}) {
   requiredText(input.markdown, 'plan markdown');
   checkedItems(input.deliverables, 'deliverable');
   if (!input.deliverables.length) throw Error('At least one deliverable is required');
@@ -387,8 +421,14 @@ export function savePlan(root, id, input) {
   return updateTask(root, id, state => {
     if (state.run) throw Error('Complete or recover the active run before replacing its plan');
     if (pendingQuestions(state)) throw Error('Answer pending decisions before saving the plan');
-    if (state.draft && (!['plan', 'revise-plan'].includes(state.draft.phase) || input.baseVersion !== state.draft.baseVersion)) {
-      throw Error('Plan does not match the active draft');
+    const draft = state.draft;
+    if ((requireDraft || draft || input.draftRevision !== undefined) &&
+        (!draft || !['plan', 'revise-plan'].includes(draft.phase) || input.taskId !== id ||
+         input.draftRevision !== draft.draftRevision || input.baseVersion !== draft.baseVersion)) {
+      const error = Error('计划草稿已变化或属于其他任务，请核对任务并合并最新草稿和答复。');
+      error.latestDraft = draft;
+      error.decisions = state.questions.filter(q => !q.runId && q.answer && !q.closed);
+      throw error;
     }
     const current = state.plan?.version ?? 0;
     if (input.baseVersion !== undefined && input.baseVersion !== current) throw Error('Plan version changed; reload the latest plan.');
@@ -416,7 +456,7 @@ function subject(state, kind) {
   return { version, deliveryId: requiredText(state.delivery.id, 'delivery ID') };
 }
 
-export function beginReview(root, id, kind, { draft = false, focus = '', refresh = false } = {}) {
+export function beginReview(root, id, kind, { draft = false, focus = '', refresh = false, returnDraft = false } = {}) {
   return updateTask(root, id, state => {
     if (state.run) throw Error('Complete or recover the active run before opening a review');
     if (draft && kind !== 'result') throw Error('Only the result review has a host review draft');
@@ -426,8 +466,8 @@ export function beginReview(root, id, kind, { draft = false, focus = '', refresh
     ensureArtifact(root, state, state.plan);
     const ticket = { taskId: id, kind, ...target, token: randomUUID(), hash: snapshot(root).hash };
     state.reviewTickets[kind] = ticket;
-    if (draft) state.draft = { phase: 'review', baseVersion: target.version, focus: refresh ? state.draft.focus : focus, ticket };
-    return ticket;
+    if (draft) state.draft = { phase: 'review', baseVersion: target.version, focus: refresh ? state.draft.focus : focus, ticket, evidenceVersion: 1 };
+    return returnDraft ? state.draft : ticket;
   });
 }
 
@@ -449,6 +489,9 @@ export function saveReview(root, id, kind, ticket, report) {
   if (status === 'passed' && blocking) throw Error('Passed review conflicts with its findings');
   return updateTask(root, id, state => {
     if (pendingQuestions(state)) throw Error('Answer pending decisions before saving the review');
+    if (kind === 'result' && state.draft?.phase === 'review' && !state.draft.evidenceVersion) {
+      throw Error('请先 restart-review 并重新验证升级前的评审草稿。');
+    }
     if (state.draft && !(kind === 'result' && state.draft.phase === 'review' && state.draft.ticket?.token === ticket?.token)) {
       throw Error('Review does not match the active draft');
     }
@@ -483,34 +526,38 @@ function evaluateGate(root, state, action, { skipReview = false, ids }, workspac
     checkOtherWriters(root, state.id);
     ensureArtifact(root, state, state.plan);
     const { version: planVersion } = state.plan;
-    const hash = workspaceHash();
-    const receipt = { ok: true, hash, planVersion };
+    const receipt = () => ({ ok: true, hash: workspaceHash(), planVersion });
     if (action === 'implement') {
       if (state.delivery?.planVersion === planVersion) return denied('This plan has already been executed');
       const review = state.planReview;
       if (review) {
         ensureArtifact(root, state, review);
         if (review.status !== 'passed' || review.findings.some(f => f.blocking)) return denied('Revise the plan or resolve its review findings');
-        if (review.hash === hash && review.version === planVersion) return receipt;
+        if (review.version === planVersion) {
+          const check = receipt();
+          if (skipReview === true || review.hash === check.hash) return check;
+        }
       }
-      if (skipReview === true) return receipt;
+      if (skipReview === true) return receipt();
       return denied('Review the current plan and workspace, or explicitly skip plan review');
     }
     const review = state.resultReview;
     const delivery = state.delivery;
     if (!delivery || delivery.planVersion !== planVersion || !review || review.version !== planVersion ||
-        review.deliveryId !== delivery.id || review.hash !== hash) return denied('Review the current delivery and workspace');
+        review.deliveryId !== delivery.id) return denied('Review the current delivery and workspace');
     ensureArtifact(root, state, review);
     const defects = review.findings.filter(f => f.kind === 'defect').map(f => f.id);
     const selected = ids ?? defects;
     if (!Array.isArray(selected) || !selected.length || new Set(selected).size !== selected.length ||
         selected.some(key => !defects.includes(key))) return denied('Select confirmed in-scope defect IDs from the current review');
-    return { ...receipt, deliveryId: delivery.id, ids: selected };
+    const check = receipt();
+    if (review.hash !== check.hash) return denied('Review the current delivery and workspace');
+    return { ...check, deliveryId: delivery.id, ids: selected };
   } catch (error) { return denied(error.message); }
 }
 
-export function gate(root, id, action, options = {}) {
-  return evaluateGate(root, readTask(root, id), action, options, () => snapshot(root).hash);
+export function gate(root, id, action, options = {}, state = readTask(root, id), workspaceHash = () => snapshot(root).hash) {
+  return evaluateGate(root, state, action, options, workspaceHash);
 }
 
 export function statusGates(root, id, state = readTask(root, id)) {

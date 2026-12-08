@@ -267,6 +267,27 @@ async function startThread(server, options) {
   return started;
 }
 
+// Write stages always start a dedicated, fresh thread. Read its journal without
+// resuming it or issuing another turn, even if the first acknowledgement was lost.
+export async function readChildTurn(options) {
+  const { threadId, turnId, cwd } = options;
+  if (!threadId || [process.env.CODEX_THREAD_ID, process.env.CODEX_SESSION_ID].includes(threadId)) {
+    throw new Error('Recovery requires a dedicated child thread.');
+  }
+  return withServer(options, async server => {
+    const { thread } = await server.request('thread/read', { threadId, includeTurns: true });
+    if (thread?.id !== threadId || thread.originator !== clientName || !samePath(thread.cwd, cwd) ||
+        !Array.isArray(thread.turns)) throw new Error('Cannot verify child thread history for this workspace.');
+    const [turn] = thread.turns;
+    if (!turn) return { status: 'empty' };
+    if (thread.turns.length !== 1 || !turn.id || (turnId && turn.id !== turnId)) {
+      throw new Error('Child thread history does not match the interrupted write.');
+    }
+    const text = turn.items?.filter(item => item.type === 'agentMessage' && item.phase !== 'commentary').at(-1)?.text;
+    return { turnId: turn.id, status: turn.status, text };
+  });
+}
+
 export async function runCodex(options) {
   if (process.env.CODEX_KIT_CHILD === '1') throw new Error('Recursive Kit invocation from a child stage is blocked.');
   return withServer(options, async server => {
@@ -306,10 +327,16 @@ export async function runCodex(options) {
       }
       throw new Error('Blocked: Codex requires host approval or interaction for ' + method + '.');
     };
-    const { turn } = await server.request('turn/start', { threadId, effort: options.effort,
-      input: [{ type: 'text', text: options.prompt, text_elements: [] }], outputSchema: options.schema });
+    const params = { threadId, effort: options.effort,
+      input: [{ type: 'text', text: options.prompt, text_elements: [] }], outputSchema: options.schema };
+    server.lifetime.signal.throwIfAborted();
+    // Synchronous durable journal hook. A crash after this point may have sent
+    // the request even if no acknowledgement ever reaches the caller.
+    options.onTurnSending?.();
+    const { turn } = await server.request('turn/start', params);
     if (!turn?.id) throw new Error('Codex returned no active turn ID.');
     server.turn = { threadId, turnId: turn.id };
+    options.onTurnAcknowledged?.(turn.id);
     for (const [method, params] of early) event(method, params);
     const final = await finished;
     if (final.status !== 'completed') throw new Error('Codex turn ' + final.status + ': ' + (final.error?.message || 'no result'));

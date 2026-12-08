@@ -33,6 +33,9 @@ for await (const line of createInterface({ input: process.stdin })) {
     }
     case 'account/read': reply({ account: { type: 'chatgpt', email: 'private@invalid.local' }, requiresOpenaiAuth: true }); break;
     case 'thread/read': reply({ thread: { id: params.threadId, cwd: process.cwd(), model: 'host-model', reasoningEffort: 'xhigh',
+      ...(params.includeTurns ? { turns: [{id: turnId, status: 'completed', items: [
+        {type: 'agentMessage', phase: 'final_answer', text: '{"ok":true}'},
+      ]}] } : {}),
       status: {type: scenario === 'unloaded-host' ? 'notLoaded' : 'active'},
       originator: ['live-host','unloaded-host','foreign'].includes(scenario) ? 'codex-tui' : 'codex-workflow-kit' } }); break;
     case 'thread/start':
@@ -48,6 +51,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         tools: scenario === 'leaky' ? { send_mail: {} } : {} }], nextCursor: null });
       break;
     case 'turn/start':
+      if (scenario === 'lost-ack') process.exit(7);
       reply({ turn: { id: turnId } });
       if (scenario === 'early-exit') process.exit(7);
       if (scenario === 'permission') send({ id: 'approve', method: 'item/commandExecution/requestApproval', params: { threadId, turnId } });

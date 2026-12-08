@@ -1,0 +1,8 @@
+# 本仓库的开发与交付
+
+这些约定适用于维护 `codex-workflow-kit` 仓库。分发给其他项目的技能位于 `.agents/skills/`。
+
+1. 每轮独立实现开始前，先获取最新的 `origin/main`，从该提交新建主题分支，再编辑文件。已有 PR 的评审修改和 CI 修复继续提交到该 PR 的分支。
+2. 推送前运行 `node validation/manifest.mjs`、完整的 `node --test validation/*.test.mjs` 和 `git diff --check`。涉及浏览器交互的变更，用 Playwright MCP 验证实际场景，并记录结果。Node.js 20 下使用 Bash 展开测试文件通配符。
+3. 验证通过后推送主题分支，向 `main` 创建中文 Pull Request。说明改动、验证结果及适用的升级注意事项。
+4. 跟进最新提交的 GitHub Actions 检查。检查失败时查看日志，在同一分支修复并重新验证。六项 CI 全部通过后交付 PR 链接和结果，保持 PR 打开，交由维护者在 GitHub 手动合并。
