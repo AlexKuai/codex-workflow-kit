@@ -129,10 +129,13 @@ function resultReport(report) {
   if (b.status === 'passed' && b.scenarios.some((c) => c.status !== 'passed')) fail('仍有未通过的浏览器场景');
   if (b.status === 'failed' && !b.scenarios.some((c) => c.status === 'failed'))
     fail('失败的浏览器验收缺少失败场景');
+  if (b.status === 'blocked' || b.scenarios.some(s => s.status === 'blocked') || report.checks.some(c => c.status === 'blocked')) {
+    return { ...report, status: 'incomplete' };
+  }
   if (
     report.status === 'passed' &&
-    (['failed', 'blocked'].includes(b.status) ||
-      report.checks.some((c) => ['failed', 'blocked'].includes(c.status)) ||
+    (b.status === 'failed' ||
+      report.checks.some(c => c.status === 'failed') ||
       report.findings.some((f) => f.blocking || f.kind === 'defect'))
   )
     fail('未完成检查或已确认缺陷不能记为整体通过');
@@ -210,6 +213,8 @@ async function main() {
   const summary = () => {
     const lastRun = state.runs?.at(-1);
     const { implementation, repair, currentHash } = store.statusGates(root, id, state);
+    const previous = state.resultReview;
+    const lastCoverage = previous?.coverageVersion === 1 && Array.isArray(previous.coverage?.files) ? previous.coverage : null;
     const verdict = (review) => {
       if (!review) return 'none';
       if (
@@ -218,7 +223,9 @@ async function main() {
       )
         return 'stale';
       if (!currentHash) return 'unverified';
-      return currentHash === review.hash ? review.status : 'stale';
+      if (currentHash !== review.hash) return 'stale';
+      if (review.kind === 'result' && !lastCoverage) return 'unverified';
+      return review.status;
     };
     const planReview = verdict(state.planReview);
     const resultReview = verdict(state.resultReview);
@@ -242,6 +249,13 @@ async function main() {
         : null,
       planReview,
       resultReview,
+      lastFileReview: lastCoverage ? {
+        deliveryId: state.resultReview.deliveryId,
+        total: lastCoverage.files.length,
+        remaining: lastCoverage.files.filter(file => file.status !== 'reviewed').length,
+        complete: lastCoverage.complete,
+        issues: lastCoverage.issues,
+      } : null,
       latestRun: lastRun
         ? {
             action: lastRun.action,

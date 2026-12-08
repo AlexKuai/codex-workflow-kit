@@ -1,0 +1,168 @@
+import { createHash } from 'node:crypto';
+import { snapshotRules } from './snapshot.mjs';
+
+const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/u;
+const hash = value => createHash('sha256').update(value).digest('hex');
+const hashPattern = /^[0-9a-f]{64}$/u;
+const statuses = ['reviewed', 'partial', 'unread', 'excluded'];
+
+function validMode(mode) {
+  return mode === undefined || (Number.isInteger(mode) && mode >= 0 && mode <= 0o111 && (mode & 0o111) === mode);
+}
+
+function entryMap(saved, expectedHash) {
+  if (!Array.isArray(saved.entries) || saved.hash !== expectedHash ||
+      hash(JSON.stringify(saved.entries)) !== expectedHash ||
+      JSON.stringify(saved.excludedDirectories) !== JSON.stringify(snapshotRules())) {
+    throw Error('快照指纹或排除规则不匹配');
+  }
+  const entries = new Map();
+  for (const entry of saved.entries) {
+    const name = entry?.path;
+    if (typeof name !== 'string' || name.includes('\0') || name.split('/').some(p => !p || p === '.' || p === '..') ||
+        (process.platform === 'win32' && /[\\:]/u.test(name)) || entries.has(name)) throw Error('快照路径无效或重复');
+    if (!['directory', 'symlink', 'file'].includes(entry.type) ||
+        (entry.type === 'file' && (!hashPattern.test(entry.hash) || !Number.isSafeInteger(entry.size) || entry.size < 0 ||
+          !validMode(entry.executable))) ||
+        (entry.type === 'symlink' && (typeof entry.target !== 'string' || hash(entry.target) !== entry.hash))) {
+      throw Error('快照条目无效');
+    }
+    entries.set(name, entry);
+  }
+  for (const name of entries.keys()) {
+    const slash = name.lastIndexOf('/');
+    if (slash !== -1 && entries.get(name.slice(0, slash))?.type !== 'directory') throw Error('快照缺少上级目录');
+  }
+  return entries;
+}
+
+function loadEntries(delivery, side, readArtifact, issues) {
+  try {
+    const file = delivery[side + 'File'];
+    const expected = delivery[side + 'Hash'];
+    const id = delivery.id;
+    const suffix = '.after.json';
+    if (!uuid.test(id) || typeof file !== 'string' || !hashPattern.test(expected) ||
+        (side === 'before' ? file !== id + '.before.json' :
+          !(file.startsWith(id + '-') && file.endsWith(suffix) && uuid.test(file.slice(id.length + 1, -suffix.length))))) {
+      throw Error('缺少有效的快照引用或指纹');
+    }
+    return entryMap(JSON.parse(readArtifact(file)), expected);
+  } catch (error) {
+    issues.push(`${delivery.id} ${side}: ${error.message}`);
+    return null;
+  }
+}
+
+function changeKind(before, after) {
+  if (!before) return after.type === 'directory' ? null : 'added';
+  if (!after) return before.type === 'directory' ? null : 'deleted';
+  if (before.type !== after.type) return 'type-changed';
+  if (before.type === 'symlink' && before.target !== after.target) return 'retargeted';
+  if (before.type === 'file') {
+    if (before.hash !== after.hash || before.size !== after.size) return 'modified';
+    if (before.executable !== after.executable) return 'permissions-changed';
+  }
+  return null;
+}
+
+function recordChanges(files, before, after, deliveryId, stage) {
+  if (!before || !after) return;
+  for (const path of new Set([...before.keys(), ...after.keys()])) {
+    const from = before.get(path), to = after.get(path);
+    const change = changeKind(from, to);
+    if (change) files.set(path, { path, change, deliveryId, stage,
+      fingerprint: hash(JSON.stringify([deliveryId, stage, from, to])) });
+  }
+}
+
+function coverageResult(files, issues) {
+  return { files, issues, complete: !issues.length && files.every(file => file.status === 'reviewed') };
+}
+
+export function expectedCoverage(state, workspace, readArtifact, reuseEvidence) {
+  const issues = [];
+  const files = new Map();
+  // Fixes replace state.delivery. Include the original delivery, every fix and
+  // edits made between their snapshots, even when a later fix reverted a file.
+  const deliveries = new Map();
+  for (const { delivery } of state.runs ?? []) {
+    if (delivery?.planVersion === state.plan.version && delivery.id !== state.delivery.id) deliveries.set(delivery.id, delivery);
+  }
+  deliveries.set(state.delivery.id, state.delivery);
+  if (deliveries.values().next().value.action === 'fix') issues.push('缺少当前计划首次实现的交付快照，无法核对完整变更范围');
+  let previous;
+  for (const delivery of deliveries.values()) {
+    const before = loadEntries(delivery, 'before', readArtifact, issues);
+    const after = loadEntries(delivery, 'after', readArtifact, issues);
+    if (previous) recordChanges(files, previous.after, before, previous.id, 'workspace');
+    recordChanges(files, before, after, delivery.id, 'delivery');
+    previous = { id: delivery.id, after };
+  }
+  const current = new Map(workspace.entries.map(entry => [entry.path, entry]));
+  recordChanges(files, previous.after, current, previous.id, 'workspace');
+
+  // Only the latest ledger may contribute evidence. An older reviewed version
+  // cannot replace a later partial/unread row, even if the bytes match again.
+  const review = state.resultReview;
+  const prior = new Map();
+  if (review?.version === state.plan.version && review.coverageVersion === 1 && Array.isArray(review.coverage?.files)) {
+    for (const file of review.coverage.files) {
+      if (typeof file?.path !== 'string' || !hashPattern.test(file.fingerprint) ||
+          !statuses.includes(file.status) || typeof file.evidence !== 'string' ||
+          (file.status === 'reviewed' && !file.evidence.trim())) continue;
+      prior.set(file.path, file);
+      if (!files.has(file.path)) {
+        // An edit observed by a previous review can disappear from the net diff
+        // when the file is restored. Its restoration still needs inspection.
+        const entry = current.get(file.path);
+        const change = entry ? 'modified' : 'deleted';
+        files.set(file.path, { path: file.path, change, deliveryId: previous.id, stage: 'previous-review',
+          fingerprint: hash(JSON.stringify(['previous-review', entry])) });
+      }
+    }
+  }
+  const rows = [...files.keys()].sort().map(path => {
+    const file = files.get(path);
+    const old = prior.get(path);
+    const same = reuseEvidence && old && old.fingerprint === file.fingerprint;
+    return { ...file, status: same ? old.status : 'unread', evidence: same ? old.evidence : '' };
+  });
+  return coverageResult(rows, issues);
+}
+
+export function saveCoverage(expected, submitted = []) {
+  if (!Array.isArray(submitted)) throw Error('coverage must be an array of file evidence');
+  const paths = new Set(expected.files.map(file => file.path));
+  const evidence = new Map();
+  for (const row of submitted) {
+    if (!paths.has(row?.path) || evidence.has(row.path)) throw Error('Unknown or duplicate coverage path: ' + row?.path);
+    if (!statuses.includes(row.status) || typeof row.evidence !== 'string' || !row.evidence.trim()) {
+      throw Error('Each coverage path needs a valid status and evidence or a reason');
+    }
+    evidence.set(row.path, { status: row.status, evidence: row.evidence });
+  }
+  return coverageResult(expected.files.map(file => ({ ...file, ...evidence.get(file.path) })), expected.issues);
+}
+
+export function coverageMarkdown(markdown, status, coverage, findings) {
+  const count = key => coverage.files.filter(file => file.status === key).length;
+  const lines = ['# 成果评审', '', '最终结论：' + status, '',
+    `逐文件覆盖：共 ${coverage.files.length} 项，已评 ${count('reviewed')}，部分评审 ${count('partial')}，未读 ${count('unread')}，排除 ${count('excluded')}。`];
+  for (const issue of coverage.issues) lines.push('', '快照无法核验：' + JSON.stringify(issue));
+  const defects = findings.filter(finding => finding.kind === 'defect');
+  if (defects.length) {
+    lines.push('', '## 已确认缺陷', '');
+    for (const defect of defects) {
+      lines.push('    ' + [defect.id, JSON.stringify(defect.description), JSON.stringify(defect.evidence)].join('  '));
+    }
+  }
+  if (coverage.files.length) {
+    lines.push('', '## 逐文件评审记录', '');
+    for (const file of coverage.files) {
+      lines.push('    ' + [file.status, file.change, JSON.stringify(file.path), JSON.stringify(file.evidence)].join('  '));
+    }
+  }
+  lines.push('', '## 评审者说明', '', markdown);
+  return lines.join('\n');
+}

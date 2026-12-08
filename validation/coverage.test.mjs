@@ -1,0 +1,214 @@
+import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { beginReview, createTask, gate, readTask, savePlan, saveReview, snapshot, taskDir, updateTask } from '../.agents/skills/kit/scripts/store.mjs';
+
+const clear = { status: 'passed', markdown: 'Looks good', findings: [] };
+const defect = { id: 'R1', kind: 'defect', description: 'Wrong greeting', evidence: 'a.txt line 1', blocking: true };
+const reviewed = name => ({ path: name, status: 'reviewed', evidence: 'Compared before and after for ' + name });
+
+function fixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-coverage-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const id = createTask(root, 'Inspect changes', 'coverage');
+  const dir = taskDir(root, id);
+  savePlan(root, id, { markdown: 'Plan', scope: ['files'], acceptance: ['files inspected'],
+    deliverables: [{ id: 'D1', description: 'Update project files' }] });
+  function deliver(change, action = 'implement') {
+    const runId = randomUUID();
+    const before = snapshot(root);
+    change();
+    const after = snapshot(root);
+    const delivery = { id: runId, planVersion: 1, action, beforeHash: before.hash, afterHash: after.hash,
+      beforeFile: runId + '.before.json', afterFile: runId + '-' + randomUUID() + '.after.json' };
+    fs.writeFileSync(path.join(dir, delivery.beforeFile), JSON.stringify(before));
+    fs.writeFileSync(path.join(dir, delivery.afterFile), JSON.stringify(after));
+    updateTask(root, id, state => { state.delivery = delivery; (state.runs ??= []).push({ action, delivery }); });
+    return delivery;
+  }
+  return { root, id, dir, deliver, write: (name, data) => fs.writeFileSync(path.join(root, name), data),
+    draft: () => beginReview(root, id, 'result', { draft: true, returnDraft: true }),
+    save: (draft, report) => saveReview(root, id, 'result', draft.ticket, { ...clear, ...report }) };
+}
+
+test('result coverage uses snapshot paths including deletions, type changes, ignored files and post-delivery edits', t => {
+  const { root, dir, deliver, write, draft, save } = fixture(t);
+  write('removed.txt', 'old');
+  write('modified.txt', 'old');
+  write('replace', 'old');
+  write('.gitignore', '*.log');
+  deliver(() => {
+    fs.unlinkSync(path.join(root, 'removed.txt'));
+    fs.unlinkSync(path.join(root, 'replace'));
+    fs.mkdirSync(path.join(root, 'replace'));
+    fs.mkdirSync(path.join(root, 'empty-dir'));
+    write('replace/added.log', 'ignored by git');
+    write('modified.txt', 'new');
+  });
+  write('drift.txt', 'edited after delivery');
+  const first = draft();
+  assert.deepEqual(first.coverage.files.map(f => [f.path, f.change]), [
+    ['drift.txt', 'added'], ['modified.txt', 'modified'], ['removed.txt', 'deleted'],
+    ['replace', 'type-changed'], ['replace/added.log', 'added'],
+  ]);
+  assert.equal(first.coverage.files[0].stage, 'workspace');
+  assert.deepEqual(first.coverage.issues, []);
+  const result = save(first, { complete: true, coverage: [reviewed('modified.txt')],
+    checks: [{ status: 'passed' }], browser: { status: 'passed' } });
+  assert.equal(result.status, 'incomplete');
+  assert.equal(result.coverage.complete, false);
+  assert.equal(result.coverage.files.find(f => f.path === 'removed.txt').status, 'unread');
+  const markdown = fs.readFileSync(path.join(dir, result.artifact), 'utf8');
+  assert.equal(result.markdown, markdown);
+  assert.match(markdown, /incomplete[\s\S]+removed\.txt[\s\S]+Looks good/u);
+  const second = draft();
+  assert.equal(second.coverage.files.find(f => f.path === 'modified.txt').status, 'reviewed');
+  assert.equal(save(second, { coverage: second.coverage.files.filter(f => f.status === 'unread').map(f => reviewed(f.path)) }).status, 'passed');
+});
+
+test('partial, excluded and unread evidence stays incomplete; invalid submissions cannot consume the ticket', t => {
+  const { deliver, write, draft, save } = fixture(t);
+  deliver(() => write('a.txt', 'new'));
+  let current = draft();
+  for (const entries of [{ complete: true }, [reviewed('unrelated')], [reviewed('a.txt'), reviewed('a.txt')],
+    [{ path: 'a.txt', status: 'reviewed', evidence: '' }], [{ path: 'a.txt', status: 'excluded', evidence: ' ' }],
+    [{ path: 'a.txt', status: 'passed', evidence: 'tests' }]]) {
+    assert.throws(() => save(current, { coverage: entries }), /coverage/u);
+  }
+  for (const status of ['partial', 'unread', 'excluded']) {
+    const result = save(current, { coverage: [{ path: 'a.txt', status, evidence: 'Remaining lines need inspection' }] });
+    assert.equal(result.status, 'incomplete');
+    current = draft();
+    assert.equal(current.coverage.files[0].status, status);
+  }
+  assert.equal(save(current, {}).status, 'incomplete');
+});
+
+test('completing later batches preserves a confirmed defect until a same-ID correction or fix', t => {
+  const { root, id, deliver, write, draft, save } = fixture(t);
+  deliver(() => { write('a.txt', 'wrong'); write('b.txt', 'good'); });
+  let current = draft();
+  const initial = save(current, { status: 'changes-requested', findings: [defect], coverage: [reviewed('a.txt')] });
+  assert.equal(initial.status, 'incomplete');
+  assert.deepEqual(gate(root, id, 'fix').ids, ['R1']);
+  current = draft();
+  const correction = { ...defect, kind: 'suggestion', blocking: false, description: 'Optional alternate greeting' };
+  assert.throws(() => save(current, { findings: [correction], coverage: [reviewed('b.txt')] }), /reassesses/u);
+  const complete = save(current, { coverage: [reviewed('b.txt')] });
+  assert.equal(complete.status, 'changes-requested');
+  assert.deepEqual(complete.findings, [defect]);
+  assert.match(complete.markdown, /R1.*Wrong greeting/u);
+  assert.deepEqual(gate(root, id, 'fix').ids, ['R1']);
+  assert.equal(save(draft(), { findings: [{ ...correction, reassesses: 'R1', evidence: 'The plan accepts both greetings.' }] }).status, 'passed');
+  assert.equal(gate(root, id, 'fix').ok, false);
+});
+
+test('fixes retain pending paths and invalidate changed paths even after a later reversion', t => {
+  const { deliver, write, draft, save } = fixture(t);
+  deliver(() => { write('a.txt', 'original'); write('b.txt', 'second'); write('c.txt', 'third'); });
+  save(draft(), { coverage: [reviewed('a.txt'), reviewed('c.txt')] });
+  write('gap.txt', 'between deliveries');
+  deliver(() => write('a.txt', 'different'), 'fix');
+  let current = draft();
+  assert.deepEqual(current.coverage.files.map(f => [f.path, f.status]), [
+    ['a.txt', 'unread'], ['b.txt', 'unread'], ['c.txt', 'reviewed'], ['gap.txt', 'unread'],
+  ]);
+  save(current, { coverage: [reviewed('a.txt'), reviewed('b.txt')] });
+  deliver(() => write('a.txt', 'original'), 'fix');
+  current = draft();
+  assert.deepEqual(current.coverage.files.map(f => f.status), ['unread', 'reviewed', 'reviewed', 'unread']);
+  const result = save(current, { coverage: [reviewed('a.txt'), reviewed('gap.txt')] });
+  assert.equal(result.status, 'passed');
+});
+
+test('a post-delivery edit that disappears still requires a review of its restoration', t => {
+  const { root, deliver, write, draft, save } = fixture(t);
+  deliver(() => {});
+  write('temporary.txt', 'added');
+  assert.equal(save(draft(), { coverage: [reviewed('temporary.txt')] }).status, 'passed');
+  fs.unlinkSync(path.join(root, 'temporary.txt'));
+  const restore = draft();
+  assert.deepEqual(restore.coverage.files.map(f => [f.path, f.change, f.status]), [['temporary.txt', 'deleted', 'unread']]);
+  assert.equal(save(restore, {}).status, 'incomplete');
+});
+
+test('safe matching snapshots are required even for an apparently empty delivery', t => {
+  const { root, id, dir, deliver, draft, save } = fixture(t);
+  const delivery = deliver(() => {});
+  assert.equal(save(draft(), {}).status, 'passed');
+  const baseline = fs.readFileSync(path.join(dir, delivery.beforeFile), 'utf8');
+  const snapshotWith = entries => { const original = JSON.parse(baseline); return { ...original, entries,
+    hash: createHash('sha256').update(JSON.stringify(entries)).digest('hex') }; };
+  for (const bad of ['traversal', 'symlink-or-hardlink', 'wrong-hash', 'unsafe-path', 'legacy']) {
+    updateTask(root, id, state => { state.delivery = { ...delivery }; });
+    fs.writeFileSync(path.join(dir, delivery.beforeFile), baseline);
+    if (bad === 'traversal' || bad === 'legacy') {
+      updateTask(root, id, state => { state.delivery.beforeFile = bad === 'legacy' ? undefined : '../state.json'; });
+    } else if (bad === 'symlink-or-hardlink') {
+      fs.linkSync(path.join(dir, delivery.beforeFile), path.join(dir, 'second-name'));
+    } else if (bad === 'wrong-hash') {
+      fs.writeFileSync(path.join(dir, delivery.beforeFile), JSON.stringify(snapshotWith([{ path: 'extra', type: 'directory' }])));
+    } else {
+      const malformed = snapshotWith([{ path: '../escape', type: 'directory' }]);
+      fs.writeFileSync(path.join(dir, delivery.beforeFile), JSON.stringify(malformed));
+      updateTask(root, id, state => { state.delivery.beforeHash = malformed.hash; });
+    }
+    const current = draft();
+    assert.equal(current.coverage.issues.length, 1, bad);
+    assert.equal(save(current, { coverage: [] }).status, 'incomplete', bad);
+    if (bad === 'symlink-or-hardlink') fs.unlinkSync(path.join(dir, 'second-name'));
+  }
+});
+
+test('legacy drafts require a fresh ticket; legacy passed reports cannot provide file evidence', t => {
+  const { root, id, deliver, write, draft, save } = fixture(t);
+  deliver(() => write('legacy.txt', 'content'));
+  const stale = draft();
+  updateTask(root, id, state => { state.draft.evidenceVersion = 1; delete state.draft.coverage; });
+  assert.throws(() => save(stale, { coverage: [reviewed('legacy.txt')] }), /restart-review/u);
+  const fresh = beginReview(root, id, 'result', { refresh: true, draft: true, returnDraft: true });
+  save(fresh, { coverage: [reviewed('legacy.txt')] });
+  updateTask(root, id, state => { delete state.resultReview.coverage; delete state.resultReview.coverageVersion; });
+  assert.equal(readTask(root, id).resultReview.status, 'passed');
+  const migrated = draft();
+  assert.equal(migrated.coverage.files[0].status, 'unread');
+  assert.equal(save(migrated, {}).status, 'incomplete');
+});
+
+test('fixes with no archived implementation cannot establish the original change scope', t => {
+  const { deliver, write, draft, save } = fixture(t);
+  deliver(() => write('fix.txt', 'fixed'), 'fix');
+  const current = draft();
+  assert.equal(current.coverage.issues.length, 1);
+  assert.equal(save(current, { coverage: [reviewed('fix.txt')] }).status, 'incomplete');
+});
+
+test('an edited review artifact cannot contribute old evidence to the next review', t => {
+  const { dir, deliver, write, draft, save } = fixture(t);
+  deliver(() => write('a.txt', 'new'));
+  const first = save(draft(), { coverage: [reviewed('a.txt')] });
+  fs.appendFileSync(path.join(dir, first.artifact), 'edited externally');
+  const current = draft();
+  assert.equal(current.coverage.files[0].status, 'unread');
+  assert.equal(save(current, { coverage: [reviewed('a.txt')] }).status, 'passed');
+});
+
+test('symlink retargets and executable-bit-only changes appear as review obligations', t => {
+  const { root, deliver, write, draft } = fixture(t);
+  for (const name of ['original', 'updated']) fs.mkdirSync(path.join(root, name));
+  const link = path.join(root, 'link');
+  fs.symlinkSync(path.join(root, 'original'), link, 'junction');
+  write('script', 'echo ok');
+  fs.chmodSync(path.join(root, 'script'), 0o644);
+  deliver(() => {
+    fs.unlinkSync(link);
+    fs.symlinkSync(path.join(root, 'updated'), link, 'junction');
+    fs.chmodSync(path.join(root, 'script'), 0o755);
+  });
+  const expected = [['link', 'retargeted']];
+  if (process.platform !== 'win32') expected.push(['script', 'permissions-changed']);
+  assert.deepEqual(draft().coverage.files.map(f => [f.path, f.change]), expected);
+});
