@@ -294,7 +294,7 @@ test('child review, implementation, result review and targeted fix form a manual
     const next = beginReview(root,id,'result');
     saveReview(root,id,'result',next,{
       status:'changes-requested',markdown:'Updated diagnosis',
-      findings:[{id:'R1',kind:'defect',blocking:true,description:'wrong capitalization',evidence:'hello.txt'}],
+      findings:[{id:'R1',reassesses:'R1',kind:'defect',blocking:true,description:'wrong capitalization',evidence:'Re-read capitalization in hello.txt'}],
     });
     return inspect();
   };
@@ -307,7 +307,7 @@ test('child review, implementation, result review and targeted fix form a manual
   const restored = beginReview(root,id,'result');
   saveReview(root,id,'result',restored,{
     status:'changes-requested',markdown:'Confirmed original issue',
-    findings:[{id:'R1',kind:'defect',blocking:true,description:'wrong greeting',evidence:'hello.txt'}],
+    findings:[{id:'R1',reassesses:'R1',kind:'defect',blocking:true,description:'wrong greeting',evidence:'Compared hello.txt to original greeting'}],
   });
   await assert.rejects(execute(root, id, 'fix', { ids: ['R1'], focus: 'Only repair wrong greeting',reviewToken:restored.token },
     { inspect, transport: interruptedWrite }), /before turn/);

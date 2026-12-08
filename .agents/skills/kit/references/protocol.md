@@ -19,15 +19,21 @@
 
 ## 成果评审
 
-先调用 `review` 取得含源码指纹的草稿票据。读取 `context` 中的计划、最新 delivery、执行报告、前后快照、已有发现和回答。将两份快照按 path、hash、类型比较，读取实际改动和相关源码；核对请求与每个交付项，记录已读、已运行及未覆盖内容。网页行为另读 [浏览器验收](browser.md)。短暂文件、截图和日志首选任务目录；工具限定路径时记录实际位置。
+先调用 `review`，保留本轮 `draft.ticket`。检查 `draft.coverage.issues`。有交付快照缺失时，即使清单内的文件已全部查完，报告仍须标为 `incomplete`。以 `draft.coverage.files` 为待审清单，核对计划、交付报告、已答问题和上轮发现。关注点决定检查的优先顺序。若用户明确要求仅审部分范围，记录其原话和被排除的路径。
 
-`save-review` 将报告与开始本轮取证时拿到的完整 `draft.ticket` 一起提交。恢复聊天时，只有能确认旧证据属于同一票据才可沿用。票据不同或旧草稿缺少 `evidenceVersion` 时，先 `restart-review` 并重新取证。示例仅展示字段，结论须来自本次真实检查。
+- 逐个读完新增和修改的源码、脚本、配置和测试。长文件分段读，文件多时分批检查。结合调用方与测试核对行为、边界和回归风险。删除或类型变化时检查旧行为的替代路径、引用和影响；有可信旧正文时对比。非 Git 项目只有指纹时，明确旧正文缺失及可验证的范围。
+- 为每个文件记录 `path`、`status`、`evidence`。完整审阅填 `reviewed`，证据指出实际检查的符号、行为、测试或引用。抽读填 `partial` 并注明读到哪里，待读填 `unread`，明确限定范围填 `excluded` 并说明原因。二进制和生成物可检查格式、生成源、重建结果或引用，记录实际证据；必要检查做不到时保留待审状态。
+- 每批未完可保存 `incomplete`，报告列出已读数量、剩余路径和范围内缺陷。下次调用 `$kit-review-result` 从新草稿列出的待审项接续。有已核实缺陷时可以先 `$kit-fix`，再复审。当前票据下的文件清单和覆盖记录由 runner 核对，证据描述由主会话对实际阅读负责。
+- 涉及网页时另按 [浏览器验收](browser.md) 取证。浏览器场景和文件审阅分别记录。日志、截图首选任务目录，工具限定路径时记录实际位置。
+
+`save-review` 将报告与开始本轮取证时拿到的完整 `draft.ticket` 一起提交。恢复聊天时，只有能确认旧证据属于同一票据才可沿用。票据不同或旧草稿缺少逐文件覆盖清单时，先 `restart-review` 并重新取证。示例仅展示字段，结论须来自本次真实检查。
 
 ```json
 {
-  "ticket":{"taskId":"任务 ID","kind":"result","version":2,"deliveryId":"交付 ID","token":"本轮 token","hash":"工作区指纹"},
+  "ticket":{"taskId":"任务 ID","kind":"result","version":2,"deliveryId":"交付 ID","token":"本轮 token","hash":"工作区指纹","coverageVersion":1},
   "status":"changes-requested",
   "markdown":"已核对 D1。点击添加后数量仍为 0，见 R1。",
+  "coverage":[{"path":"index.html","status":"reviewed","evidence":"通读按钮挂载和计数渲染；单击处理器未更新计数，对应 R1。"}],
   "checks":[{"description":"检查按钮事件绑定","status":"passed","evidence":"index.html 的处理函数"}],
   "browser":{"required":true,"status":"failed","reason":"按钮单击未更新状态","tool":"实际 MCP 工具名","url":"实际测试地址",
     "scenarios":[{"steps":"单击添加","expected":"1","actual":"0","status":"failed","evidence":"本轮快照中的状态文字"}]},
@@ -35,7 +41,7 @@
 }
 ```
 
-检查状态为 `passed / failed / blocked / not-applicable`。无网页验收时填 `browser:{required:false,status:"not-applicable",reason:"具体原因",scenarios:[]}`。无法实测时填 `required:true,status:"blocked"` 并写原因。结论为 `passed / changes-requested / incomplete`。发现分类为已确认范围内缺陷 `defect`、环境 `environment`、测试问题 `test`、建议 `suggestion`。必要检查未完成用 `incomplete`，同时保留可独立修复的缺陷。票据因文件变化失效时，调用 `restart-review`，在新版本上重新取证后再保存。
+检查状态为 `passed / failed / blocked / not-applicable`。无网页验收时填 `browser:{required:false,status:"not-applicable",reason:"具体原因",scenarios:[]}`。无法实测时填 `required:true,status:"blocked"` 并写原因。结论为 `passed / changes-requested / incomplete`。发现分类为已确认范围内缺陷 `defect`、环境 `environment`、测试问题 `test`、建议 `suggestion`。最终结论以保存返回的 `status` 为准。文件缺项、抽查、范围限定或清单有缺口时整体验收为 `incomplete`。必要的运行检查未完成也应保存 `incomplete`。同一交付、同一工作区继续未完成的评审时，保留之前确认的缺陷编号。新增问题使用新编号。若复核改变了旧缺陷的结论，沿用原编号，给该条记录加 `reassesses:"R1"`（填它自己的编号），并在 `evidence` 中写明修正依据。旧报告按原文查看；新一轮取证从新草稿开始。票据因文件变化失效时，调用 `restart-review`，在新版本上重新取证后再保存。
 
 ## 恢复
 

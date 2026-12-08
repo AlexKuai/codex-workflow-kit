@@ -3,6 +3,7 @@ import path from 'node:path';
 import { hostname } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import { snapshot } from './snapshot.mjs';
+import { expectedCoverage, saveCoverage, coverageMarkdown } from './coverage.mjs';
 export { snapshot };
 export { snapshotRules } from './snapshot.mjs';
 
@@ -313,6 +314,7 @@ function nextStep(state, verified) {
     if (!review || review.deliveryId !== state.delivery.id) return '交付已就绪，待评审';
     if (verified?.resultReview === 'stale') return '重新评审当前交付';
     if (verified?.resultReview === 'unverified') return '核对成果评审是否仍有效';
+    if (review.status === 'passed' && (review.coverageVersion !== 1 || !review.coverage?.complete)) return '重新核对逐文件评审覆盖';
     if (review.status === 'passed') return verified ? '成果评审已通过' : '核对已通过的成果评审是否仍有效';
     if (review.findings.some(f => f.kind === 'defect')) return verified?.repair?.ok ? '按成果评审修复缺陷' : '核对已记录的待修缺陷';
     return '继续核对成果评审';
@@ -458,6 +460,16 @@ function subject(state, kind) {
   return { version, deliveryId: requiredText(state.delivery.id, 'delivery ID') };
 }
 
+function coverageFor(root, state, workspace) {
+  const dir = taskDir(root, state.id);
+  let reuseEvidence = false;
+  if (state.resultReview?.version === state.plan.version && state.resultReview.coverageVersion === 1) {
+    try { ensureArtifact(root, state, state.resultReview); reuseEvidence = true; }
+    catch { /* Review the files afresh when the previous artifact was edited or removed. */ }
+  }
+  return expectedCoverage(state, workspace, name => readFile(path.join(dir, name)), reuseEvidence);
+}
+
 export function beginReview(root, id, kind, { draft = false, focus = '', refresh = false, returnDraft = false } = {}) {
   return updateTask(root, id, state => {
     if (state.run) throw Error('Complete or recover the active run before opening a review');
@@ -466,11 +478,30 @@ export function beginReview(root, id, kind, { draft = false, focus = '', refresh
     if (!refresh && (state.draft || pendingQuestions(state))) throw Error('Finish the active draft and unanswered decisions first');
     const target = subject(state, kind);
     ensureArtifact(root, state, state.plan);
-    const ticket = { taskId: id, kind, ...target, token: randomUUID(), hash: snapshot(root).hash };
+    const workspace = snapshot(root);
+    const ticket = { taskId: id, kind, ...target, token: randomUUID(), hash: workspace.hash };
+    if (kind === 'result') ticket.coverageVersion = 1;
     state.reviewTickets[kind] = ticket;
-    if (draft) state.draft = { phase: 'review', baseVersion: target.version, focus: refresh ? state.draft.focus : focus, ticket, evidenceVersion: 1 };
+    if (draft) state.draft = { phase: 'review', baseVersion: target.version, focus: refresh ? state.draft.focus : focus,
+      ticket, evidenceVersion: 2, coverage: coverageFor(root, state, workspace) };
     return returnDraft ? state.draft : ticket;
   });
+}
+
+function continueFindings(previous, issued, findings) {
+  if (!previous || previous.deliveryId !== issued.deliveryId ||
+      previous.version !== issued.version || previous.hash !== issued.hash) return findings;
+  const submitted = new Map(findings.map(item => [item.id, item]));
+  const merged = [...findings];
+  for (const defect of previous.findings.filter(item => item.kind === 'defect')) {
+    const item = submitted.get(defect.id);
+    if (!item) merged.push(defect);
+    else if (item.reassesses !== defect.id &&
+        (item.kind !== defect.kind || item.description !== defect.description || item.blocking !== defect.blocking)) {
+      throw Error(defect.id + ' 已用于已确认缺陷。新问题使用新编号；重新认定该缺陷请标明 reassesses 并写明核验依据。');
+    }
+  }
+  return merged;
 }
 
 export function saveReview(root, id, kind, ticket, report) {
@@ -491,7 +522,8 @@ export function saveReview(root, id, kind, ticket, report) {
   if (status === 'passed' && blocking) throw Error('Passed review conflicts with its findings');
   return updateTask(root, id, state => {
     if (pendingQuestions(state)) throw Error('Answer pending decisions before saving the review');
-    if (kind === 'result' && state.draft?.phase === 'review' && !state.draft.evidenceVersion) {
+    if (kind === 'result' && state.draft?.phase === 'review' &&
+        (state.draft.evidenceVersion !== 2 || !state.draft.coverage)) {
       throw Error('请先 restart-review 并重新验证升级前的评审草稿。');
     }
     if (state.draft && !(kind === 'result' && state.draft.phase === 'review' && state.draft.ticket?.token === ticket?.token)) {
@@ -505,10 +537,21 @@ export function saveReview(root, id, kind, ticket, report) {
     if (!issued || !ticket || Object.keys(issued).some(k => issued[k] !== ticket[k]) ||
         issued.version !== target.version || issued.deliveryId !== target.deliveryId) throw Error('Review ticket expired or superseded');
     ensureArtifact(root, state, state.plan);
-    if (snapshot(root).hash !== issued.hash) throw Error('Workspace changed during review; start a fresh review');
+    if (kind === 'result' && issued.coverageVersion !== 1) throw Error('重新开始成果评审以生成逐文件清单（restart-review）。');
+    const workspace = snapshot(root);
+    if (workspace.hash !== issued.hash) throw Error('Workspace changed during review; start a fresh review');
     const artifact = 'review-' + kind + '-' + issued.token + '.md';
-    const review = { ...report, ...issued, status, artifact, artifactHash: digest(report.markdown), createdAt: now() };
-    atomicWrite(path.join(taskDir(root, id), artifact), report.markdown);
+    const review = { ...report, ...issued, status, artifact, createdAt: now() };
+    if (kind === 'result') {
+      review.coverage = saveCoverage(coverageFor(root, state, workspace), report.coverage);
+      delete review.complete;
+      review.findings = continueFindings(state.resultReview, issued, review.findings);
+      if (!review.coverage.complete) review.status = 'incomplete';
+      else if (review.status === 'passed' && review.findings.some(f => f.kind === 'defect')) review.status = 'changes-requested';
+      review.markdown = coverageMarkdown(report.markdown, review.status, review.coverage, review.findings);
+    }
+    review.artifactHash = digest(review.markdown);
+    atomicWrite(path.join(taskDir(root, id), artifact), review.markdown);
     state.reviews.push(review);
     state[kind + 'Review'] = review;
     delete state.reviewTickets[kind];

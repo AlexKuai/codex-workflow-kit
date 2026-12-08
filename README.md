@@ -29,7 +29,7 @@
 | `$kit-review-plan [关注点]` | 由独立 Codex CLI 只读评审当前计划，解答待决问题后保存意见。 |
 | `$kit-revise-plan [修改重点]` | 由当前会话根据已保存的计划评审和修改重点修订计划。 |
 | `$kit-implement` | 授权独立 CLI 执行当前计划。缺少有效评审时可先评审或明确跳过本次评审。 |
-| `$kit-review-result [关注点或验证要求]` | 由当前会话评审实际成果，涉及网页时使用 Playwright MCP 验证指定场景。 |
+| `$kit-review-result [关注点或验证要求]` | 由当前会话逐文件评审交付并接续未读项，涉及网页时用 Playwright MCP 验证。 |
 | `$kit-fix [问题编号或修改重点]` | 由独立 CLI 修复当前成果评审中指定的问题。省略参数时修复全部已确认的范围内缺陷。 |
 | `$kit-status` | 查看主会话与任务绑定、阶段、实际模型、执行报告和待处理事项。 |
 | `$kit-list` | 按最近活动列出任务、完整 ID、当前会话绑定和下一步。 |
@@ -58,6 +58,12 @@ $kit-review-result 复测上一轮的键盘导航问题
 
 升级后，已有规划草稿可直接接续。正在评审的旧草稿需重新取证；已保存的历史报告仍可查看。对于中断的实现或修复，`$kit-resume` 会自动接续确定尚未派发且文件未变的操作；派发状态不明时会核对子线程和文件证据。升级会更新参与快照的技能文件。若 `$kit-status` 显示旧评审已过期，请在同一任务上重新评审当前版本。先前靠缺省标识建立绑定的任务仍可在 `$kit-list` 中找到，用 `$kit-use` 将其关联到实际主会话。
 
+## 成果评审如何接续
+
+`$kit-review-result [关注点或验证要求]` 列出本轮交付的改动文件，并带上同一计划下仍待审的文件。可以先查用户关心的模块，再逐个审阅源码、配置和测试。假如 37 个文件中只完整读了 5 个，报告会记为 `incomplete`，并列出其余 32 个。下次用同一命令接续；已经核实的缺陷可以先用 `$kit-fix` 修复。网页交互另用 Playwright MCP 验证。
+
+`$kit-status` 显示最近一次文件审阅的数量和待审数。旧报告保留原文，复审时会生成逐文件清单。非 Git 项目也可比较快照；删除文件的旧正文需要从已有历史或备份取得。
+
 ## 关闭终端后继续
 
 在原项目根目录任选一条。以下第三条的占位符替换为主会话实际 ID。
@@ -80,6 +86,8 @@ codex resume <Codex主会话ID> --approve-for-me --enable default_mode_request_u
 项目的 `.codex-workflow/` 保存需求、问答、版本化计划、评审、执行报告及文件内容指纹。快照涵盖未提交、未跟踪和非 Git 文件，跳过项目根的工作流状态以及各级 `.git`、`node_modules`、`.venv`、`__pycache__`、`.playwright-mcp`。原始文件恢复依赖项目自己的备份。按项目约定决定运行数据是否纳入版本管理。
 
 ## 验证与来源
+
+[参考工作流的差距与优先级](validation/WORKFLOW-COMPARISON.md) · [逐文件评审实测](validation/REVIEW-COVERAGE-SMOKE.md)
 
 在本仓库运行 `node --test validation/*.test.mjs` 和 `node validation/manifest.mjs`。后者检查技能入口、README 命令表和文件完整性清单；维护者修改命令定义后可执行 `node validation/manifest.mjs --write` 重新生成。现场验收记录见 [validation](validation)。
 

@@ -13,8 +13,9 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { updateTask } from '../.agents/skills/kit/scripts/store.mjs';
+import { snapshot, updateTask } from '../.agents/skills/kit/scripts/store.mjs';
 import { commands } from '../.agents/skills/kit/scripts/commands.mjs';
 
 function copyKit(source, target) {
@@ -110,10 +111,21 @@ for (const git of [false, true])
     assert.equal(cli('status').planVersion, 2);
     assert.ok(existsSync(join(root, '.codex-workflow')));
 
-    // Supply the prerequisite delivery; this test exercises the copied host
-    // CLI's result-review workflow without charging a real model turn.
+    // Use the runner's snapshot format and the installed host CLI with and without Git.
+    const deliveryId = randomUUID();
+    const before = snapshot(root);
+    const files = Array.from({ length: 37 }, (_, index) => 'item-' + index + '.mjs');
+    for (const [index, file] of files.entries()) {
+      writeFileSync(join(root, file), 'export default ' + index + ';\n');
+    }
+    const after = snapshot(root);
+    const beforeFile = deliveryId + '.before.json';
+    const afterFile = deliveryId + '-' + randomUUID() + '.after.json';
+    writeFileSync(join(task.taskDir, beforeFile), JSON.stringify(before));
+    writeFileSync(join(task.taskDir, afterFile), JSON.stringify(after));
     updateTask(root, task.id, (state) => {
-      state.delivery = { id: 'delivery-one', planVersion: 2 };
+      state.delivery = { id: deliveryId, planVersion: 2, action: 'implement', beforeFile, afterFile,
+        beforeHash: before.hash, afterHash: after.hash };
     });
     const draft = cli('$kit-review-result', { focus: '核实 UTF-8' });
     assert.equal(draft.focus, '核实 UTF-8');
@@ -126,16 +138,46 @@ for (const git of [false, true])
       checks: [{ description: '浏览器场景', status: 'blocked', evidence: '测试服务未启动' }],
       browser: { required: true, status: 'blocked', reason: '测试服务未启动', scenarios: [] },
     };
-    assert.throws(() => cli('save-review', { ...incomplete, status: 'passed' }));
-    writeFileSync(join(root, 'hello.txt'), '你好');
+    assert.throws(() => cli('save-review', { ...incomplete, browser: { ...incomplete.browser, status: 'passed' } }));
+    writeFileSync(join(root, files[0]), 'export default 100;\n');
     assert.throws(() => cli('save-review', incomplete), /Workspace changed/);
     const fresh = cli('restart-review', {}, 'two');
     assert.notEqual(fresh.ticket.token, draft.ticket.token);
     assert.throws(() => cli('save-review', incomplete));
     assert.equal(cli('resume').draft.ticket.token, fresh.ticket.token);
-    assert.equal(cli('save-review', { ...incomplete, ticket: fresh.ticket }).status, 'incomplete');
+    assert.equal(cli('save-review', { ...incomplete, status: 'passed', ticket: fresh.ticket }).status, 'incomplete');
     assert.equal(cli('status').resultReview, 'incomplete');
-    writeFileSync(join(root, 'hello.txt'), '再见');
+    const partialReview = cli('$kit-review-result', { focus: '重点核对前五个文件' });
+    assert.deepEqual(partialReview.coverage.files.map(row => row.path).sort(), [...files].sort());
+    const pagePassed = {
+      status: 'passed', markdown: '已验证页面交互。',
+      findings: [], checks: [{ description: '提交按钮', status: 'passed', evidence: '点击后显示已保存' }],
+      browser: { required: true, status: 'passed', reason: '涉及页面交互', tool: 'test fixture', url: 'http://localhost/',
+        scenarios: [{ steps: '点击提交', expected: '已保存', actual: '已保存', status: 'passed', evidence: '状态文本' }] },
+    };
+    const readRows = paths => paths.map(path => ({ path, status: 'reviewed', evidence: readFileSync(join(root, path), 'utf8').trim() }));
+    const partial = cli('save-review', { ...pagePassed, ticket: partialReview.ticket, coverage: readRows(files.slice(0, 5)) });
+    assert.equal(partial.status, 'incomplete');
+    assert.deepEqual(partial.coverage.files.filter(f => f.status !== 'reviewed').map(f => f.path).sort(), files.slice(5).sort());
+    const progress = cli('status').lastFileReview;
+    assert.equal(progress.total, 37);
+    assert.equal(progress.remaining, 32);
+    const continuation = cli('$kit-review-result', {}, 'two');
+    const finished = cli('save-review', { ...pagePassed, ticket: continuation.ticket, coverage: readRows(files.slice(5)) }, 'two');
+    assert.equal(finished.status, 'passed');
+    assert.equal(finished.coverage.complete, true);
+    assert.equal(cli('status').lastFileReview.remaining, 0);
+    const mixed = cli('$kit-review-result');
+    const browser = { ...pagePassed.browser, status: 'failed', scenarios: [
+      { steps: '提交', expected: '已保存', actual: '提示错误', status: 'failed', evidence: '错误提示' },
+      { steps: '刷新', expected: '保留记录', actual: '服务中断', status: 'blocked', evidence: '连接关闭' },
+    ] };
+    const report = cli('save-review', { ...pagePassed, ticket: mixed.ticket, browser, status: 'changes-requested',
+      findings: [{ id: 'R1', kind: 'defect', blocking: true, description: '提交失败', evidence: '错误提示' }] });
+    assert.equal(report.status, 'incomplete');
+    assert.equal(report.coverage.complete, true);
+    assert.equal(cli('status').repair.ok, true);
+    writeFileSync(join(root, files[0]), 'export default 200;\n');
     const stale = cli('status');
     assert.equal(stale.resultReview, 'stale');
     assert.equal(stale.nextStep, '重新评审当前交付');

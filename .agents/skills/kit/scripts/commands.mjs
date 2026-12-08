@@ -7,7 +7,7 @@ export const commands = [
   ['review-plan', '[关注点]', '由独立 Codex CLI 只读评审当前计划，解答待决问题后保存意见。'],
   ['revise-plan', '[修改重点]', '由当前会话根据已保存的计划评审和修改重点修订计划。'],
   ['implement', '', '授权独立 CLI 执行当前计划。缺少有效评审时可先评审或明确跳过本次评审。'],
-  ['review-result', '[关注点或验证要求]', '由当前会话评审实际成果，涉及网页时使用 Playwright MCP 验证指定场景。'],
+  ['review-result', '[关注点或验证要求]', '由当前会话逐文件评审交付并接续未读项，涉及网页时用 Playwright MCP 验证。'],
   [
     'fix',
     '[问题编号或修改重点]',
