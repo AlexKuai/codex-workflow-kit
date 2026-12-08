@@ -1,5 +1,7 @@
 # Codex 工作流 Kit
 
+[![离线回归](https://github.com/AlexKuai/codex-workflow-kit/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/AlexKuai/codex-workflow-kit/actions/workflows/test.yml)
+
 在同一个 Codex 终端手动推进规划、计划评审、计划修订、实现、成果评审和修复。当前主会话负责规划、修订和成果评审，网页由主会话通过 Playwright MCP 验收。计划评审、实现和修复交给独立的 Codex CLI，两端使用相同的模型与推理强度。
 
 ## 安装
