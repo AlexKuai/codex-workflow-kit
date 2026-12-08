@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,6 +18,20 @@ async function setup(t, scenario) {
   return { messages, options: { cwd, command: [process.execPath, fixture, scenario, log],
     model: 'second', effort: 'high', prompt: 'Return the result.', writing: false, schema } };
 }
+
+test('an aliased workspace sends its physical root and can read its child history', async t => {
+  const { options, messages } = await setup(t, 'normal');
+  const links = await mkdtemp(path.join(tmpdir(), 'kit-alias-'));
+  t.after(() => rm(links, { recursive: true, force: true }));
+  const alias = path.join(links, 'project');
+  await symlink(options.cwd, alias, 'junction');
+  const result = await runCodex({ ...options, cwd: alias });
+  const request = (await messages()).find(m => m.method === 'thread/start').params;
+  assert.deepEqual(request.runtimeWorkspaceRoots, [await realpath(options.cwd)]);
+  assert.equal(request.cwd, request.runtimeWorkspaceRoots[0]);
+  const turn = await readChildTurn({ ...options, cwd: alias, threadId: result.threadId });
+  assert.equal(turn.status, 'completed');
+});
 
 test('inspection reads every catalog page and limits credential information to account type', async t => {
   const { options } = await setup(t, 'normal');

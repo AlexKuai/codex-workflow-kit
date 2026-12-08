@@ -447,6 +447,22 @@ test('workflow directory links are refused and source links are inventoried with
   assert.deepEqual(fs.readdirSync(outside), ['private']);
 });
 
+test('state readers retry an unlinked inode but reject a multiply linked file', t => {
+  const { root, id } = workspace(t);
+  const file = path.join(store.taskDir(root, id), 'state.json');
+  const lstat = fs.lstatSync;
+  let hits = 0;
+  t.mock.method(fs, 'lstatSync', (name, options) => {
+    const stat = lstat(name, options);
+    if (name === file && ++hits === 1) stat.nlink = 0n;
+    return stat;
+  });
+  assert.equal(store.readTask(root, id).id, id);
+  assert.equal(hits, 2);
+  fs.linkSync(file, path.join(root, 'second-link'));
+  assert.throws(() => store.readTask(root, id), /Unsafe workflow file/);
+});
+
 test('independent writer processes serialize updates and failed updates roll back', async t => {
   const { root, id } = workspace(t);
   const before = store.readTask(root, id).revision;

@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { accessSync, constants, existsSync, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 
@@ -270,6 +270,7 @@ async function startThread(server, options) {
 // Write stages always start a dedicated, fresh thread. Read its journal without
 // resuming it or issuing another turn, even if the first acknowledgement was lost.
 export async function readChildTurn(options) {
+  options = { ...options, cwd: realpathSync(options.cwd) };
   const { threadId, turnId, cwd } = options;
   if (!threadId || [process.env.CODEX_THREAD_ID, process.env.CODEX_SESSION_ID].includes(threadId)) {
     throw new Error('Recovery requires a dedicated child thread.');
@@ -290,6 +291,8 @@ export async function readChildTurn(options) {
 
 export async function runCodex(options) {
   if (process.env.CODEX_KIT_CHILD === '1') throw new Error('Recursive Kit invocation from a child stage is blocked.');
+  // Use the same physical project path for spawn, workspace roots and reply checks.
+  options = { ...options, cwd: realpathSync(options.cwd) };
   return withServer(options, async server => {
     const started = await startThread(server, options);
     const threadId = started.thread.id;

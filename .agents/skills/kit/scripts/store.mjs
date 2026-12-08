@@ -41,6 +41,8 @@ export function taskDir(root, id) {
 function readFile(file) {
   for (let attempt = 0; attempt < 8; attempt++) {
     const prior = fs.lstatSync(file, { bigint: true });
+    // An atomic replacement may unlink this inode while lstat is collecting its metadata.
+    if (prior.isFile() && prior.nlink === 0n) continue;
     if (!prior.isFile() || prior.nlink !== 1n) throw Error('Unsafe workflow file: ' + file);
     const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
     try {
