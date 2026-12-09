@@ -1,7 +1,9 @@
 # 决策与问答
 
-只有会改变目标、范围、验收或授权的分歧才提问。需求与范围问题先用 runner 保存。规划前的评审选择使用 `plan` 已返回的 `choiceKey` 直接提问。调用主终端的原生问题卡片，附 2–3 个有意义的选项和取舍。工具未提供或确实无法渲染时，在聊天中给出同样的编号选项并等待。收到的每个答案立即按持久化 ID 保存，支持自填与部分回答。权限请求由 Codex 权限系统处理。
+只问影响目标、范围、验收或授权的分歧。权限审批交给 Codex。规划前的评审选择沿用 `plan` 的 `choiceKey`。其余主会话问题先 `ask` 保存。有选项时用原生卡片展示原题和取舍，无选项时请用户直接作答。每个真实回答立即按问题 UUID 保存。
 
-有分歧时运行 `ask`，例如 `{"questions":[{"id":"audience","question":"谁会看报告？","options":["内部团队","外部客户"]}]}`。无草稿的模型或实施决策还需传发起阶段 `phase`（model / review-plan / implement / fix）。返回的 UUID 用于 `answer {"answers":[{"id":"返回的 UUID","answer":"外部客户"}]}`。子 CLI 的问题已由 runner 保存，直接展示和回答即可。
+已保存的问题遇到空答、关闭或部分回答，保留缺答项并停下。说明「〈题目〉仍待选择。回复『继续』或用 `$kit-resume` 重开，也可回复编号」，按原顺序列出选项。仅工具明确报告超时才称超时。用户要求接续时运行 `resume --compact`，仅将 `pending` 原题、原选项重开为卡片，复用原 UUID。卡片不可用时展示相同编号等待。勿重复建题、自动重弹或代选推荐项。
 
-提问时可传稳定的 `requestId` 以便重放。当组未答完时先接续原问题。选择多项时传 `answer {"answers":[{"id":"问题 UUID","answers":["选项一","选项二"]}]}`，自由文字使用 `answer` 字段。用户仅要求解释时调用 `explain-question {"id":"问题 UUID"}`，依原问题解释选项。更正仍可修改的答案用 `correct-answer`，空白或关闭卡片保留待答状态。恢复时显示已保存项及缺答项。可读问答副本导出失败时，根据返回的提醒区分已保存的答案和待导出的文件；通过 `export-questions` 重试。
+`ask` 示例：`{"questions":[{"id":"audience","question":"谁会看报告？","options":["内部团队","外部客户"]}]}`。可传稳定 `requestId` 重放。无草稿决策需传原 `phase`（model / review-plan / implement / fix）。子 CLI 已存题，直接展示。
+
+编号能唯一定位原题和选项时提交 `answer {"answers":[{"id":"问题 UUID","optionNumber":2}]}`。有歧义就重开相关待答题。明确文字用 `answer` 字段，多选用 `answers` 数组。解释用 `explain-question {"id":"问题 UUID"}`，更正用 `correct-answer`。可读副本导出失败时按提醒用 `export-questions` 重试。

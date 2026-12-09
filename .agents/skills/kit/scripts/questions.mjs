@@ -108,7 +108,14 @@ export function answerQuestions(root, id, p, { correct = false, session } = {}) 
     let changed = false, draftChanged = false;
     for (const a of p.answers) {
       const q = s.questions.find(item => item.id === a?.id);
-      const answer = a?.answers ?? a?.answer;
+      let answer = a?.answers ?? a?.answer;
+      if (a?.optionNumber !== undefined) {
+        const number = a.optionNumber;
+        if (a.answers !== undefined || a.answer !== undefined || !Number.isSafeInteger(number) ||
+            number < 1 || number > (q?.options?.length ?? 0)) throw Error('请核对原问题和选项编号');
+        const selected = q.options[number - 1];
+        answer = typeof selected === 'string' ? selected : selected.label;
+      }
       if (!q || seen.has(q.id) || (a.answers !== undefined && (!Array.isArray(a.answers) || a.answer !== undefined)) ||
           !values(answer).length || !values(answer).every(nonblank)) throw Error('问题 ID 重复、答案缺失或无效');
       seen.add(q.id);

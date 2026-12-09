@@ -377,7 +377,8 @@ async function main(action, args, views) {
       store.openPlanDraft(root, id);
       state = store.readTask(root, id);
     }
-    return { ...await summary(), questions: questions.questionView(state),
+    const view = questions.questionView(state);
+    return { ...await summary(), pending: view.pending, questions: view,
       reviewNotes: state.reviewNotes?.[state.draft?.ticket?.token] ?? null };
   }
   if (action === 'status') return summary();
