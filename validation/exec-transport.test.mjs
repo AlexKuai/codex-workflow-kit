@@ -10,7 +10,9 @@ const command = [process.execPath, fileURLToPath(new URL('./fixtures/exec-cli.mj
 const schema = { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'], additionalProperties: false };
 
 function fixture(t, mode) {
-  const area = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-exec-test-'));
+  // Native host records use the resolved working directory; temp paths can
+  // include a macOS symlink or the Windows runner account's short name.
+  const area = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'kit-exec-test-')));
   t.after(() => fs.rmSync(area, { recursive: true, force: true }));
   const cwd = path.join(area, 'project with spaces');
   const home = path.join(area, 'home');
