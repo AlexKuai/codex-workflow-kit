@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { reviewIndex, reviewText } from './fixtures/review-input.mjs';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -13,7 +13,7 @@ process.env.CODEX_THREAD_ID = host;
 const settings = { model: 'review-model', effort: 'high' };
 const inspect = async () => ({ hostSettings: settings, models: [{ id: settings.model, efforts: ['high'] }] });
 const report = { status: 'passed', markdown: 'Checked the note', findings: [], coverage: [],
-  checks: [{ description: 'Read', status: 'passed', evidence: 'Read the note' }],
+  checks: [{ description: '原始需求逐项核对', status: 'passed', evidence: 'The plan calls for reading the note and the delivery reports its content.' }],
   browser: { required: false, status: 'not-applicable', reason: 'Text only', scenarios: [] } };
 function setup(t) {
   const root = mkdtempSync(join(tmpdir(), 'kit-result-run-'));
@@ -215,5 +215,41 @@ for (const status of ['completed', 'failed']) {
       text: JSON.stringify({ ...report, browser }), observations: [{ id: 'second-click', type: 'playwright', tool: 'browser_click', status }] }) });
     assert.equal(recovery.review.status, status === 'completed' ? 'passed' : 'incomplete');
     assert.equal(recovery.review.browser.status, status === 'completed' ? 'passed' : 'blocked');
+  });
+}
+
+for (const denied of [false, true]) {
+  test('recovery keeps the named check exit code in a ' + (denied ? 'denied browser turn' : 'completed review'), async t => {
+    const { root, id } = await delivered(t);
+    const check = { name: 'project test', command: ['node', 'verify.mjs'] };
+    mkdirSync(join(root, '.codex'), { recursive: true });
+    writeFileSync(join(root, '.codex', 'kit.json'), JSON.stringify({ checks: [check] }));
+    const failed = { type: 'command', id: 'rerun', cwd: root, argv: check.command, status: 'failed', exitCode: 2 };
+    await assert.rejects(execute(root, id, 'review-result', { browserRequired: denied }, { inspect, transport: async o => {
+      await o.onThread('reviewer', settings);
+      o.onTurnSending();
+      o.onTurnAcknowledged('review-turn');
+      o.onObservation(failed);
+      // The final execution was observed live but is absent from the recovered history.
+      o.onObservation({ ...failed, id: 'final-run', exitCode: 3 });
+      if (denied) o.onApproval({ requestId: 'denial', kind: 'playwright', status: 'denied', reason: 'Click denied' });
+      throw Error('connection lost');
+    } }), /connection lost/u);
+    const receipt = { ...report, coverage: [{ path: '.codex/kit.json', status: 'reviewed', evidence: 'Read the test argv.' }],
+      namedChecks: [{ ...check, status: 'passed', exitCode: 0, evidence: 'Reviewer claimed success' }] };
+    const recovered = await recoverReview(root, id, { readTurn: async () => ({
+      turnId: 'review-turn', status: denied ? 'interrupted' : 'completed', text: denied ? undefined : JSON.stringify(receipt),
+      observations: [
+        { ...failed, id: 'first-run', exitCode: 0, status: 'completed' },
+        // A replay can omit argv/cwd. The same live item's verified exit code is still available.
+        { type: 'command', id: failed.id, status: failed.status, exitCode: failed.exitCode },
+      ],
+    }) });
+    assert.equal(recovered.review.receiptSource, denied ? 'child-interruption' : 'child-history');
+    assert.equal(recovered.review.status, denied ? 'incomplete' : 'changes-requested');
+    const [result] = recovered.review.projectCheckReview.evidence;
+    assert.equal(result.reviewerObserved.ran, 3);
+    assert.equal(result.reviewerObserved.lastExitCode, 3);
+    assert.equal(result.reviewerObserved.verification, denied ? 'failed' : 'conflict');
   });
 }

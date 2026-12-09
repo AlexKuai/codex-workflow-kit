@@ -67,8 +67,11 @@ for (const git of [false, true]) {
     }
     writeFileSync(config, JSON.stringify({ snapshot: { excludeFiles: ['test.db', 'log.txt'] } }));
     assert.equal(cli('status').resultReview, 'stale');
-    reviewer.reply(textReview([...review.coverage.files, { path: '.codex/kit.json', change: 'modified' }]
-      .map(row => ({ path: row.path, status: 'reviewed', evidence: row.change + ' ' + row.path }))));
+    const refreshed = textReview([...review.coverage.files, { path: '.codex/kit.json', change: 'modified' }]
+      .map(row => ({ path: row.path, status: 'reviewed', evidence: row.change + ' ' + row.path })));
+    refreshed.checks.push({ description: '原始需求逐项核对', status: 'passed',
+      evidence: 'D1 covers fixture reorganization. The before and after snapshots show the planned file changes.' });
+    reviewer.reply(refreshed);
     const report = cli('review-result');
     assert.notEqual(report.hash, review.hash);
     assert.equal(report.status, 'passed');

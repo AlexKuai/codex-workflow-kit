@@ -16,6 +16,7 @@ import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { reviewerFixture, textReview } from './fixtures/reviewer.mjs';
+import { reviewIndex, reviewText } from './fixtures/review-input.mjs';
 import { commands } from '../.agents/skills/kit/scripts/commands.mjs';
 
 function copyKit(source, target) {
@@ -183,6 +184,8 @@ for (const git of [false, true])
     reviewer.reply(textReview(checkedFile));
     const passed = cli('$kit-review-result');
     assert.equal(passed.status, 'passed');
+    const invocation = JSON.parse(readFileSync(join(reviewer.env.CODEX_HOME, 'invocation.json'), 'utf8'));
+    assert.ok(!reviewIndex(invocation.prompt).sections.includes('skippedPlanReview'));
     assert.equal(passed.nextCommand, '$kit-plan');
     for (const cmd of ['$kit-new', '$kit-plan', '$kit-review-result']) assert.ok(passed.nextStep.includes(cmd));
     writeFileSync(file, '您好');
@@ -249,10 +252,18 @@ test('copied independent reviewer verifies named checks and exposes configuratio
   reviewer.reply(textReview());
   const missing = cli('review-result');
   assert.equal(missing.status, 'incomplete');
+  assert.equal(missing.checks.find(row => row.description === '原始需求逐项核对').status, 'blocked');
+  const invocation = JSON.parse(readFileSync(join(reviewer.env.CODEX_HOME, 'invocation.json'), 'utf8'));
+  assert.match(invocation.prompt, /本次实施明确跳过计划评审/);
+  assert.deepEqual(JSON.parse(reviewText(invocation.prompt, 'skippedPlanReview')), {
+    runId: start.runId, planVersion: 1, workspaceHash: start.beforeHash,
+  });
   assert.equal(missing.projectCheckReview.missing[0].name, name);
   const actual = spawnSync(process.execPath, [command[1]], { cwd: root, encoding: 'utf8' });
   assert.equal(actual.status, 0, actual.stderr);
-  reviewer.reply({ ...textReview(), namedChecks: [{ name, command, status: 'passed', exitCode: 0, evidence: actual.stdout.trim() }] });
+  reviewer.reply({ ...textReview(), checks: [{ description: '原始需求逐项核对', status: 'passed',
+    evidence: 'The request to verify the example is in D1 and the independently observed output matches.' }],
+    namedChecks: [{ name, command, status: 'passed', exitCode: 0, evidence: actual.stdout.trim() }] });
   const passed = cli('review-result');
   assert.equal(passed.status, 'passed');
   assert.equal(passed.nextCommand, '$kit-plan');

@@ -1,5 +1,7 @@
 import { commandEvidence, sameCommandWorkspace, verifyCheckObservations } from './command-evidence.mjs';
 
+export const requirementCheck = '原始需求逐项核对';
+
 // Structured output uses nullable fields for optional evidence.
 const text = { type: 'string' };
 const choice = (...values) => ({ type: 'string', enum: values });
@@ -34,7 +36,7 @@ function approvalReason(run, observations) {
 
 // No model report is available for a terminated review. Only publish facts from
 // the child journal; the coverage ledger keeps every unverified file outstanding.
-export function interruptedResultReport(run, observations) {
+export function interruptedResultReport(run, observations, root) {
   const reason = approvalReason(run, observations) || '独立评审回合已结束，没有提交最终场景结果。';
   const checkpoints = run.reviewCheckpoints ?? [];
   const steps = checkpoints.map(entry => entry.text);
@@ -43,11 +45,19 @@ export function interruptedResultReport(run, observations) {
     checks: [{ description: '取得独立评审结论并完成剩余验收', status: 'blocked', evidence: reason }],
     browser: { required: true, status: 'blocked', reason, scenarios: [] }, checkpoints,
   };
-  return resultReviewReport(report, run, observations);
+  return resultReviewReport(report, run, observations, root);
 }
 
 export function resultReviewReport(input, run, observations = [], root) {
   const report = validateReport(input, !!run.reviewMaterials);
+  if (run.skippedPlanReview) {
+    const checks = report.checks.filter(check => check.description === requirementCheck);
+    if (checks.length !== 1 || checks[0].status === 'not-applicable') {
+      const check = { description: requirementCheck, status: 'blocked', evidence: '缺少逐项对照原始需求、计划和交付的独立结论。' };
+      report.checks = [...report.checks.filter(row => row.description !== requirementCheck), check];
+      report.status = 'incomplete';
+    }
+  }
   delete report.reviewerCommandChecks;
   if (run.projectChecks?.length) {
     const scoped = observations.filter(item => item.type === 'command' && sameCommandWorkspace(item.cwd, root) &&

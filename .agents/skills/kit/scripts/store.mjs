@@ -1510,7 +1510,7 @@ export function saveReview(root, id, kind, ticket, report, { hostReceipt, recove
         }
       }
       const notes = [report.markdown, scopeNotes, checkLines.join('\n')].filter(Boolean).join('\n\n');
-      review.markdown = coverageMarkdown(notes, review.status, review.coverage, review.findings);
+      review.markdown = coverageMarkdown(notes, review.status, review.coverage, review.findings, report.checks);
     }
     if (hostReceipt) {
       review.submissionHash = reportHash(report);
@@ -1567,10 +1567,11 @@ function evaluateGate(root, state, action, { skipReview = false, ids, reviewToke
         if (review.status !== 'passed' || review.findings.some(f => f.blocking)) return denied('Revise the plan or resolve its review findings');
         if (review.version === planVersion) {
           const check = receipt();
-          if (skipReview === true || review.hash === check.hash) return check;
+          if (review.hash === check.hash) return check;
+          if (skipReview === true) return { ...check, skippedPlanReview: true };
         }
       }
-      if (skipReview === true) return receipt();
+      if (skipReview === true) return { ...receipt(), skippedPlanReview: true };
       return denied('Review the current plan and workspace, or explicitly skip plan review');
     }
     const review = state.resultReview;

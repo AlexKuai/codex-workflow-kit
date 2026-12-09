@@ -214,7 +214,7 @@ export function saveCoverage(expected, submitted = []) {
   }), expected.issues, expected.rules, expected.ruleChanges);
 }
 
-export function coverageMarkdown(markdown, status, coverage, findings) {
+export function coverageMarkdown(markdown, status, coverage, findings, checks = []) {
   const count = key => coverage.files.filter(file => file.status === key).length;
   const lines = ['# 成果评审', '', '最终结论：' + status, '',
     `逐文件覆盖：共 ${coverage.files.length} 项，已评 ${count('reviewed')}，部分评审 ${count('partial')}，未读 ${count('unread')}，排除 ${count('excluded')}。`];
@@ -222,6 +222,12 @@ export function coverageMarkdown(markdown, status, coverage, findings) {
   if (coverage.rules) lines.push('', '本次快照扫描规则：' + JSON.stringify(coverage.rules));
   for (const transition of coverage.ruleChanges ?? []) {
     lines.push('', '扫描范围变化：' + JSON.stringify(transition));
+  }
+  if (checks.length) {
+    lines.push('', '## 检查结果', '');
+    for (const check of checks) {
+      lines.push('    ' + [check.status, JSON.stringify(check.description), JSON.stringify(check.evidence)].join('  '));
+    }
   }
   const defects = findings.filter(finding => finding.kind === 'defect');
   if (defects.length) {
