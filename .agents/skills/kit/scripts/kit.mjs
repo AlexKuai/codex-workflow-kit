@@ -445,7 +445,12 @@ async function main(action, args, views) {
     return { ...store.beginReview(root, id, 'result', { draft: true, returnDraft: true, focus: p.focus ?? '' }), projectChecks: projectChecksView(root) };
   }
   if (action === 'save-plan') return store.savePlan(root, id, p, { requireDraft: true });
-  if (action === 'save-review') return store.saveHostReview(root, id, p, resultReport);
+  if (action === 'save-review') {
+    const report = store.saveHostReview(root, id, p, resultReport);
+    state = store.readTask(root, id);
+    const { nextStep, nextCommand } = await summary();
+    return { ...report, nextStep, nextCommand };
+  }
   if (action === 'restart-review') {
     if (state.draft?.phase !== 'review' || state.run) fail('没有进行中的成果评审');
     return { ...store.beginReview(root, id, 'result', { draft: true, refresh: true, returnDraft: true }), projectChecks: projectChecksView(root) };

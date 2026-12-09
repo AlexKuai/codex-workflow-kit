@@ -572,7 +572,11 @@ function nextStep(state, verified) {
     if (verified?.resultReview === 'stale') return '重新评审当前交付';
     if (verified?.resultReview === 'unverified') return '核对成果评审是否仍有效';
     if (review.status === 'passed' && (review.coverageVersion !== 1 || !review.coverage?.complete)) return '重新核对逐文件评审覆盖';
-    if (review.status === 'passed') return verified ? '成果评审已通过。自测有新发现可补评；同一任务调整方案可继续规划' : '核对已通过的成果评审是否仍有效';
+    if (review.status === 'passed') {
+      if (!verified) return '核对已通过的成果评审是否仍有效';
+      if (review.approvedSuggestionIds?.length) return '已批准的范围内建议可按编号交给 $kit-fix，同一任务调整方案可用 $kit-plan';
+      return '本轮可以结束。如需调整同一任务的方案，用 $kit-plan <补充需求或讨论内容>。自测发现问题时，用 $kit-review-result <复现步骤>。';
+    }
     if (review.findings.some(f => f.kind === 'defect')) return verified?.repair?.ok ? '按成果评审修复缺陷' : '核对已记录的待修缺陷';
     if (review.findings.some(f => f.kind === 'environment')) return '恢复环境后重新评审成果';
     return '继续核对成果评审';

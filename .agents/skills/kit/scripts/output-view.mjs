@@ -45,7 +45,7 @@ function planReceipt(plan) {
 function reportReceipt(report) {
   if (!report) return report;
   return { ...fields(report, ['id', 'action', 'kind', 'token', 'status', 'outcome', 'planVersion', 'version',
-    'artifact', 'deliveryId', 'childExecution', 'changesDetected', 'contractWarnings', 'commandSummary', 'commandLog', 'error', 'threadId', 'model', 'effort', 'stageModel', 'reviewScope', 'unreviewed', 'approvedSuggestionIds']),
+    'artifact', 'deliveryId', 'childExecution', 'changesDetected', 'contractWarnings', 'commandSummary', 'commandLog', 'error', 'threadId', 'model', 'effort', 'stageModel', 'reviewScope', 'unreviewed', 'approvedSuggestionIds', 'nextStep', 'nextCommand']),
     findingCount: report.findings?.length, deliverableCount: report.deliverables?.length,
     unfinishedCount: report.unfinished?.length, firstUnfinished: preview(report.unfinished?.[0]), coverage: coverageSummary(report.coverage) };
 }
