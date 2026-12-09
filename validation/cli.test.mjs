@@ -36,8 +36,8 @@ for (const git of [false, true])
     const skills = join(root, '.agents', 'skills');
     const folder = join(skills, 'kit');
     copyKit(fileURLToPath(new URL('../.agents/skills/', import.meta.url)), skills);
-    function cli(action, input = {}, session = 'one') {
-      const p = spawnSync(process.execPath, [join(folder, 'scripts', 'kit.mjs'), action, '--stdin'], {
+    function cli(action, input = {}, session = 'one', flags = []) {
+      const p = spawnSync(process.execPath, [join(folder, 'scripts', 'kit.mjs'), action, ...flags, '--stdin'], {
         cwd: root,
         env: { ...process.env, CODEX_THREAD_ID: session, CODEX_KIT_CHILD: '' },
         input: JSON.stringify(input),
@@ -178,6 +178,7 @@ for (const git of [false, true])
     const readRows = paths => paths.map(path => ({ path, status: 'reviewed', evidence: readFileSync(join(root, path), 'utf8').trim() }));
     const partial = cli('save-review', { ...pagePassed, ticket: partialReview.ticket, coverage: readRows(files.slice(0, 5)) });
     assert.equal(partial.status, 'incomplete');
+    assert.equal(partial.nextCommand, '$kit-review-result');
     assert.deepEqual(partial.coverage.files.filter(f => f.status !== 'reviewed').map(f => f.path).sort(), files.slice(5).sort());
     const progress = cli('status').lastFileReview;
     assert.equal(progress.total, 37);
@@ -186,7 +187,16 @@ for (const git of [false, true])
     const finished = cli('save-review', { ...pagePassed, ticket: continuation.ticket, coverage: readRows(files.slice(5)) }, 'two');
     assert.equal(finished.status, 'passed');
     assert.equal(finished.coverage.complete, true);
-    assert.equal(cli('status').lastFileReview.remaining, 0);
+    const finishedStatus = cli('status');
+    assert.equal(finishedStatus.lastFileReview.remaining, 0);
+    assert.equal(finished.nextCommand, '$kit-plan');
+    assert.match(finished.nextStep, /本轮可以结束/);
+    assert.equal(finished.nextStep, finishedStatus.nextStep);
+    assert.equal(finished.nextCommand, finishedStatus.nextCommand);
+    const replay = cli('save-review', { ticket: continuation.ticket }, 'two', ['--compact']);
+    assert.equal(replay.token, finished.token);
+    assert.equal(replay.nextCommand, finished.nextCommand);
+    assert.equal(replay.nextStep, finished.nextStep);
     const extra = join(root, 'next-round-input.txt');
     writeFileSync(extra, '补充资料');
     const suggestion = cli('$kit-plan', { focus: '参考新增资料' });
@@ -203,6 +213,7 @@ for (const git of [false, true])
     const report = cli('save-review', { ...pagePassed, ticket: mixed.ticket, browser, status: 'changes-requested',
       findings: [{ id: 'R1', kind: 'defect', blocking: true, description: '提交失败', evidence: '错误提示' }] });
     assert.equal(report.status, 'incomplete');
+    assert.equal(report.nextCommand, '$kit-fix');
     assert.equal(report.coverage.complete, true);
     assert.equal(cli('status').repair.ok, true);
     writeFileSync(join(root, files[0]), 'export default 200;\n');
@@ -211,6 +222,7 @@ for (const git of [false, true])
     assert.equal(stale.nextStep, '重新评审当前交付');
     assert.equal(cli('help').next, stale.nextCommand);
     assert.equal(stale.nextCommand, '$kit-review-result');
+    assert.throws(() => cli('save-review', { ticket: mixed.ticket }), /票据或重试内容已变化/);
     const focus = '在原任务中采用用户选定的新方案';
     const { advice } = cli('$kit-plan', { focus });
     assert.equal(advice.recommended, 'review');
@@ -285,11 +297,19 @@ test('copied host independently verifies named checks and exposes configuration 
   assert.equal(cli('save-review', { ticket: draft.ticket }).token, draft.ticket.token);
   const failDraft = cli('review');
   const failure = { name, command, status: 'failed', exitCode: 1, evidence: 'Example exited with a module error' };
-  assert.equal(cli('save-review', { ...report, ticket: failDraft.ticket, namedChecks: [failure] }).status, 'changes-requested');
+  const failed = cli('save-review', { ...report, status: 'changes-requested', ticket: failDraft.ticket, namedChecks: [failure],
+    findings: [{ id: 'R1', kind: 'defect', blocking: true, description: 'Unexpected example output', evidence: failure.evidence }] });
+  assert.equal(failed.status, 'changes-requested');
+  assert.equal(failed.nextCommand, '$kit-fix');
+  writeFileSync(join(root, 'example file.mjs'), 'console.log("verified example after repair");');
   const actual = spawnSync(command[0], command.slice(1), { cwd: root, encoding: 'utf8' });
   assert.equal(actual.status, 0, actual.stderr);
-  const passed = cli('save-review', { ...report, ticket: cli('review').ticket,
+  const passed = cli('save-review', { ...report, ticket: cli('review').ticket, markdown: 'Rechecked R1 after repair',
+    coverage: [{ path: 'example file.mjs', status: 'reviewed', evidence: actual.stdout.trim() }],
     namedChecks: [{ name, command, status: 'passed', exitCode: actual.status, evidence: actual.stdout.trim() }] });
   assert.equal(passed.status, 'passed');
+  assert.deepEqual(passed.findings, []);
+  assert.equal(passed.nextCommand, '$kit-plan');
+  assert.match(passed.nextStep, /本轮可以结束/);
   assert.match(readFileSync(join(task.taskDir, passed.artifact), 'utf8'), /verified example/);
 });
