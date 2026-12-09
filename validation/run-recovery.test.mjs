@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { execute, pollRun, reconcile, recoverReview, resumeWrite } from '../.agents/skills/kit/scripts/runner.mjs';
 import { answerQuestions } from '../.agents/skills/kit/scripts/questions.mjs';
-import { claimRunSession, createTask, readTask, savePlan, useTask } from '../.agents/skills/kit/scripts/store.mjs';
+import { beginReview, claimRunSession, createTask, gate, readTask, savePlan, saveReview, taskDir, taskSummary, useTask } from '../.agents/skills/kit/scripts/store.mjs';
+import { compactOutput } from '../.agents/skills/kit/scripts/output-view.mjs';
 
 const original = 'first-host', successor = 'second-host';
 process.env.CODEX_THREAD_ID = original;
@@ -102,7 +103,126 @@ test('completed write without a receipt preserves partial changes for inspection
   const recovered = await resumeWrite(root, id, { ...deps, runId });
   assert.equal(recovered.delivery.changesDetected, true);
   assert.equal(recovered.delivery.status, 'needs-inspection');
+  assert.equal(recovered.delivery.childExecution.status, 'blocked');
+  assert.equal(recovered.delivery.childExecution.receiptSource, null);
   assert.equal(pollRun(root, id, { runId }).run.turnCompleted.status, 'completed');
+});
+
+test('pending and denied approvals remain visible when later host edits pass review', async t => {
+  const { root, id } = task(t);
+  const blocked = { requestId: 'rpc-1', kind: 'command', status: 'denied', reason: 'User declined this command' };
+  await assert.rejects(execute(root, id, 'implement', { skipReview: true }, { inspect, transport: async o => {
+    await o.onThread('writer', settings);
+    o.onTurnSending();
+    o.onTurnAcknowledged('write-turn');
+    o.onApproval({ ...blocked, status: 'pending', reason: 'Awaiting native approval', scope: 'workspace command' });
+    o.onApproval({ requestId: 'rpc-2', kind: 'file-change', status: 'pending', scope: 'one file' });
+    const waiting = compactOutput('poll', pollRun(root, id));
+    assert.equal(waiting.live, true);
+    assert.equal(waiting.run.childExecution.status, 'waiting-approval');
+    assert.equal(waiting.run.pendingApprovalCount, 2);
+    assert.deepEqual(waiting.run.pendingApprovals.map(a => a.scope), ['workspace command', 'one file']);
+    assert.deepEqual(waiting.run.approvalCommand, ['codex', 'resume', '--remote', 'unix://', 'writer']);
+    assert.equal(waiting.questions.length, 0);
+    o.onApproval({ requestId: 'rpc-2', kind: 'file-change', status: 'withdrawn' });
+    assert.deepEqual(pollRun(root, id).run.pendingApprovals.map(a => a.requestId), ['rpc-1']);
+    o.onApproval(blocked);
+    throw Error(blocked.reason);
+  } }), /User declined/);
+  const runId = readTask(root, id).run.id;
+  const deps = { readTurn: async () => ({ status: 'interrupted', turnId: 'write-turn' }),
+    transport: () => assert.fail('dispatched another writer') };
+  assert.equal((await resumeWrite(root, id, deps)).next, 'inspect');
+  writeFileSync(join(root, 'note.txt'), 'Written by host after denial');
+  const result = compactOutput('reconcile', await reconcile(root, id, { ...deps, runId, confirmedStopped: true }));
+  assert.equal(result.delivery.changesDetected, true);
+  assert.equal(result.delivery.childExecution.receiptSource, null);
+  assert.equal(result.delivery.childExecution.status, 'blocked');
+  const ticket = beginReview(root, id, 'result');
+  const review = saveReview(root, id, 'result', ticket, { status: 'passed', markdown: 'Reviewed the host output.', findings: [],
+    coverage: [{ path: 'note.txt', status: 'reviewed', evidence: 'Read host note.' }] });
+  assert.equal(review.status, 'passed');
+  const summary = taskSummary(readTask(root, id));
+  assert.equal(summary.stage, 'review');
+  assert.equal(summary.childExecution.status, 'blocked');
+  const archived = compactOutput('poll', pollRun(root, id, { runId })).run;
+  assert.equal(archived.lastApprovalBlock.reason, blocked.reason);
+  assert.equal(archived.childExecution.status, 'blocked');
+  assert.equal(archived.error, blocked.reason);
+});
+
+test('recovery queries the original native daemon and keeps a live child after the worker exits', async t => {
+  const { root, id } = task(t);
+  await assert.rejects(execute(root, id, 'implement', { skipReview: true }, { inspect, transport: async o => {
+    await o.onThread('writer', { ...settings, approvalHost: 'native-daemon' });
+    o.onTurnSending();
+    o.onTurnAcknowledged('write-turn');
+    throw Error('worker lost its connection');
+  } }), /lost its connection/);
+  const { runId } = pollRun(root, id);
+  const readTurn = async ({ approvalHost, threadId, turnId }) => {
+    assert.equal(approvalHost, 'native-daemon');
+    assert.equal(threadId, 'writer');
+    assert.equal(turnId, 'write-turn');
+    return { status: 'inProgress', turnId };
+  };
+  const result = await reconcile(root, id, { runId, confirmedStopped: true, readTurn });
+  assert.equal(result.evidence.threadStatus, 'inProgress');
+  assert.equal(result.next, 'inspect');
+  assert.equal(pollRun(root, id, { runId }).current, true);
+});
+
+test('a recovered successful receipt after a denied tool call retains both outcomes on the correct turn', async t => {
+  const { root, id } = task(t);
+  await assert.rejects(execute(root, id, 'implement', { skipReview: true }, { inspect, transport: async o => {
+    await o.onThread('writer', settings);
+    o.onTurnSending();
+    o.onTurnAcknowledged('write-turn');
+    o.onApproval({ requestId: 'rpc', kind: 'command', status: 'denied', reason: 'First operation denied' });
+    throw Error('connection lost');
+  } }));
+  const text = JSON.stringify({ outcome: 'completed', markdown: 'Used a permitted operation', unfinished: [],
+    deliverables: [{ id: 'D1', status: 'completed', evidence: 'note.txt' }],
+    verification: [{ description: 'Read note', status: 'passed', evidence: 'note.txt' }] });
+  const inspectOther = await reconcile(root, id, { readTurn: async () => ({ status: 'completed', text, turnId: 'wrong-turn' }) });
+  assert.equal(inspectOther.next, 'inspect');
+  const result = await reconcile(root, id, { readTurn: async () => ({ status: 'completed', text, turnId: 'write-turn' }) });
+  assert.equal(result.delivery.childExecution.status, 'completed');
+  assert.equal(result.delivery.childExecution.receiptSource, 'child-history');
+  assert.equal(pollRun(root, id).run.lastApprovalBlock.reason, 'First operation denied');
+});
+
+test('a verified saved child response recovers after archive publication failed', async t => {
+  const { root, id } = task(t);
+  const text = JSON.stringify({ outcome: 'completed', markdown: 'Wrote the note', unfinished: [],
+    deliverables: [{ id: 'D1', status: 'completed', evidence: 'note.txt' }],
+    verification: [{ description: 'Read note', status: 'passed', evidence: 'note.txt' }] });
+  await assert.rejects(execute(root, id, 'implement', { skipReview: true }, { inspect, transport: async o => {
+    await o.onThread('writer', settings);
+    o.onTurnSending();
+    o.onTurnAcknowledged('write-turn');
+    o.onTurnCompleted({ status: 'completed', turnId: 'write-turn' });
+    writeFileSync(join(root, 'note.txt'), 'note');
+    writeFileSync(join(taskDir(root, id), readTask(root, id).run.id + '.md'), 'existing file');
+    return { threadId: 'writer', ...settings, text };
+  } }), /EEXIST/);
+  const recovery = await resumeWrite(root, id, { readTurn: async () => ({ status: 'unavailable' }) });
+  assert.equal(recovery.delivery.childExecution.status, 'completed');
+  assert.equal(recovery.delivery.childExecution.receiptSource, 'saved-response');
+  assert.equal(pollRun(root, id).run.status, 'completed');
+});
+
+test('a permissions failure before dispatch retains the refusal instead of launching a new process', async t => {
+  const { root, id } = task(t);
+  const denied = Object.assign(Error('Host is read-only'), { code: 'KIT_APPROVAL_BLOCKED' });
+  await assert.rejects(execute(root, id, 'implement', { skipReview: true }, { inspect, transport: async () => { throw denied; } }));
+  const result = await resumeWrite(root, id, { inspect: () => assert.fail('auto-retried a refused write') });
+  assert.equal(result.delivery.childExecution.status, 'blocked');
+  assert.equal(result.delivery.childExecution.executor, 'unknown');
+  assert.equal(result.delivery.error, denied.message);
+  assert.equal(pollRun(root, id).run.lastApprovalBlock.reason, denied.message);
+  assert.equal(gate(root, id, 'implement', { skipReview: true }).ok, false);
+  assert.equal(gate(root, id, 'implement', { skipReview: true, retryDeliveryId: result.delivery.id }).ok, true);
 });
 
 test('review reconnect distinguishes busy, unavailable and confirmed missing, then rebuilds only the named run', async t => {
@@ -217,5 +337,7 @@ test('exec recovery keeps the original transport and requires independently veri
   assert.equal(recovered.delivery.status, 'needs-inspection');
   assert.equal(recovered.delivery.changesDetected, true);
   assert.ok(recovered.delivery.rawFile);
+  assert.equal(recovered.delivery.childExecution.receiptSource, null);
+  assert.equal(recovered.delivery.childExecution.status, 'blocked');
   assert.equal(readTask(root, id).runs.at(-1).actualModel, null);
 });

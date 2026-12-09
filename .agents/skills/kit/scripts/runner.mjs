@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { beginReview, gate, readSnapshot, readTask, saveReview, snapshot, taskDir, Unchanged, updateTask } from './store.mjs';
+import { beginReview, childExecution, gate, readSnapshot, readTask, runView, saveReview, snapshot, taskDir, Unchanged, updateTask, verifiedChild } from './store.mjs';
 import { prepareTaskSnapshot } from './snapshot-backup.mjs';
 import { installedFiles, installationChanges } from './package-files.mjs';
 import { rulesDigest } from './snapshot.mjs';
@@ -168,9 +168,14 @@ export function pollRun(root, id, { runId } = {}) {
     : state.run ?? state.runs?.at(-1);
   if (runId && !run) throw Error('运行 ID 不属于当前任务。');
   const current = !!run && run.id === state.run?.id;
-  return { taskId: id, runId: run?.id ?? null, run: run ?? null, current,
+  return { taskId: id, runId: run?.id ?? null, run: runView(run), current,
     live: current && runIsLive(run),
     questions: current ? state.questions.filter(q => q.runId === run.id && !q.closed && !q.submittedAt) : [] };
+}
+
+function activityStatus(state) {
+  return state.run.pendingApprovals?.length || state.questions.some(q => q.runId === state.run.id && !q.closed && !q.submittedAt)
+    ? 'waiting' : 'running';
 }
 
 async function ask(root, id, runId, phase, questions, signal, notify, requestId) {
@@ -196,7 +201,7 @@ async function ask(root, id, runId, phase, questions, signal, notify, requestId)
         const replay = entries.every(e => s.questions.some(q => q.id === e.id && q.submittedAt));
         const answers = submittedAnswers(s, entries);
         if (replay) return new Unchanged(answers);
-        s.run.status = s.questions.some(q => q.runId === runId && !q.closed && !q.submittedAt) ? 'waiting' : 'running';
+        s.run.status = activityStatus(s);
         return answers;
       });
     }
@@ -213,7 +218,7 @@ function withdrawQuestions(root, id, runId, requestId) {
       q.closedReason = 'request-withdrawn';
       delete q.submittedAt;
     }
-    s.run.status = s.questions.some(q => q.runId === runId && !q.closed && !q.submittedAt) ? 'waiting' : 'running';
+    s.run.status = activityStatus(s);
   });
 }
 
@@ -256,7 +261,7 @@ function baseline(root, id, run) {
   return readSnapshot(root, id, run.beforeFile, run.beforeHash);
 }
 
-function deliveryRecord(root, id, run, contract, parsed, error, before = baseline(root, id, run), after = prepareTaskSnapshot(root, id).publish()) {
+function deliveryRecord(root, id, run, contract, parsed, error, receiptSource, before = baseline(root, id, run), after = prepareTaskSnapshot(root, id).publish()) {
   const afterFile = saveFile(root, id, run.id + '-' + randomUUID() + '.after.json', after);
   const changesDetected = before.hash !== after.hash;
   const contractWarnings = [];
@@ -293,6 +298,8 @@ function deliveryRecord(root, id, run, contract, parsed, error, before = baselin
     kitFilesChanged,
     contractWarnings,
     outcome: parsed?.outcome ?? 'blocked',
+    childExecution: childExecution({ ...run, receiptSource: parsed ? receiptSource : null },
+      { id: run.id, outcome: parsed?.outcome ?? 'blocked' }),
     error: error || null,
     rawFile: run.rawFile ?? null,
     status: error || investigationDrift || scopeChanged ? 'needs-inspection' : 'needs-review',
@@ -303,10 +310,11 @@ function archiveRun(state, delivery, evidence) {
   const run = state.run;
   if (delivery) {
     state.delivery = delivery;
+    run.receiptSource = delivery.childExecution.receiptSource;
     delete run.observedItems;
   }
   if (run.action === 'review-plan') delete state.reviewTickets.plan;
-  (state.runs ??= []).push({ ...run, status: 'interrupted', delivery, recovery: evidence });
+  (state.runs ??= []).push({ ...run, status: delivery?.childExecution.receiptSource ? delivery.outcome : 'interrupted', delivery, recovery: evidence });
   closeRunQuestions(state, run.id);
   state.run = null;
 }
@@ -326,7 +334,7 @@ async function readHistory(root, run, deps) {
   if (!run.threadId || run.transport === 'exec') return { status: 'unavailable' };
   try {
     return await (deps.readTurn ?? readChildTurn)({ cwd: root, threadId: run.threadId,
-      turnId: run.turnId, review: run.action === 'review-plan', signal: deps.signal });
+      turnId: run.turnId, review: run.action === 'review-plan', approvalHost: run.approvalHost, signal: deps.signal });
   } catch (error) {
     deps.signal?.throwIfAborted();
     return { status: error.code === 'THREAD_NOT_FOUND' ? 'missing' : 'unavailable', error: error.message };
@@ -343,7 +351,7 @@ export async function recapRun(root, id, { runId } = {}, deps = {}) {
   const receipt = history.status === 'completed' ? history.text : null;
   return { source: receipt ? 'child-history' : 'task', runId: run.id, action: run.action,
     threadId: run.threadId ?? null, turnId: history.turnId ?? run.turnId ?? null,
-    threadStatus: history.status, historyError: history.error, response: receipt,
+    threadStatus: history.status, historyError: history.error, response: receipt, childExecution: childExecution(run),
     artifact: run.delivery?.artifact ?? state.reviews?.find(review => review.token === run.planReviewToken)?.artifact ?? null };
 }
 
@@ -372,7 +380,7 @@ export async function recoverReview(root, id, deps = {}) {
   const evidence = { dispatch: run.dispatch ?? 'unknown', threadStatus: history.status,
     historyError: history.error, turnId: history.turnId ?? run.turnId, savedResponseVerified: response !== null };
   const inspect = { action: run.action, runId: run.id, next: 'inspect', evidence };
-  if (run.cancelRequestedAt && run.dispatch === 'unsent') {
+  if ((run.cancelRequestedAt || run.lastApprovalBlock || run.pendingApprovals?.length) && run.dispatch === 'unsent') {
     owned(root, id, run.id, s => archiveRun(s, undefined, evidence));
     return { action: run.action, next: run.action, evidence };
   }
@@ -382,7 +390,7 @@ export async function recoverReview(root, id, deps = {}) {
   const matches = run.turnId ? history.turnId === run.turnId :
     !run.resumedThreadId && ['sending', 'acknowledged'].includes(run.dispatch);
   const receipt = response ?? (matches && history.status === 'completed' ? history.text : null);
-  if (receipt && run.actualModel === run.model && run.actualEffort === run.effort) {
+  if (receipt && verifiedChild(run)) {
     try {
       const parsed = JSON.parse(receipt);
       validateShape(parsed, state.reviewTickets.plan?.reviewScope === 'partial' ? partialReviewSchema : reviewSchema);
@@ -429,13 +437,15 @@ async function recover(root, id, deps, retry) {
   const prepared = prepareTaskSnapshot(root, id);
   const after = prepared.workspace;
   const response = savedResponse(root, id, run);
+  const matchesTurn = !!history.turnId && (run.turnId ? history.turnId === run.turnId :
+    !run.resumedThreadId && ['sending', 'acknowledged'].includes(run.dispatch));
   const evidence = { dispatch: run.dispatch ?? 'unknown', threadStatus: history.status, turnId: history.turnId ?? run.turnId,
     turnCompleted: run.turnCompleted,
     confirmedFailure: !response && !run.rawFile && !history.text && history.status !== 'completed' &&
-      (run.turnCompleted?.status === 'failed' ||
+      ((unsent && run.lastApprovalBlock?.kind === 'policy') || run.turnCompleted?.status === 'failed' ||
         (history.status === 'failed' && !!run.turnId && history.turnId === run.turnId)),
     historyError: history.error, savedResponseVerified: response !== null, beforeHash: before.hash, currentHash: after.hash };
-  if (unsent && before.hash === after.hash) {
+  if (unsent && before.hash === after.hash && !run.lastApprovalBlock && !run.pendingApprovals?.length) {
     if (retry && !run.cancelRequestedAt) {
       const options = { skipReview: run.skipReview, ids: run.ids, focus: run.focus, reviewToken: run.reviewToken,
         approvalMode: run.approvalMode, retryDeliveryId: run.retryDeliveryId };
@@ -447,18 +457,19 @@ async function recover(root, id, deps, retry) {
   }
   // A second app-server can reconstruct a still-running turn as interrupted.
   // Keep the writer claim until completion, a verified reply, or explicit reconciliation.
-  const terminal = ['completed', 'failed'].includes(history.status);
+  const terminal = matchesTurn && ['completed', 'failed'].includes(history.status);
   if (history.status === 'inProgress' || (!unsent && !terminal && !run.turnCompleted && response === null && !deps.confirmedStopped)) {
-    return { action: run.action, next: 'inspect', evidence };
+    return { action: run.action, next: 'inspect', childExecution: childExecution(run), approval: run.approval, lastApprovalBlock: run.lastApprovalBlock, evidence };
   }
   return owned(root, id, run.id, s => {
     let parsed;
     let error = run.error || '运行已中断，交付情况待核对';
-    const reportText = response ?? history.text;
+    const historyReceipt = matchesTurn && history.status === 'completed' ? history.text : null;
+    const reportText = response ?? historyReceipt;
     if (reportText) {
       if (response === null) s.run.rawFile = saveFile(root, id, run.id + '-' + randomUUID() + '.raw.txt', reportText);
-      if ((history.status === 'completed' || (!terminal && response !== null)) &&
-          run.model === run.actualModel && run.effort === run.actualEffort) {
+      const savedMatches = response !== null && history.status !== 'failed' && (history.status !== 'completed' || matchesTurn);
+      if ((historyReceipt || savedMatches) && verifiedChild(run) && run.turnCompleted?.status !== 'failed') {
         try {
           const candidate = JSON.parse(reportText);
           completeReport(candidate, s);
@@ -468,14 +479,15 @@ async function recover(root, id, deps, retry) {
       }
     }
     // A history read can restore completed items that arrived while the worker was exiting.
-    if (history.observations && (!run.turnId || history.turnId === run.turnId)) {
+    if (history.observations && matchesTurn) {
       const observations = s.run.observedItems ??= [];
       const ids = new Set(observations.map(item => item.id));
       for (const item of history.observations) {
         if (item.id && !ids.has(item.id)) { observations.push(item); ids.add(item.id); }
       }
     }
-    const delivery = deliveryRecord(root, id, s.run, s.plan.contract, parsed, error, before, prepared.publish());
+    const delivery = deliveryRecord(root, id, s.run, s.plan.contract, parsed, error,
+      response === null ? 'child-history' : 'saved-response', before, prepared.publish());
     if (parsed) delivery.artifact = saveFile(root, id, run.id + '-' + randomUUID() + '.md', parsed.markdown);
     archiveRun(s, delivery, evidence);
     return { action: run.action, delivery, next: 'review', evidence };
@@ -533,6 +545,7 @@ async function launchStage(root, id, action, options, deps, retry) {
   if (archivedReview) options = { ...options, focus: archivedReview.focus, reviewScope: archivedReview.reviewScope ?? options.reviewScope };
   const transportMode = sourceRun ? sourceRun.transport ?? 'app-server' : projectTransport(root);
   const exec = transportMode === 'exec';
+  if (options.approvalMode !== undefined && !['auto', 'inherit'].includes(options.approvalMode)) throw Error('Unknown Codex approval mode.');
   if (exec && options.approvalMode === 'auto') throw Error('exec 不支持自动审批。需要自动审批时请选择 app-server。');
   const catalog = await (deps.inspect ?? (exec ? inspectExec : inspectCodex))({ cwd: root, signal: deps.signal });
   const hostThreadId = process.env.CODEX_THREAD_ID;
@@ -608,7 +621,7 @@ async function launchStage(root, id, action, options, deps, retry) {
       ids: check.ids ?? [],
       reviewToken: action === 'fix' ? initial.resultReview.token : undefined,
       skipReview: options.skipReview === true,
-      approvalMode: options.approvalMode === 'auto' ? 'auto' : 'inherit',
+      approvalMode: options.approvalMode ?? 'inherit',
       dispatch: 'unsent',
       retryOf: retry?.run.id,
     };
@@ -668,6 +681,7 @@ async function launchStage(root, id, action, options, deps, retry) {
             actualEffort: details?.effort,
             approvalPolicy: details?.approvalPolicy,
             approvalsReviewer: details?.approvalsReviewer,
+            approvalHost: details?.approvalHost,
           }),
         );
         if (!(exec && details?.model == null && details?.effort == null) &&
@@ -681,6 +695,22 @@ async function launchStage(root, id, action, options, deps, retry) {
       }) : undefined,
       onProgress: entry => recordEvent('progress', entry),
       onDiagnostic: entry => recordEvent('diagnostic', entry),
+      onApproval: ({ requestId, kind, status, reason, scope }) => {
+        const approval = { requestId: String(requestId), kind, status, at: new Date().toISOString(),
+          ...(scope && { scope: String(scope).slice(0, 300) }),
+          ...(reason && { reason: String(reason).slice(0, 500) }) };
+        owned(root, id, runId, s => {
+          // A native tool request is evidence that a turn may already have run.
+          if (s.run.dispatch === 'unsent') s.run.dispatch = 'sending';
+          const pending = (s.run.pendingApprovals ?? []).filter(a => a.requestId !== approval.requestId);
+          if (status === 'pending') pending.push(approval);
+          s.run.pendingApprovals = pending;
+          s.run.approval = approval;
+          if (['denied', 'unsupported'].includes(status)) s.run.lastApprovalBlock = approval;
+          if (['running', 'waiting'].includes(s.run.status)) s.run.status = activityStatus(s);
+        });
+        notify({ event: 'approval', runId, ...approval });
+      },
       onTurnSending: () => owned(root, id, runId, s => { s.run.dispatch = 'sending'; }),
       onTurnAcknowledged: turnId => owned(root, id, runId, s => {
         Object.assign(s.run, { dispatch: 'acknowledged', turnId });
@@ -694,10 +724,12 @@ async function launchStage(root, id, action, options, deps, retry) {
     const rawFile = saveFile(root, id, runId + '.raw.txt', result.text);
     const rawHash = createHash('sha256').update(result.text).digest('hex');
     owned(root, id, runId, (s) => {
+      if (!result.threadId || result.threadId === s.run.hostThreadId ||
+          (s.run.threadId && result.threadId !== s.run.threadId)) throw Error('阶段回执的独立子线程身份不符。');
       Object.assign(s.run, { rawFile, rawHash, threadId: result.threadId, actualModel: result.model, actualEffort: result.effort });
       if (exec) s.run.approvalPolicy = result.approvalPolicy ?? null;
     });
-    if (result.model !== selected.id || result.effort !== effort) {
+    if (!result.model || !result.effort || result.model !== selected.id || result.effort !== effort) {
       throw Error('子线程实际模型或思考强度与主会话不一致，已保留原始报告。');
     }
     const current = readTask(root, id),
@@ -705,7 +737,7 @@ async function launchStage(root, id, action, options, deps, retry) {
     let report;
     if (writing) {
       completeReport(parsed, current);
-      report = deliveryRecord(root, id, current.run, current.plan.contract, parsed);
+      report = deliveryRecord(root, id, current.run, current.plan.contract, parsed, null, 'child-response');
       report.artifact = saveFile(root, id, runId + '.md', parsed.markdown);
     } else {
       validateShape(parsed, ticket.reviewScope === 'partial' ? partialReviewSchema : reviewSchema);
@@ -714,9 +746,10 @@ async function launchStage(root, id, action, options, deps, retry) {
     owned(root, id, runId, (s) => {
       if (writing) {
         s.delivery = report;
+        s.run.receiptSource = report.childExecution.receiptSource;
         delete s.run.observedItems;
       }
-      (s.runs ??= []).push({ ...s.run, status: 'completed', delivery: writing ? report : undefined });
+      (s.runs ??= []).push({ ...s.run, status: writing ? report.outcome : 'completed', delivery: writing ? report : undefined });
       s.run = null;
     });
     return report;
@@ -724,6 +757,9 @@ async function launchStage(root, id, action, options, deps, retry) {
     owned(root, id, runId, (s) => {
       s.run.status = 'interrupted';
       s.run.error = e.message;
+      if (e.code === 'KIT_APPROVAL_BLOCKED' && !s.run.lastApprovalBlock) {
+        s.run.lastApprovalBlock = { kind: 'policy', status: 'blocked', reason: e.message, at: new Date().toISOString() };
+      }
       closeRunQuestions(s, runId);
     });
     throw Error(e.message + '；请用 $kit resume 核对本次运行。', { cause: e });

@@ -1,10 +1,14 @@
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { accessSync, constants, existsSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { checkHostScope, hostRecord, sameWorkspace, uuid7 } from './session-record.mjs';
 import { createInterface } from 'node:readline';
 
 import { commandObservation } from './command-evidence.mjs';
 import { childGroup, watchChild } from './child-lifecycle.mjs';
+import { approvalKind, daemonChannel, describeApproval, privateApprovalReason } from './native-approval.mjs';
 
 const clientName = 'codex-workflow-kit';
 const isWindows = process.platform === 'win32';
@@ -43,13 +47,13 @@ export function nativeCommand() {
 }
 
 class AppServer {
-  constructor({ cwd, command = nativeCommand(), onDiagnostic }) {
+  constructor({ cwd, command = nativeCommand(), onDiagnostic }, shared = false) {
     this.nextId = 1;
     this.pending = new Map();
     this.questions = new Map();
     this.lifetime = new AbortController();
     this.stopped = new Promise(resolve => { this.resolveStop = resolve; });
-    this.child = spawn(command[0], [...command.slice(1), 'app-server'], {
+    this.child = spawn(command[0], [...command.slice(1), 'app-server', ...(shared ? ['proxy'] : [])], {
       cwd, env: { ...process.env, CODEX_KIT_CHILD: '1' }, stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true, shell: false, ...childGroup,
     });
@@ -75,14 +79,22 @@ class AppServer {
       clearTimeout(closedOutput);
       this.stop(error ?? new Error('Codex app-server exited (' + (signal ?? code) + ').'));
     });
-    this.lines = createInterface({ input: this.child.stdout, crlfDelay: Infinity });
-    this.lines.on('line', line => {
-      if (!line.trim() || this.failure) return;
-      try { this.dispatch(JSON.parse(line)); } catch (error) { this.stop(error); }
-    });
+    const receive = line => {
+      if (!line.trim()) return;
+      try {
+        const message = JSON.parse(line);
+        if (!this.failure || (!message.method && this.pending.get(message.id)?.method === 'turn/interrupt')) this.dispatch(message);
+      } catch (error) { this.stop(error); }
+    };
+    if (shared) this.channel = daemonChannel(this.child, receive, error => this.stop(error));
+    else {
+      this.lines = createInterface({ input: this.child.stdout, crlfDelay: Infinity });
+      this.lines.on('line', receive);
+    }
   }
 
   send(message) {
+    if (this.channel) return this.channel.send(message);
     if (!this.child.stdin.destroyed && !this.child.stdin.writableEnded) {
       this.child.stdin.write(JSON.stringify(message) + '\n');
     }
@@ -100,10 +112,15 @@ class AppServer {
   dispatch(message) {
     const { id, method, params = {} } = message;
     if (method && id !== undefined) {
-      const question = method === 'item/tool/requestUserInput' ? new AbortController() : null;
+      // A shared daemon may also serve a native client. Leave unrelated
+      // requests untouched, including requests from before our thread starts.
+      if (this.channel && (!this.threadId || params.threadId !== this.threadId)) return;
+      const question = method === 'item/tool/requestUserInput' || approvalKind(method) ? new AbortController() : null;
       if (question) {
-        if (this.questions.has(id)) throw Error('Duplicate active question request ID.');
-        this.questions.set(id, { params, question });
+        const prior = this.questions.get(id);
+        if (prior && approvalKind(method) && prior.method === method && JSON.stringify(prior.params) === JSON.stringify(params)) return;
+        if (prior) throw Error('Conflicting active Codex request ID.');
+        this.questions.set(id, { params, question, method });
       }
       const signal = question ? AbortSignal.any([this.lifetime.signal, question.signal]) : this.lifetime.signal;
       const settle = () => {
@@ -126,7 +143,7 @@ class AppServer {
           (params.turnId == null || params.turnId === entry.params.turnId)) {
         this.questions.delete(params.requestId);
         entry.question.abort();
-        this.onWithdraw?.(entry.params, params.requestId);
+        this.onWithdraw?.(entry.params, params.requestId, entry.method);
       }
     } else if (method) {
       this.onEvent?.(method, params);
@@ -146,50 +163,88 @@ class AppServer {
   }
 
   request(method, params, timeoutMs = 60_000) {
-    if (this.failure) return Promise.reject(this.failure);
+    const interrupting = method === 'turn/interrupt';
+    if (this.failure && !interrupting) return Promise.reject(this.failure);
     const id = this.nextId++;
     let timer;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { method, threadId: params?.threadId, resolve, reject });
-      timer = setTimeout(() => this.stop(new Error('Codex timed out waiting for ' + method)), timeoutMs);
+      timer = setTimeout(() => {
+        const error = new Error('Codex timed out waiting for ' + method);
+        if (interrupting) {
+          this.pending.delete(id);
+          reject(error);
+        } else this.stop(error);
+      }, timeoutMs);
       this.send({ method, id, params });
     }).finally(() => clearTimeout(timer));
   }
 
   async initialize() {
+    if (this.channel) await this.channel.ready;
     const result = await this.request('initialize', {
       clientInfo: { name: clientName, title: 'Codex Workflow Kit', version: '1.0' },
-      capabilities: { experimentalApi: true, optOutNotificationMethods: [
+      capabilities: { experimentalApi: true, ...(this.channel ? { requiredHumanApproval: true } : {}), optOutNotificationMethods: [
         'item/agentMessage/delta', 'item/reasoning/textDelta', 'item/commandExecution/outputDelta',
       ] },
-    });
+    }, this.channel ? 5000 : 60_000);
     this.send({ method: 'initialized' });
     return result;
   }
 
   async close() {
     this.lifetime.abort();
+    this.channel?.close();
     const { error } = await this.process.close(Boolean(this.failure));
-    this.lines.close();
+    this.lines?.close();
     if (error) throw error;
   }
 }
 
 async function withServer(options, action) {
   options.signal?.throwIfAborted();
-  const server = new AppServer(options);
+  const requireDaemon = options.approvalHost === 'native-daemon';
+  let server = new AppServer(options, requireDaemon || (options.approvalHost == null && Boolean(options.writing)));
   const aborted = () => server.stop(options.signal.reason ?? new Error('Codex run aborted.'));
   options.signal?.addEventListener('abort', aborted, { once: true });
-  const deadline = options.timeoutMs == null ? null : setTimeout(() => server.stop(new Error('Codex stage deadline exceeded.')), options.timeoutMs);
+  let expired = false;
+  const deadline = options.timeoutMs == null ? null : setTimeout(() => {
+    expired = true;
+    server.stop(new Error('Codex stage deadline exceeded.'));
+  }, options.timeoutMs);
   try {
-    return await Promise.race([
-      server.initialize().then(info => action(server, info)),
-      server.stopped.then(error => { throw error; }),
-    ]);
+    const guarded = promise => Promise.race([promise, server.stopped.then(error => { throw error; })]);
+    let info;
+    try {
+      info = await guarded(server.initialize());
+    } catch (error) {
+      if (!server.channel || options.signal?.aborted || expired) throw error;
+      if (requireDaemon) throw new Error('Cannot reach the original native Codex daemon to verify this child.', { cause: error });
+      // Initialization has sent no thread or turn request. Never switch
+      // transports after work has started or approval has been requested.
+      await server.close();
+      options.signal?.throwIfAborted();
+      if (expired) throw new Error('Codex stage deadline exceeded.');
+      server = new AppServer(options);
+      info = await guarded(server.initialize());
+    }
+    return await guarded(action(server, info));
+  } catch (error) {
+    // A journal or observer callback can fail after turn/start. The shared
+    // daemon outlives this client, so use the same interrupt path as for I/O.
+    server.stop(error);
+    throw error;
   } finally {
     clearTimeout(deadline);
     options.signal?.removeEventListener('abort', aborted);
-    if (server.failure && server.turn?.turnId) server.send({ id: server.nextId++, method: 'turn/interrupt', params: server.turn });
+    if (server.failure && server.turn?.turnId && !server.turnEnded) {
+      if (server.channel) {
+        try { await server.request('turn/interrupt', server.turn, 2000); }
+        catch {
+          options.onDiagnostic?.({ kind: 'interrupt-unconfirmed', text: '原生 Codex 未确认中断，请核对该子线程的运行记录。' });
+        }
+      } else server.send({ id: server.nextId++, method: 'turn/interrupt', params: server.turn });
+    }
     await server.close();
   }
 }
@@ -229,7 +284,7 @@ export async function inspectCodex(options) {
     // Unloaded threads expose only the last persisted settings, which can predate this turn.
     const thread = host?.thread;
     const hostSettings = thread?.id === hostId && thread?.status?.type === 'active' &&
-      thread.originator !== clientName && thread.model && thread.reasoningEffort
+      thread.originator !== clientName && thread.threadSource !== clientName && thread.model && thread.reasoningEffort
       ? { model: thread.model, effort: thread.reasoningEffort } : null;
     const cli = info.userAgent?.split(' ')[0] ?? null;
     return { model, effort: config.model_reasoning_effort || models.find(item => item.id === model)?.defaultEffort || null,
@@ -266,11 +321,62 @@ function samePath(left, right) {
   return path.relative(path.resolve(left), path.resolve(right)) === '';
 }
 
+function approvalBlocked(message) {
+  return Object.assign(new Error(message), { code: 'KIT_APPROVAL_BLOCKED' });
+}
+
+function reviewer(value) {
+  if (value === 'guardian_subagent') return 'auto_review';
+  return ['auto_review', 'user'].includes(value) ? value : null;
+}
+
+function approvalPolicy(value) {
+  if (['never', 'on-request', 'untrusted'].includes(value)) return value;
+  const rule = value?.granular;
+  if (!rule || Object.keys(value).length !== 1) return null;
+  const required = ['mcp_elicitations', 'rules', 'sandbox_approval'];
+  const optional = ['request_permissions', 'skill_approval'];
+  if (!required.every(key => typeof rule[key] === 'boolean') ||
+      !Object.entries(rule).every(([key, flag]) => [...required, ...optional].includes(key) && typeof flag === 'boolean')) return null;
+  return { granular: { ...rule, request_permissions: rule.request_permissions ?? false, skill_approval: rule.skill_approval ?? false } };
+}
+
+async function writingApprovals(server, cwd, mode) {
+  const id = process.env.CODEX_THREAD_ID;
+  if (!uuid7.test(id ?? '')) throw approvalBlocked('Cannot verify the active host thread for approval inheritance.');
+  const host = await server.request('thread/read', { threadId: id, includeTurns: false }).catch(() => {
+    throw approvalBlocked('Unable to read the active host thread for approval inheritance.');
+  });
+  const thread = host?.thread;
+  if (thread?.id !== id || thread.originator === clientName || thread.threadSource === clientName || !sameWorkspace(thread.cwd, cwd)) {
+    throw approvalBlocked('The host thread identity or workspace does not match the requested write.');
+  }
+  const record = await hostRecord(thread?.path);
+  const context = record?.context;
+  if (!context || record.meta.originator === clientName || !sameWorkspace(context.cwd, cwd) ||
+      (process.env.CODEX_SESSION_ID && record.meta.session_id && record.meta.session_id !== process.env.CODEX_SESSION_ID)) {
+    throw approvalBlocked('Cannot verify the active host turn and workspace for approval inheritance.');
+  }
+  if (!['danger-full-access', 'workspace-write'].includes(context.sandbox_policy?.type)) {
+    throw approvalBlocked('Blocked by the active host sandbox: a writing stage needs workspace write access.');
+  }
+  if (context.file_system_sandbox_policy != null) {
+    try { checkHostScope(record, cwd, true); }
+    catch { throw approvalBlocked('The active host filesystem policy does not grant reproducible workspace write access.'); }
+  }
+  const policy = approvalPolicy(context.approval_policy);
+  const route = reviewer(context.approvals_reviewer);
+  if (!policy || !route || (mode === 'auto' && route !== 'auto_review')) {
+    throw approvalBlocked('The active host turn does not confirm the requested approval policy and reviewer.');
+  }
+  return { approvalPolicy: policy, approvalsReviewer: route };
+}
+
 async function startThread(server, options) {
   const { cwd, writing, model, threadId, approvalMode = 'inherit' } = options;
-  if (!['auto', 'inherit'].includes(approvalMode)) throw new Error('Unknown Codex approval mode.');
+  if (!['auto', 'inherit'].includes(approvalMode)) throw approvalBlocked('Unknown Codex approval mode.');
   const { config } = await server.request('config/read', { cwd });
-  if (writing && config.sandbox_mode === 'read-only') throw new Error('Blocked by configured read-only sandbox.');
+  if (writing && config.sandbox_mode === 'read-only') throw approvalBlocked('Blocked by configured read-only sandbox.');
   if (threadId) {
     if ([process.env.CODEX_THREAD_ID, process.env.CODEX_SESSION_ID].includes(threadId)) throw new Error('Refusing to resume the host thread.');
     const { thread } = await server.request('thread/read', { threadId, includeTurns: false });
@@ -280,26 +386,32 @@ async function startThread(server, options) {
   }
   const params = { cwd, runtimeWorkspaceRoots: [path.resolve(cwd)], sandbox: writing ? 'workspace-write' : 'read-only', model,
     config: stageConfig(config, options), developerInstructions: 'Execute only the assigned Workflow Kit stage in this workspace. Never invoke Kit commands, launch another Codex, delegate to other agents, or change Kit state. Ask genuine questions via request_user_input. Report any unavailable required permission.' };
-  if (!writing) params.approvalPolicy = 'never';
-  else if (approvalMode === 'auto') params.approvalsReviewer = 'auto_review';
+  // Shared threads retain the daemon's originator, so persist our own source on creation.
+  if (server.channel && !threadId) params.threadSource = clientName;
+  if (writing) Object.assign(params, await writingApprovals(server, cwd, approvalMode));
+  else params.approvalPolicy = 'never';
   const started = threadId
     ? await server.request('thread/resume', { ...params, threadId, excludeTurns: true })
     : await server.request('thread/start', params);
   const expectedSandbox = writing ? 'workspaceWrite' : 'readOnly';
+  const sandboxError = writing ? approvalBlocked : Error;
   if (started.sandbox?.type !== expectedSandbox || !samePath(started.cwd, cwd)) {
-    throw new Error('Blocked: Codex did not apply the requested workspace and ' + expectedSandbox + ' sandbox.');
+    throw sandboxError('Blocked: Codex did not apply the requested workspace and ' + expectedSandbox + ' sandbox.');
   }
   // The platform's implicit temporary directories have separate flags. These lists
   // identify explicit roots; no stage needs an additional persistent write scope.
   const roots = [...(started.runtimeWorkspaceRoots ?? []), ...(started.sandbox.writableRoots ?? [])];
   if (roots.some(root => !path.isAbsolute(root) || !samePath(root, cwd))) {
-    throw new Error('Blocked: Codex returned a workspace or writable root outside the requested project scope.');
+    throw sandboxError('Blocked: Codex returned a workspace or writable root outside the requested project scope.');
   }
   if (!writing && started.approvalPolicy !== 'never') throw new Error('Blocked: read-only review could escalate outside its sandbox.');
-  if (writing && approvalMode === 'auto' && !['auto_review', 'guardian_subagent'].includes(started.approvalsReviewer)) {
-    throw new Error('Blocked: native automatic approval review was unavailable.');
+  if (writing && (reviewer(started.approvalsReviewer) !== params.approvalsReviewer ||
+      !isDeepStrictEqual(approvalPolicy(started.approvalPolicy), params.approvalPolicy))) {
+    throw approvalBlocked('Codex did not apply the active host approval policy and reviewer.');
   }
-  if (!started.thread?.id || (threadId && started.thread.id !== threadId)) throw new Error('Codex returned an unexpected thread.');
+  if (!started.thread?.id || (threadId && started.thread.id !== threadId) ||
+      [process.env.CODEX_THREAD_ID, process.env.CODEX_SESSION_ID].includes(started.thread.id) ||
+      (server.channel && started.thread.threadSource !== clientName)) throw new Error('Codex returned an unexpected thread identity or source.');
   if (model && started.model !== model) throw new Error('Codex could not select the requested model: ' + model);
   if (options.effort && started.reasoningEffort !== options.effort) {
     throw new Error('Codex selected reasoning effort ' + started.reasoningEffort + ' instead of ' + options.effort + '.');
@@ -322,7 +434,8 @@ export async function readChildTurn(options) {
   }
   return withServer(options, async server => {
     const { thread } = await server.request('thread/read', { threadId, includeTurns: true });
-    if (thread?.id !== threadId || thread.originator !== clientName || !samePath(thread.cwd, cwd) ||
+    const source = server.channel ? thread?.threadSource : thread?.originator;
+    if (thread?.id !== threadId || source !== clientName || !samePath(thread.cwd, cwd) ||
         !Array.isArray(thread.turns)) throw new Error('Cannot verify child thread history for this workspace.');
     if (!thread.turns.length) return { status: 'empty' };
     let turn;
@@ -351,7 +464,9 @@ export async function runCodex(options) {
   return withServer(options, async server => {
     const started = await startThread(server, options);
     const threadId = started.thread.id;
+    server.threadId = threadId;
     const details = { model: started.model, effort: started.reasoningEffort ?? options.effort,
+      approvalHost: server.channel ? 'native-daemon' : 'private-stdio',
       approvalPolicy: started.approvalPolicy, approvalsReviewer: started.approvalsReviewer };
     await options.onThread?.(threadId, details);
     let text;
@@ -361,6 +476,13 @@ export async function runCodex(options) {
     let acknowledge;
     const acknowledged = new Promise(resolve => { acknowledge = resolve; });
     const progress = (kind, text) => options.onProgress?.({ kind, text });
+    const approvals = new Map();
+    const files = new Map();
+    const approvalEvent = (entry, status, reason) => {
+      if (entry.status === status) return;
+      entry.status = status;
+      options.onApproval?.({ requestId: entry.key, kind: entry.kind, scope: entry.scope, status, reason });
+    };
     function event(method, p) {
       if (p.threadId !== threadId) return;
       const id = p.turnId ?? p.turn?.id;
@@ -369,6 +491,21 @@ export async function runCodex(options) {
         return;
       }
       if (id !== server.turn.turnId) return;
+      if (method === 'item/started' && p.item?.type === 'fileChange') {
+        files.set(p.item.id, { type: p.item.type, count: p.item.changes?.length });
+      }
+      if (method === 'item/completed') {
+        files.delete(p.item?.id);
+        for (const entry of approvals.values()) {
+          if (entry.itemId !== p.item?.id || !['pending', 'resolved'].includes(entry.status)) continue;
+          if (p.item?.status === 'declined') {
+            approvalEvent(entry, 'denied', 'Native Codex reported that this operation was declined.');
+            server.stop(approvalBlocked('Blocked: native Codex approval was denied.'));
+            return;
+          }
+          if (p.item?.status === 'completed') approvalEvent(entry, 'approved', 'Native Codex completed this operation.');
+        }
+      }
       if (method === 'item/completed' && options.onObservation) {
         const item = commandObservation(p.item);
         if (item) options.onObservation(item);
@@ -384,10 +521,17 @@ export async function runCodex(options) {
         if (p.review?.status === 'approved') progress('approved', '自动审批已通过。');
         else {
           progress('approval-blocked', '自动审批未通过。');
-          server.stop(new Error('Blocked by automatic approval review: ' + (p.review?.rationale || p.review?.status || 'denied')));
+          const reason = String(p.review?.rationale || p.review?.status || 'denied').slice(0, 500);
+          options.onApproval?.({ requestId: createHash('sha256').update(JSON.stringify([threadId, id, p.reviewId])).digest('hex'),
+            kind: 'auto-review', status: 'denied', reason });
+          server.stop(approvalBlocked('Blocked by automatic approval review: ' + reason));
         }
       }
       if (method === 'turn/completed') {
+        server.turnEnded = true;
+        for (const entry of approvals.values()) {
+          if (entry.status === 'pending') approvalEvent(entry, 'withdrawn', 'The turn ended with this request pending.');
+        }
         options.onTurnCompleted?.({ turnId: id, status: p.turn.status });
         progress('turn-ended', 'Codex 回合已结束，正在收尾。');
         complete(p.turn);
@@ -395,12 +539,38 @@ export async function runCodex(options) {
     }
     server.onEvent = event;
     const interactionId = (p, requestId) => JSON.stringify([p.turnId, p.itemId ?? null, requestId]);
-    server.onWithdraw = (p, requestId) => {
+    server.onWithdraw = (p, requestId, method) => {
       if (p.threadId === threadId && server.turn && p.turnId === server.turn.turnId) {
-        options.onQuestionsWithdrawn?.(interactionId(p, requestId));
+        if (approvalKind(method)) {
+          const entry = approvals.get(requestId);
+          if (entry?.status === 'pending') approvalEvent(entry, 'resolved', 'Native Codex cleared this request.');
+        } else options.onQuestionsWithdrawn?.(interactionId(p, requestId));
       }
     };
     server.onRequest = async (method, p, requestId, signal) => {
+      const kind = approvalKind(method);
+      if (kind || /requestApproval$/u.test(method)) {
+        if (p.threadId !== threadId) throw Error('Approval belongs to another thread.');
+        if (!server.turn) await Promise.race([acknowledged, server.stopped]);
+        signal.throwIfAborted();
+        if (!server.turn || p.turnId !== server.turn.turnId) throw Error('Approval belongs to another turn.');
+        const key = createHash('sha256').update(JSON.stringify([threadId, p.turnId, p.itemId, requestId])).digest('hex');
+        const scope = kind && describeApproval(kind, p, options.cwd, files.get(p.itemId));
+        const entry = { key, kind: kind ?? 'unsupported', scope, itemId: p.itemId };
+        if (approvals.has(requestId)) throw Error('Reused native approval request ID.');
+        approvals.set(requestId, entry);
+        if (!options.writing || !server.channel || !scope) {
+          const reason = !server.channel ? privateApprovalReason : 'Unsupported approval scope for this child operation.';
+          approvalEvent(entry, 'unsupported', reason);
+          throw approvalBlocked('Blocked: ' + reason);
+        }
+        approvalEvent(entry, 'pending', 'Open the child thread in your native Codex client and choose a one-time decision.');
+        // The human's native client sends the decision directly. A resolved
+        // notification may also mean cancellation, so never turn it into a grant.
+        await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+        if (entry.status === 'pending') approvalEvent(entry, 'withdrawn', 'The native approval connection ended.');
+        signal.throwIfAborted();
+      }
       if (method === 'item/tool/requestUserInput' && p.threadId === threadId && options.onQuestions) {
         if (!server.turn) await Promise.race([acknowledged, server.stopped]);
         signal.throwIfAborted();

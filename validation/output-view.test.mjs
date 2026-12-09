@@ -75,6 +75,48 @@ test('long plan revisions transmit one paragraph and retain the original decisio
   t.diagnostic(JSON.stringify({ initialInput: initial.input, initialOutput: initial.output, measurements, context: summary.output }));
 });
 
+test('status and poll keep a legacy archive distinct from an attributable write receipt', t => {
+  const { root, call } = install(t);
+  const task = call('new', { requestId: 'legacy-execution', requirement: 'Write a note' }).value;
+  call('save-plan', { ...credentials(task.draft), markdown: 'Save the note', contract });
+  for (const outcome of ['completed', 'blocked']) {
+    updateTask(root, task.taskId, state => {
+      const delivery = { id: 'old', planVersion: 1, action: 'implement', outcome, changesDetected: true,
+        childExecution: { status: 'completed', receiptSource: 'child-response' } };
+      state.delivery = delivery;
+      state.runs = [{ id: 'old', threadId: 'old-writer', action: 'implement', status: 'completed', delivery }];
+    });
+    const expected = outcome === 'blocked' ? 'blocked' : 'unverified';
+    for (const compact of [false, true]) {
+      const status = call('status', {}, compact).value;
+      const run = call('poll', { runId: 'old' }, compact).value.run;
+      assert.equal(status.childExecution.status, expected);
+      assert.equal(status.delivery, expected);
+      assert.equal(status.latestRun.status, expected);
+      assert.equal(run.childExecution.receiptSource, null);
+      assert.equal(run.status, expected);
+    }
+  }
+});
+
+test('installed status and poll expose pending native approval scopes and the same safe attach command', t => {
+  const { root, call } = install(t);
+  const task = call('new', { requestId: 'approval-status', requirement: 'Write a note' }).value;
+  const pendingApprovals = [{ requestId: '1', kind: 'command', scope: 'project command', status: 'pending' },
+    { requestId: '2', kind: 'file-change', scope: 'one file', status: 'pending' }];
+  updateTask(root, task.taskId, state => {
+    state.draft = null;
+    state.run = { id: 'run', threadId: 'child-thread', hostThreadId: 'budget-test', action: 'fix',
+      status: 'waiting', pid: process.pid, pendingApprovals };
+  });
+  for (const action of ['status', 'poll', 'resume']) {
+    const run = call(action).value.run;
+    assert.deepEqual(run.pendingApprovals, pendingApprovals);
+    assert.equal(run.childExecution.status, 'waiting-approval');
+    assert.deepEqual(run.approvalCommand, ['codex', 'resume', '--remote', 'unix://', 'child-thread']);
+  }
+});
+
 test('a large active review keeps its ticket, warnings, pending question and complete details on demand', t => {
   const { root, call } = install(t);
   const task = call('new', { requestId: 'large', title: '覆盖清单', requirement: '检查'.repeat(9000) }).value;

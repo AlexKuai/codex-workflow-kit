@@ -262,7 +262,7 @@ async function main(action, args, views) {
   if (action === 'recover-lock') return store.recoverStateLock(root, id);
   const unanswered = state.questions.filter((q) => !q.answer && !q.closed);
   const summary = async () => {
-    const lastRun = state.runs?.at(-1);
+    const lastRun = store.runView(state.runs?.at(-1));
     const { implementation, repair, currentHash, advice, specificProjectOutputs } = store.statusGates(root, id, state);
     const projectChecks = projectChecksView(root);
     const snapshot = await snapshotSettings();
@@ -319,16 +319,22 @@ async function main(action, args, views) {
             diagnostics: lastRun.diagnostics ?? [],
             dispatch: lastRun.dispatch ?? null,
             approvalPolicy: lastRun.approvalPolicy ?? null,
+            approvalHost: lastRun.approvalHost ?? null,
             approvalsReviewer: lastRun.approvalsReviewer ?? null,
             model: lastRun.model,
             effort: lastRun.effort,
             actualModel: lastRun.actualModel ?? null,
             actualEffort: lastRun.actualEffort ?? null,
             status: lastRun.status,
+            threadId: lastRun.threadId,
+            childExecution: lastRun.childExecution,
+            approval: lastRun.approval,
+            lastApprovalBlock: lastRun.lastApprovalBlock,
+            error: lastRun.error,
           }
         : null,
-      delivery: state.delivery?.outcome,
-      run: state.run ? { ...state.run, live: runner.runIsLive(state.run) } : null,
+      delivery: state.delivery ? store.childExecution(state.runs?.findLast(r => r.id === state.delivery.id), state.delivery).status : undefined,
+      run: state.run ? { ...store.runView(state.run), live: runner.runIsLive(state.run) } : null,
       draft: state.draft ?? null,
       stagedReview: store.stagedHostReview(root, state),
       pending: state.questions.filter(q => !q.answer && !q.closed),

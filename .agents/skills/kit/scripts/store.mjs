@@ -584,13 +584,51 @@ function nextStep(state, verified) {
   return verified?.implementation?.ok ? '按已评审计划实现' : '核对计划评审是否仍有效';
 }
 
+export function verifiedChild(run) {
+  return typeof run?.threadId === 'string' && !!run.threadId && run.threadId !== run.hostThreadId &&
+    typeof run.model === 'string' && !!run.model && typeof run.effort === 'string' && !!run.effort &&
+    run.actualModel === run.model && run.actualEffort === run.effort;
+}
+
+// Only the runner can bind a validated response to an independent write run.
+// Older archives can still be reviewed, but a passed review establishes no authorship.
+export function childExecution(run, delivery = run?.delivery) {
+  if (!(delivery || ['implement', 'fix'].includes(run?.action))) return null;
+  const receiptSource = delivery && run?.id === delivery.id && verifiedChild(run) &&
+    ['child-response', 'child-history', 'saved-response'].includes(run.receiptSource) ? run.receiptSource : null;
+  let status = 'unverified';
+  if (delivery) {
+    if (receiptSource || ['blocked', 'partial'].includes(delivery.outcome)) status = delivery.outcome;
+  } else if (['running', 'waiting'].includes(run.status)) {
+    status = run.pendingApprovals?.length ? 'waiting-approval' : run.status;
+  } else if (run.lastApprovalBlock) status = 'blocked';
+  else if (run.status === 'interrupted') status = 'interrupted';
+  return { runId: run?.id ?? delivery?.id ?? null, threadId: run?.threadId ?? delivery?.threadId ?? null,
+    executor: run?.threadId && run.threadId !== run.hostThreadId ? 'independent-cli' : 'unknown',
+    status, receiptSource };
+}
+
+export function runView(run) {
+  if (!run) return null;
+  const execution = childExecution(run);
+  const hasNativeRequest = run.pendingApprovals?.some(a => ['command', 'file-change'].includes(a.kind));
+  const attach = ['waiting', 'running'].includes(run.status) && hasNativeRequest && run.threadId !== run.hostThreadId &&
+    typeof run.threadId === 'string' && /^[a-z0-9][a-z0-9_-]{0,127}$/i.test(run.threadId);
+  return { ...run, ...(execution && { childExecution: execution, status: run.status === 'completed' ? execution.status : run.status }),
+    ...(attach && { approvalCommand: ['codex', 'resume', '--remote', 'unix://', run.threadId] }) };
+}
+
 export function taskSummary(state, currentId = null, verified) {
   let stage = 'plan';
   if (state.planReview) stage = 'review-plan';
   if (state.delivery && state.delivery.planVersion === state.plan?.version) stage = state.delivery.action || 'implement';
   if (state.resultReview && state.resultReview.version === state.plan?.version && state.resultReview.deliveryId === state.delivery?.id) stage = 'review';
   stage = state.run?.action || state.draft?.phase || stage;
+  const execution = state.run && ['implement', 'fix'].includes(state.run.action) ? childExecution(state.run) :
+    state.delivery?.planVersion === state.plan?.version && state.delivery
+      ? childExecution(state.runs?.findLast(r => r.id === state.delivery.id), state.delivery) : null;
   return { id: state.id, title: conciseTitle(state.title, state.requirement), stage, current: state.id === currentId,
+    ...(execution && { childExecution: execution }),
     updatedAt: state.updatedAt ?? state.createdAt, nextStep: nextStep(state, verified),
     ...(verified ? { nextCommand: nextCommand(state, verified) } : {}) };
 }

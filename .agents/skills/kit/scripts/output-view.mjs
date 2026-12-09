@@ -1,4 +1,4 @@
-import { readDraftBody } from './store.mjs';
+import { childExecution, readDraftBody, runView } from './store.mjs';
 import { promptDecisions } from './questions.mjs';
 
 function fields(record, keys) {
@@ -45,7 +45,7 @@ function planReceipt(plan) {
 function reportReceipt(report) {
   if (!report) return report;
   return { ...fields(report, ['id', 'action', 'kind', 'token', 'status', 'outcome', 'planVersion', 'version',
-    'artifact', 'deliveryId', 'changesDetected', 'contractWarnings', 'commandSummary', 'commandLog', 'error', 'threadId', 'model', 'effort', 'stageModel', 'reviewScope', 'unreviewed', 'approvedSuggestionIds']),
+    'artifact', 'deliveryId', 'childExecution', 'changesDetected', 'contractWarnings', 'commandSummary', 'commandLog', 'error', 'threadId', 'model', 'effort', 'stageModel', 'reviewScope', 'unreviewed', 'approvedSuggestionIds']),
     findingCount: report.findings?.length, deliverableCount: report.deliverables?.length,
     unfinishedCount: report.unfinished?.length, firstUnfinished: preview(report.unfinished?.[0]), coverage: coverageSummary(report.coverage) };
 }
@@ -53,9 +53,9 @@ function reportReceipt(report) {
 function runReceipt(run) {
   if (!run) return run;
   return { ...fields(run, ['id', 'action', 'status', 'live', 'hostThreadId', 'answerHostSessionId', 'threadId',
-    'turnId', 'missingThreadId', 'dispatch', 'transport', 'approvalPolicy', 'approvalsReviewer',
+    'turnId', 'missingThreadId', 'childExecution', 'approval', 'lastApprovalBlock', 'pendingApprovals', 'approvalCommand', 'dispatch', 'transport', 'approvalHost', 'approvalPolicy', 'approvalsReviewer',
     'model', 'effort', 'actualModel', 'actualEffort', 'progress', 'error', 'rawFile']),
-    latestDiagnostic: run.diagnostics?.at(-1) };
+    pendingApprovalCount: run.pendingApprovals?.length, latestDiagnostic: run.diagnostics?.at(-1) };
 }
 
 function recoveryReceipt(recovery) {
@@ -110,23 +110,25 @@ const sections = ['requirement', 'contract', 'decisions', 'draft', 'draft-lines'
   'resultReview', 'questions', 'reviewNotes', 'run'];
 
 export function contextView(state, taskDir, input) {
+  const deliveryView = () => state.delivery && { ...state.delivery,
+    childExecution: childExecution(state.runs?.findLast(r => r.id === state.delivery.id), state.delivery) };
   switch (input.section) {
     case undefined: return { id: state.id, taskDir, revision: state.revision, plan: planReceipt(state.plan),
       draft: draftReceipt(state.draft), planReview: reportReceipt(state.planReview),
-      delivery: reportReceipt(state.delivery), resultReview: reportReceipt(state.resultReview),
+      delivery: reportReceipt(deliveryView()), resultReview: reportReceipt(state.resultReview),
       questionCount: state.questions.length, sections };
     case 'requirement': return { requirement: state.requirement, supplements: state.supplements ?? [] };
     case 'contract': return state.plan?.contract ?? null;
     case 'decisions': return { answers: promptDecisions(state), dispositions: state.plan?.dispositions ?? [] };
+    case 'delivery': return deliveryView();
     case 'draft':
     case 'planReview':
-    case 'delivery':
     case 'resultReview':
     case 'questions': return state[input.section] ?? null;
     case 'run': {
-      if (!input.runId) return state.run ?? state.runs?.at(-1) ?? null;
-      if (input.runId === state.run?.id) return state.run;
-      return state.runs?.find(run => run.id === input.runId) ?? null;
+      if (!input.runId) return runView(state.run ?? state.runs?.at(-1));
+      if (input.runId === state.run?.id) return runView(state.run);
+      return runView(state.runs?.find(run => run.id === input.runId));
     }
     case 'reviewNotes': {
       const token = input.token ?? state.draft?.ticket?.token;

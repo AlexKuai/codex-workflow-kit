@@ -115,7 +115,13 @@ codex resume <Codex主会话ID> --approve-for-me --enable default_mode_request_u
 
 ## 独立 CLI 的传输与恢复
 
-默认使用 `app-server`，支持主会话转交问题和宿主审批。需要改用非交互的 `codex exec` 时，在项目根目录的 `.codex/kit.json` 加入 `"transport": "exec"`；单次运行可用环境变量 `CODEX_KIT_TRANSPORT` 覆盖项目设置。`$kit-doctor` 显示所选传输和探测结果。运行开始后固定传输，修改配置对后续新运行生效。
+默认使用 `app-server`。执行 `$kit-implement` 或 `$kit-fix` 时，Kit 从当前主会话核实本轮生效的审批策略和审批者，再核对子线程实际采用的设置。以 `--approve-for-me` 启动的主会话可以由同一自动审批机制审查子线程请求。缺少本轮权限记录、宿主只读或子线程设置不匹配时，Kit 会在派发写入前说明原因。
+
+遇到人工审批时，用 `$kit-status` 查看正在等待的独立运行。如果已经连接本机共享 App Server，可在第二个终端执行状态中给出的 `codex resume --remote unix:// <子线程ID>`，核对具体命令或文件范围，选择仅批准本次或拒绝。原运行接收决定。普通问答卡片只用于需求和方案选择。私有连接无法展示原生审批，或原进程已退出时，用 `$kit-resume` 核对原运行和文件。
+
+实现和修复由独立 CLI 写入交付物。中断后，即使文件已经变化，主会话也只核查现状。已有文件可用 `$kit-review-result` 验收；一个可读的 PPT 或一项通过的测试只能证明当前文件的结果。确认还有缺陷时，在成果评审中记录问题编号，再用 `$kit-fix` 交给独立 CLI。
+
+需要改用非交互的 `codex exec` 时，在项目根目录的 `.codex/kit.json` 加入 `"transport": "exec"`。单次运行可用环境变量 `CODEX_KIT_TRANSPORT` 覆盖项目设置。`$kit-doctor` 显示所选传输和探测结果。运行开始后固定传输，修改配置对后续新运行生效。
 
 `exec` 采用 `never` 审批。需要额外权限或自动审批时使用默认传输。Kit 会核对主会话边界与子线程实际使用的模型、推理强度，证据不足的交付需核查。长任务可用 `$kit-status` 查看进度；发现退出后管道仍开、回执缺失或文件继续变化时，用 `$kit-resume` 核对原运行，再评审实际文件。只有确认原只读评审线程已丢失时，Kit 才提供重建选项。
 

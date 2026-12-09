@@ -1,15 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inspectCodex, nativeCommand, readChildTurn, runCodex } from '../.agents/skills/kit/scripts/transport.mjs';
+import { fixtureHost } from './fixtures/host-record.mjs';
 
 const fixture = fileURLToPath(new URL('./fixtures/transport-server.mjs', import.meta.url));
-process.env.CODEX_THREAD_ID = 'kit-host-for-inspect';
 const schema = { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'], additionalProperties: false };
 
 test('machine-local CLI override resolves native and JS entry points without a shell', async t => {
@@ -29,12 +29,18 @@ test('machine-local CLI override resolves native and JS entry points without a s
   }
 });
 
-async function setup(t, scenario) {
+async function setup(t, scenario, created) {
   const cwd = await mkdtemp(path.join(tmpdir(), 'kit-transport-'));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const log = path.join(cwd, 'messages.jsonl');
+  const host = fixtureHost(path.join(cwd, 'codex-home'), cwd, created);
+  for (const [key, value] of Object.entries(host.env)) {
+    const old = process.env[key];
+    t.after(() => { if (old === undefined) delete process.env[key]; else process.env[key] = old; });
+    process.env[key] = value;
+  }
   const messages = async () => (await readFile(log, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
-  return { messages, options: { cwd, command: [process.execPath, fixture, scenario, log],
+  return { host, messages, options: { cwd, command: [process.execPath, fixture, scenario, log],
     model: 'second', effort: 'high', prompt: 'Return the result.', writing: false, schema } };
 }
 
@@ -70,7 +76,7 @@ for (const [scenario, expected] of [['live-host', { model:'host-model',effort:'x
     const info = await inspectCodex(options);
     assert.deepEqual(info.hostSettings,expected);
     const wire = await messages();
-    assert.deepEqual(wire.find(m=>m.method==='thread/read').params,{ threadId:'kit-host-for-inspect',includeTurns:false });
+    assert.deepEqual(wire.find(m=>m.method==='thread/read').params,{ threadId:process.env.CODEX_THREAD_ID,includeTurns:false });
     assert.ok(!wire.some(m=>m.method==='thread/resume' || m.method==='thread/start'));
   });
 }
@@ -142,6 +148,65 @@ test('an approved native decision lets a workspace write stage finish', async t 
   assert.equal(start.approvalsReviewer, 'auto_review');
 });
 
+test('an omitted approval mode copies the active continuation, including granular restrictions', async t => {
+  const lastWeek = new Date(Date.now() - 7 * 86_400_000);
+  const { host, options, messages } = await setup(t, 'normal', lastWeek);
+  const dir = path.join(host.env.CODEX_HOME, 'sessions', ...new Date().toISOString().slice(0, 10).split('-'));
+  await mkdir(dir, { recursive: true });
+  const file = path.join(dir, path.basename(host.file).replace('.jsonl', '_01a25940-3abb-7e63-8857-eac7c27c1c80.jsonl'));
+  host.write({ destination: file, settings: { ...host.context, approval_policy: { granular: {
+    rules: false, sandbox_approval: true, mcp_elicitations: false } }, approvals_reviewer: 'guardian_subagent' } });
+  process.env.KIT_FIXTURE_HOST_PATH = file;
+  t.after(() => { delete process.env.KIT_FIXTURE_HOST_PATH; });
+  await runCodex({ ...options, writing: true });
+  const thread = (await messages()).find(m => m.method === 'thread/start').params;
+  assert.equal(thread.approvalsReviewer, 'auto_review');
+  assert.deepEqual(thread.approvalPolicy, { granular: { rules: false, sandbox_approval: true, mcp_elicitations: false,
+    request_permissions: false, skill_approval: false } });
+});
+
+test('writes stop before dispatch for unverified, read-only, or conflicting host or child approval settings', async t => {
+  for (const issue of ['wrong-reviewer', 'wrong-policy', 'foreign-record', 'other-workspace', 'completed', 'unknown-policy',
+    'missing-reviewer', 'ambiguous', 'path-outside', 'read-only-host', 'explicit-auto', 'restricted-fs',
+    'host-read-error', 'new-turn', 'other-session']) {
+    const { host, options, messages } = await setup(t, issue);
+    const settings = { ...host.context };
+    const metadata = { ...host.meta };
+    const tail = [];
+    if (issue === 'foreign-record') metadata.id = 'foreign-thread';
+    if (issue === 'other-session') metadata.session_id = 'other-session';
+    if (issue === 'other-workspace') metadata.cwd = settings.cwd = path.dirname(options.cwd);
+    if (issue === 'completed') tail.push({ type: 'event_msg', payload: { type: 'task_complete', turn_id: settings.turn_id } });
+    if (issue === 'new-turn') tail.push({ type: 'event_msg', payload: { type: 'task_started', turn_id: 'next-turn' } });
+    if (issue === 'unknown-policy') settings.approval_policy = { future: true };
+    if (issue === 'missing-reviewer') delete settings.approvals_reviewer;
+    if (issue === 'read-only-host') settings.sandbox_policy = { type: 'read-only' };
+    if (issue === 'restricted-fs') settings.file_system_sandbox_policy = {
+      kind: 'restricted', entries: [{ access: 'read', path: { type: 'special', value: { kind: 'root' } } }] };
+    if (issue === 'explicit-auto') settings.approvals_reviewer = 'user';
+    if (issue === 'ambiguous') host.write({ destination: host.file.replace('.jsonl', '_01a25940-3abb-7e63-8857-eac7c27c1c80.jsonl') });
+    if (issue === 'path-outside') {
+      process.env.KIT_FIXTURE_HOST_PATH = path.join(options.cwd, path.basename(host.file));
+      host.write({ destination: process.env.KIT_FIXTURE_HOST_PATH });
+    }
+    host.write({ metadata, settings, tail });
+    try {
+      await assert.rejects(runCodex({ ...options, writing: true, approvalMode: issue === 'explicit-auto' ? 'auto' : 'inherit' }),
+        { code: 'KIT_APPROVAL_BLOCKED' }, issue);
+      assert.ok(!(await messages()).some(m => m.method === 'turn/start'), issue);
+    } finally { delete process.env.KIT_FIXTURE_HOST_PATH; }
+  }
+});
+
+test('manual and never host settings override machine defaults on a writing child', async t => {
+  const { host, options, messages } = await setup(t, 'normal');
+  host.write({ settings: { ...host.context, approval_policy: 'never', approvals_reviewer: 'user' } });
+  await runCodex({ ...options, writing: true });
+  const thread = (await messages()).find(m => m.method === 'thread/start').params;
+  assert.equal(thread.approvalPolicy, 'never');
+  assert.equal(thread.approvalsReviewer, 'user');
+});
+
 test('dispatch journal distinguishes pre-send failure, lost response, and acknowledged turn', async t => {
   for (const scenario of ['journal-failed', 'lost-ack', 'approved']) {
     const { options, messages } = await setup(t, scenario);
@@ -179,9 +244,78 @@ test('a writing stage resumes the dedicated child and inherits approval settings
   const wire = await messages();
   const thread = wire.find(m => m.method === 'thread/resume').params;
   assert.equal(thread.sandbox, 'workspace-write');
-  assert.equal(thread.approvalPolicy, undefined);
-  assert.equal(thread.approvalsReviewer, undefined);
+  assert.equal(thread.approvalPolicy, 'on-request');
+  assert.equal(thread.approvalsReviewer, 'auto_review');
   assert.equal(thread.threadId, 'kit-thread');
+});
+
+for (const [scenario, statuses, failure] of [
+  ['native-command', ['pending', 'resolved', 'approved']],
+  ['native-file', ['pending', 'resolved', 'approved']],
+  ['native-deny', ['pending', 'resolved', 'denied'], /denied/],
+  ['native-withdraw', ['pending', 'resolved']],
+  ['native-replay', ['pending', 'resolved', 'approved']],
+  ['native-foreign', ['pending', 'resolved', 'approved']],
+  ['native-conflict', [], /Conflicting/],
+  ['native-wide', ['unsupported'], /scope/],
+  ['native-permissions', ['unsupported'], /scope/],
+  ['native-wrong-turn', [], /another turn/],
+  ['native-cancel', ['pending', 'withdrawn'], /abort/i],
+]) {
+  test('native daemon owns the decision: ' + scenario, async t => {
+    const { options, messages } = await setup(t, scenario);
+    const records = [];
+    const stop = new AbortController();
+    const stage = runCodex({ ...options, writing: true, timeoutMs: 12_000, signal: stop.signal,
+      onApproval: event => {
+        records.push(event);
+        if (scenario === 'native-cancel' && event.status === 'pending') setImmediate(() => stop.abort());
+      },
+      onQuestions: () => assert.fail('A business question was presented as a permission decision'),
+    });
+    if (failure) await assert.rejects(stage, failure);
+    else assert.equal((await stage).text, '{"ok":true}');
+    // A conflicting duplicate may arrive in a later event-loop read after
+    // the first pending event. Neither request may have been granted.
+    if (scenario === 'native-conflict') assert.ok(records.every(e => ['pending', 'withdrawn'].includes(e.status)));
+    else assert.deepEqual(records.map(e => e.status), statuses);
+    assert.doesNotMatch(JSON.stringify(records), /secret-/);
+    const wire = await messages();
+    assert.equal(wire.filter(m => m.method === 'thread/start').length, 1);
+    assert.equal(wire.filter(m => m.method === 'turn/start').length, 1);
+    assert.equal(wire[0].params.capabilities.requiredHumanApproval, true);
+    assert.ok(!wire.some(m => m.id === 'foreign' || m.id === 13 && m.result));
+    if (scenario === 'native-cancel') assert.ok(wire.some(m => m.fixture === 'interrupt-answered'));
+  });
+}
+
+test('automatic refusal preserves the reason and exposes a typed approval block', async t => {
+  const { options } = await setup(t, 'denied');
+  const records = [];
+  await assert.rejects(runCodex({ ...options, writing: true, onApproval: event => records.push(event) }),
+    { code: 'KIT_APPROVAL_BLOCKED', message: /outside scope/ });
+  assert.deepEqual(records.map(e => [e.kind, e.status, e.reason]), [['auto-review', 'denied', 'outside scope']]);
+});
+
+test('native daemon history is read on the original connection type without dispatch or fallback', async t => {
+  const { options, messages } = await setup(t, 'native-history');
+  const history = await readChildTurn({ ...options, approvalHost: 'native-daemon', threadId: 'kit-thread' });
+  assert.equal(history.status, 'completed');
+  const wire = await messages();
+  assert.equal(wire[0].params.capabilities.requiredHumanApproval, true);
+  assert.deepEqual(wire.map(m => m.method), ['initialize', 'initialized', 'thread/read']);
+  const untagged = await setup(t, 'native-untagged');
+  await assert.rejects(readChildTurn({ ...untagged.options, approvalHost: 'native-daemon', threadId: 'kit-thread' }), /Cannot verify child/);
+  await assert.rejects(runCodex({ ...untagged.options, writing: true }), /unexpected thread identity/);
+  assert.ok(!(await untagged.messages()).some(m => m.method === 'turn/start'));
+  const unreachable = await setup(t, 'normal');
+  await assert.rejects(readChildTurn({ ...unreachable.options, approvalHost: 'native-daemon', threadId: 'kit-thread' }), /original native Codex daemon/);
+});
+
+test('a failed acknowledgement journal interrupts an already running daemon turn', async t => {
+  const { options, messages } = await setup(t, 'native-cancel');
+  await assert.rejects(runCodex({ ...options, writing: true, onTurnAcknowledged: () => { throw Error('journal unavailable'); } }), /journal unavailable/);
+  assert.ok((await messages()).some(m => m.fixture === 'interrupt-answered'));
 });
 
 for (const [scenario, expected, writing] of [

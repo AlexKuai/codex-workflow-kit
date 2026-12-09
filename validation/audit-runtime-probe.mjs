@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
+import { fixtureHost } from './fixtures/host-record.mjs';
 
 const [referenceArg, codexArg] = process.argv.slice(2);
 if (!referenceArg || !codexArg) throw Error('Usage: node validation/audit-runtime-probe.mjs <reference-src> <codex-root>');
@@ -167,6 +168,7 @@ process.stdout.write = (chunk, ...args) => {
 await import(${JSON.stringify(fixture)});
 `);
   const { runCodex } = await import(pathToFileURL(path.join(skills, 'kit/scripts/transport.mjs')));
+  Object.assign(process.env, fixtureHost(path.join(ref.parent, 'codex-home'), local).env);
   let processed;
   const withdrew = new Promise(resolve => { processed = resolve; });
   const result = await runCodex({

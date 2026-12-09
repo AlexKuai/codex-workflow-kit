@@ -129,7 +129,7 @@ for (const interrupted of [false, true]) {
     const run = execute(root, id, 'implement', { skipReview: true }, { inspect, transport });
     if (interrupted) {
       await assert.rejects(run, /interrupted child/);
-      ({ delivery } = await reconcile(root, id, { readTurn: async () => ({ status: 'completed', text: report }) }));
+      ({ delivery } = await reconcile(root, id, { readTurn: async () => ({ turnId: 'turn', status: 'completed', text: report }) }));
     } else delivery = await run;
     const before = readSnapshotBackup(root, id, { path: 'old.txt', hash });
     assert.equal(before.content, text);

@@ -8,12 +8,14 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { fixtureHost } from './fixtures/host-record.mjs';
 
 test('a second CLI session takes over and cancels a dispatched write, then reconciles its partial file', async t => {
   const temp = mkdtempSync(join(tmpdir(), 'kit remote cancel '));
   t.after(() => rmSync(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const root = join(temp, 'project'), skills = join(root, '.agents', 'skills');
   mkdirSync(root);
+  const host = fixtureHost(join(temp, 'codex-home'), root);
   cpSync(fileURLToPath(new URL('../.agents/skills/', import.meta.url)), skills, { recursive: true });
   const cli = join(skills, 'kit', 'scripts', 'kit.mjs');
   const wire = join(temp, 'requests.jsonl'), shim = join(temp, 'fixture-cli.mjs');
@@ -22,7 +24,7 @@ test('a second CLI session takes over and cancels a dispatched write, then recon
     process.stdin.once('end', () => process.exit());
     await import(${JSON.stringify(fixture)});`);
   function options(session, scenario = 'cancel-write') {
-    return { cwd: root, windowsHide: true, env: { ...process.env, CODEX_THREAD_ID: session, CODEX_KIT_CHILD: '',
+    return { cwd: root, windowsHide: true, env: { ...process.env, ...host.env, CODEX_THREAD_ID: session, CODEX_KIT_CHILD: '',
       CODEX_KIT_CLI: shim, CODEX_KIT_TRANSPORT: 'app-server', FIXTURE_SCENARIO: scenario } };
   }
   function call(session, action, input, scenario) {
@@ -33,7 +35,7 @@ test('a second CLI session takes over and cancels a dispatched write, then recon
     if (result.status !== 0) throw Error(result.stderr || result.stdout || 'CLI exit ' + result.status);
     return JSON.parse(result.stdout);
   }
-  const alice = randomUUID(), bob = randomUUID();
+  const alice = host.id, bob = randomUUID();
   const other = call(bob, 'new', { requestId: randomUUID(), requirement: 'Another task' });
   const task = call(alice, 'new', { requestId: randomUUID(), requirement: 'Create partial.txt' });
   call(alice, 'save-plan', { ...task.draft, markdown: 'Create partial.txt', contract: {
@@ -88,7 +90,15 @@ test('a second CLI session takes over and cancels a dispatched write, then recon
     assert.equal(result.delivery.status, 'needs-inspection');
     assert.equal(readFileSync(partial, 'utf8'), original);
     assert.equal(call(bob, 'read-backup', { snapshotFile: result.delivery.afterFile, path: 'partial.txt' }).content, original);
-    assert.equal(call(bob, 'poll', { runId }).current, false);
+    const archived = call(bob, 'poll', { runId });
+    assert.equal(archived.current, false);
+    const status = call(bob, 'status', {});
+    assert.equal(status.delivery, 'blocked');
+    assert.equal(status.childExecution.receiptSource, null);
+    assert.equal(status.childExecution.threadId, after.run.threadId);
+    assert.equal(status.childExecution.runId, runId);
+    assert.deepEqual(status.childExecution, archived.run.childExecution);
+    assert.deepEqual(status.childExecution, result.delivery.childExecution);
     const requests = readFileSync(wire, 'utf8').trim().split('\n').map(JSON.parse);
     assert.equal(requests.filter(r => r.method === 'turn/start').length, 1);
     assert.ok(requests.some(r => r.method === 'turn/interrupt' && r.params.threadId === after.run.threadId &&
