@@ -72,6 +72,12 @@ $kit-review-result 复测上一轮的键盘导航问题
 
 升级前的任务和历史报告仍可查看。旧计划没有结构化交付目标时，在原任务中用 `$kit-plan` 补齐类型、交付项、范围及验收，再执行实现或修复。
 
+## 中断后接着修订
+
+输入 `$kit-revise-plan [修改重点]` 时，Kit 会用当前计划正文预填草稿。后续修改保留其余段落，并把每项评审意见的来源、编号、决定和理由汇入同一张表。已通过的评审在符合条件的同目标修订中可以沿用；`$kit-status` 会显示依据与原始来源。更改目标、范围或验收，以及根据执行受阻报告修订时，需要重新确定评审状态。
+
+中途关闭终端，用 `$kit-resume` 找回原草稿、当前成果评审笔记和未答问题。已保存的部分回答可查，仍可更正的答案可以直接更正。正式保存的回执丢失时，使用原票据重试，Kit 会核对内容并返回对应版本。
+
 ## 成果评审如何接续
 
 `$kit-review-result [关注点或验证要求]` 列出本轮交付的改动文件，并带上同一计划下仍待审的文件。可以先查用户关心的模块，再逐个审阅源码、配置和测试。假如 37 个文件中只完整读了 5 个，报告会记为 `incomplete`，并列出其余 32 个。下次用同一命令接续；已经核实的缺陷可以先用 `$kit-fix` 修复。网页交互另用 Playwright MCP 验证。
@@ -101,7 +107,7 @@ codex resume <Codex主会话ID> --approve-for-me --enable default_mode_request_u
 
 ## 验证与来源
 
-[参考工作流的差距与优先级](validation/WORKFLOW-COMPARISON.md) · [逐文件评审实测](validation/REVIEW-COVERAGE-SMOKE.md) · [纯调查交付实测](validation/TASK-CONTRACT-SMOKE.md)
+[参考工作流的差距与优先级](validation/WORKFLOW-COMPARISON.md) · [逐文件评审实测](validation/REVIEW-COVERAGE-SMOKE.md) · [纯调查交付实测](validation/TASK-CONTRACT-SMOKE.md) · [计划修订与恢复实测](validation/PLAN-REVISION-SMOKE.md)
 
 在本仓库运行 `node --test validation/*.test.mjs` 和 `node validation/manifest.mjs`。后者检查技能入口、README 命令表和文件完整性清单；维护者修改命令定义后可执行 `node validation/manifest.mjs --write` 重新生成。现场验收记录见 [validation](validation)。
 

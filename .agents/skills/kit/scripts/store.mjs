@@ -1,10 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { hostname } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import { snapshot, snapshotRules } from './snapshot.mjs';
+import { editBody, draftCredentials, matchesDraft, savePayload, confirmReplay } from './plan-drafts.mjs';
 import { validateContract, renderPlan } from './goal-contract.mjs';
+import { editablePlanBody, mergePlanDecisions, renderPlanDecisions, assessReviewCarry } from './plan-decisions.mjs';
 import { expectedCoverage, saveCoverage, coverageMarkdown } from './coverage.mjs';
+import { renderQuestionHistory } from './question-history.mjs';
 export { snapshot };
 export { snapshotRules } from './snapshot.mjs';
 
@@ -121,7 +125,7 @@ function conciseTitle(title, requirement) {
 
 function publishTask(root, id, requirement, { planning, title, creationKey } = {}) {
   const parent = directory(root, ['.codex-workflow', 'tasks'], true);
-  const draft = planning ? { phase: 'plan', taskId: id, draftRevision: 0, baseVersion: 0, focus: requirement } : null;
+  const draft = planning ? { phase: 'plan', taskId: id, draftId: randomUUID(), draftRevision: 0, baseVersion: 0, focus: requirement } : null;
   const state = {
     id, revision: 0, createdAt: now(), requirement, title: conciseTitle(title, requirement), supplements: [], creationKey,
     model: null, plan: null, planReview: null,
@@ -130,10 +134,18 @@ function publishTask(root, id, requirement, { planning, title, creationKey } = {
   const staging = path.join(path.dirname(parent), '.new-' + randomUUID());
   fs.mkdirSync(staging, { mode: 0o700 });
   try {
+    if (draft) {
+      const drafts = directory(staging, ['plan-drafts'], true);
+      atomicWrite(path.join(drafts, draft.draftId + '.md'), '');
+    }
     writeJson(path.join(staging, 'state.json'), state);
     renamePublished(staging, path.join(parent, id));
   } catch (error) {
     fs.rmSync(path.join(staging, 'state.json'), { force: true });
+    if (draft) {
+      fs.rmSync(path.join(staging, 'plan-drafts', draft.draftId + '.md'), { force: true });
+      try { fs.rmdirSync(path.join(staging, 'plan-drafts')); } catch (cleanup) { if (cleanup.code !== 'ENOENT') throw cleanup; }
+    }
     fs.rmdirSync(staging);
     throw error;
   }
@@ -176,6 +188,7 @@ export function createPlanningTask(root, requirement, { requestId, title } = {},
     try { existing = readTask(root, id); }
     catch (error) { if (error.code !== 'ENOENT' || request.complete) throw error; }
     if (existing && existing.creationKey !== key) throw Error('Creation request does not match the published task');
+    if (isPlanDraft(existing?.draft) && !existing.draft.draftId) openPlanDraft(root, id);
     if (!existing) publishTask(root, id, requirement, { planning: true, title: request.title, creationKey: key });
     if (!request.complete) {
       if ((binding.selection ?? null) === request.selection) select(binding, id);
@@ -187,12 +200,20 @@ export function createPlanningTask(root, requirement, { requestId, title } = {},
 }
 
 export function readTask(root, id) {
-  const state = JSON.parse(readFile(path.join(taskDir(root, id), 'state.json')));
+  const dir = taskDir(root, id);
+  const state = JSON.parse(readFile(path.join(dir, 'state.json')));
   if (state.id !== id || !Number.isSafeInteger(state.revision) || state.revision < 0) throw Error('Invalid workflow task state');
   // Derive a stable credential for an existing planning draft on first access.
   // The next mutation persists it along with the original notes and answers.
-  if (['plan', 'revise-plan'].includes(state.draft?.phase) && state.draft.draftRevision == null) {
-    Object.assign(state.draft, { taskId: id, draftRevision: state.revision });
+  if (isPlanDraft(state.draft)) {
+    state.draft.taskId ??= id;
+    state.draft.draftRevision ??= state.revision;
+    state.draft.baseVersion ??= state.plan?.version ?? 0;
+  }
+  if (isPlanDraft(state.draft) && state.draft.draftId) {
+    // Recompute the public path when a project is moved. Never accept a path
+    // from a checkpoint or save request.
+    state.draft.draftFile = draftFile(dir, state.draft.draftId);
   }
   return state;
 }
@@ -342,7 +363,7 @@ function executionSource(root, state, workspace) {
     throw Error('执行报告引用无效');
   }
   if (readFile(path.join(taskDir(root, state.id), file)) !== d.markdown) throw Error('执行报告已变化');
-  return { sourceKind: 'execution', sourceArtifact: file, deliveryId: d.id };
+  return { sourceKind: 'execution', sourceArtifact: file, sourceArtifactHash: digest(d.markdown), deliveryId: d.id };
 }
 
 function reviewedSnapshot(root, state, review) {
@@ -496,13 +517,64 @@ export function taskSummaries(root, currentId = null) {
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id));
 }
 
-class Unchanged {
+export class Unchanged {
   constructor(value) { this.value = value; }
+}
+
+const isPlanDraft = draft => ['plan', 'revise-plan'].includes(draft?.phase);
+
+function draftFile(dir, draftId) {
+  return path.join(directory(dir, ['plan-drafts']), checkedId(draftId) + '.md');
+}
+
+function initializeDraft(root, state) {
+  const draft = state.draft;
+  if (!isPlanDraft(draft)) throw Error('需要当前任务的计划草稿');
+  if (draft.draftId) return draft;
+  let body = '';
+  if (state.plan) {
+    ensureArtifact(root, state, state.plan);
+    body = state.plan.body ?? state.plan.markdown;
+    if (state.plan.body == null && state.plan.contract) {
+      const header = renderPlan(validateContract(state.plan.contract), '');
+      if (body.startsWith(header)) body = body.slice(header.length);
+    }
+  }
+  draft.draftId = randomUUID();
+  const folder = directory(taskDir(root, state.id), ['plan-drafts'], true);
+  draft.draftFile = path.join(folder, draft.draftId + '.md');
+  atomicWrite(draft.draftFile, typeof draft.markdown === 'string' ? draft.markdown : body);
+  return draft;
+}
+
+// Used by resume to upgrade an already-open planning draft from an older kit.
+export function openPlanDraft(root, id) {
+  return updateTask(root, id, state => {
+    if (isPlanDraft(state.draft) && state.draft.draftId) return new Unchanged(state.draft);
+    return initializeDraft(root, state);
+  });
+}
+
+function archiveStaleDraft(state, phase) {
+  const draft = state.draft;
+  if (draft?.phase !== phase || draft.baseVersion === (state.plan?.version ?? 0)) return;
+  (state.archivedPlanDrafts ??= []).push({ ...draft, reason: 'base-version-changed', archivedAt: now() });
+  for (const q of state.questions) {
+    if (!q.closed && !q.runId && q.phase === phase && (q.scope ?
+        q.scope.baseVersion === draft.baseVersion && (!q.scope.draftId || q.scope.draftId === draft.draftId) :
+        q.answer == null)) Object.assign(q, { closed: true, closedReason: 'draft-superseded' });
+  }
+  state.draft = null;
 }
 
 export function beginRevision(root, id, focus = '') {
   if (typeof focus !== 'string') throw Error('Revision focus must be text');
   return updateTask(root, id, state => {
+    archiveStaleDraft(state, 'revise-plan');
+    if (!state.run && state.draft?.phase === 'revise-plan' && state.plan?.version === state.draft.baseVersion &&
+        (!focus || focus === state.draft.focus)) {
+      return state.draft.draftId ? new Unchanged(state.draft) : initializeDraft(root, state);
+    }
     if (!state.plan || state.run || state.draft || pendingQuestions(state) || Object.keys(state.reviewTickets ?? {}).length) {
       throw Error('先完成当前运行、草稿和待答决策，再修订已保存的计划。');
     }
@@ -515,11 +587,12 @@ export function beginRevision(root, id, focus = '') {
       if (review?.version !== state.plan.version || review.hash !== workspace.hash) {
         throw Error('需要当前计划的有效评审，或同一计划执行受阻且确认没有改动文件的执行报告。');
       }
-      ensureArtifact(root, state, review);
-      source = { sourceKind: 'plan-review', sourceArtifact: review.artifact };
+      verifyPlanReview(root, state, review);
+      source = { sourceKind: 'plan-review', sourceArtifact: review.artifact, sourceArtifactHash: review.artifactHash };
     }
-    return state.draft = { phase: 'revise-plan', taskId: id, draftRevision: state.revision + 1,
-      baseVersion: state.plan.version, focus, ...source };
+    state.draft = { phase: 'revise-plan', taskId: id, draftRevision: state.revision + 1,
+      baseVersion: state.plan.version, focus, sourcePlanHash: state.plan.artifactHash, ...source };
+    return initializeDraft(root, state);
   });
 }
 
@@ -528,6 +601,7 @@ export function continuePlan(root, id, focus = '', options = {}) {
   // A choice prompt is read-only, including when it races with another host
   // session. Leave the transaction before updateTask increments the revision.
   return updateTask(root, id, state => {
+    archiveStaleDraft(state, 'plan');
     const ticket = state.reviewTickets?.result;
     const reviewActive = state.draft?.phase === 'review' || !!ticket;
     const reviewDecision = q => !q.closed && !q.runId && q.phase === 'review' &&
@@ -568,7 +642,7 @@ export function continuePlan(root, id, focus = '', options = {}) {
       state.draft.draftRevision = state.revision + 1;
     }
     state.draft.supplements = [...state.supplements];
-    return state.draft;
+    return initializeDraft(root, state);
   });
 }
 
@@ -580,10 +654,27 @@ function checkOtherWriters(root, id) {
   }
 }
 
+function writeQuestionHistory(dir, state) {
+  const artifact = 'questions.md';
+  try {
+    atomicWrite(path.join(dir, artifact), renderQuestionHistory(state));
+    return { artifact };
+  } catch (error) {
+    return { artifact, warning: '权威问答已保存在 state.json。导出 questions.md 失败，请使用 export-questions 重试。' + error.message };
+  }
+}
+
+export function exportQuestionHistory(root, id) {
+  const dir = taskDir(root, id);
+  return locked(dir, id, () => writeQuestionHistory(dir, readTask(root, id)));
+}
+
 export function updateTask(root, id, mutate) {
   const dir = taskDir(root, id);
   return locked(dir, id, () => {
     const state = readTask(root, id);
+    const previousQuestions = JSON.stringify(state.questions);
+    finishCheckpoint(dir, state);
     const wasWriting = writingRun(state.run);
     const previousRunId = state.run?.id;
     const revision = state.revision;
@@ -593,7 +684,10 @@ export function updateTask(root, id, mutate) {
     if (state.id !== id) throw Error('Cannot change task ID');
     state.revision = revision + 1;
     state.updatedAt = now();
-    const publish = () => writeJson(path.join(dir, 'state.json'), state);
+    const publish = () => {
+      writeJson(path.join(dir, 'state.json'), state);
+      finishCheckpoint(dir, state);
+    };
     if (writingRun(state.run) && (!wasWriting || previousRunId !== state.run.id)) {
       // Another task has its own state lock. Serialize only the transition
       // into writing so both tasks cannot pass the check before publishing.
@@ -603,6 +697,14 @@ export function updateTask(root, id, mutate) {
         publish();
       });
     } else publish();
+    if (previousQuestions !== JSON.stringify(state.questions)) {
+      // state.json is authoritative. Export while holding the same lock so an older view cannot win a race.
+      const { warning } = writeQuestionHistory(dir, state);
+      if (warning) {
+        process.stderr.write(JSON.stringify({ event: 'question-export-warning', saved: true, warning }) + '\n');
+        if (Array.isArray(result?.pending)) return { ...result, questionHistoryWarning: warning };
+      }
+    }
     return result;
   });
 }
@@ -627,39 +729,225 @@ function ensureArtifact(root, state, record) {
 
 const pendingQuestions = state => state.questions.some(q => !q.closed && q.answer == null);
 
-export function savePlan(root, id, input, { requireDraft = false } = {}) {
-  requiredText(input.markdown, 'plan markdown');
-  const contract = validateContract(input.contract);
-  const aliases = { deliverables: contract.deliverables, scope: contract.allowedChanges, acceptance: contract.acceptanceCriteria };
-  for (const [key, value] of Object.entries(aliases)) {
-    if (input[key] !== undefined && JSON.stringify(input[key]) !== JSON.stringify(value)) {
-      throw Error('旧计划字段 ' + key + ' 与结构化任务目标冲突，请核对后保存');
+// A carried record points to the independent review and the plan it actually read.
+function verifyPlanReview(root, state, review) {
+  ensureArtifact(root, state, review);
+  if (review.sourcePlanVersion === undefined) return;
+  const sourcePlan = state.plans.find(plan => plan.version === review.sourcePlanVersion);
+  const sourceReview = state.reviews.find(item => item.kind === 'plan' && item.token === review.token &&
+    item.version === review.sourcePlanVersion);
+  if (!sourceReview || !sourcePlan || sourceReview.status !== 'passed' ||
+      sourceReview.findings.some(item => item.blocking) || sourceReview.hash !== review.hash ||
+      sourceReview.artifact !== review.artifact || sourceReview.artifactHash !== review.artifactHash ||
+      sourcePlan.artifactHash !== review.sourcePlanHash ||
+      JSON.stringify(validateContract(sourcePlan.contract)) !== JSON.stringify(validateContract(state.plan.contract))) {
+    throw Error('沿用的计划评审与原始证据不一致，请重新评审。');
+  }
+  ensureArtifact(root, state, sourcePlan);
+  if (!sourcePlan.markdown.startsWith(renderPlan(validateContract(sourcePlan.contract), ''))) {
+    throw Error('来源计划的正文与交付目标不一致。');
+  }
+}
+
+export function verifiedPlanReviewStatus(root, state, currentHash) {
+  const review = state.planReview;
+  if (!review) return 'none';
+  if (review.version !== state.plan?.version) return 'stale';
+  try {
+    ensureArtifact(root, state, state.plan);
+    verifyPlanReview(root, state, review);
+  } catch { return 'invalid'; }
+  if (!currentHash) return 'unverified';
+  return currentHash === review.hash ? review.status : 'stale';
+}
+
+function preparePlanReview(root, state, draft, input, contract, baseline) {
+  const previous = state.plan?.dispositions ?? [];
+  const body = editablePlanBody(input.markdown, previous);
+  const priorReview = state.planReview;
+  const reviewRequired = priorReview
+    ? priorReview.status !== 'passed' || priorReview.findings.some(finding => finding.blocking)
+    : state.plan?.reviewRequired === true;
+  const planFields = { reviewCarriedOver: false, reviewSource: null, reviewRequired,
+    reviewCarryReason: state.plan ? '普通重新规划需要评审当前计划。' : '首次保存计划。' };
+  let review = null, source = null, ids = [];
+  if (draft?.phase === 'revise-plan' && draft.sourceKind === 'execution') {
+    const d = state.delivery;
+    if (d?.id !== draft.deliveryId || d.artifact !== draft.sourceArtifact) throw Error('修订来源执行报告已变更。');
+    source = { sourceKind: 'execution', sourceVersion: draft.baseVersion, sourceArtifact: d.artifact, sourceArtifactHash: digest(d.markdown) };
+    ids = ['execution'];
+    planFields.reviewSource = { artifact: d.artifact, artifactHash: draft.sourceArtifactHash ?? source.sourceArtifactHash,
+      planVersion: draft.baseVersion, planArtifact: state.plan.artifact, planArtifactHash: draft.sourcePlanHash ?? state.plan.artifactHash,
+      workspaceHash: d.afterHash };
+    planFields.reviewCarryReason = '修订依据是执行受阻报告，需要评审新计划。';
+    try {
+      if (!executionSource(root, state, baseline) || planFields.reviewSource.artifactHash !== source.sourceArtifactHash) {
+        throw Error('执行报告或工作区指纹已变化。');
+      }
+    } catch (error) {
+      planFields.reviewCarryReason = '执行受阻证据已失效，需要重新评审。' + error.message;
+    }
+  } else if (draft?.phase === 'revise-plan' && draft.sourceKind === 'plan-review') {
+    const prior = state.planReview;
+    if (!prior || prior.artifact !== draft.sourceArtifact || prior.version !== draft.baseVersion) {
+      throw Error('修订来源评审已更换，请重新核对草稿。');
+    }
+    const sourceVersion = prior.sourcePlanVersion ?? prior.version;
+    const sourcePlan = state.plans.find(p => p.version === sourceVersion);
+    source = { sourceKind: 'plan-review', sourceVersion, sourceArtifact: prior.artifact,
+      sourceArtifactHash: prior.artifactHash };
+    ids = prior.findings.map(finding => finding.id);
+    planFields.reviewSource = { artifact: prior.artifact, artifactHash: prior.artifactHash,
+      planVersion: sourceVersion, planArtifact: sourcePlan?.artifact, planArtifactHash: sourcePlan?.artifactHash,
+      workspaceHash: prior.hash };
+    planFields.reviewRequired = prior.status !== 'passed' || prior.findings.some(f => f.blocking);
+    if (input.revisionKind !== undefined && !['wording', 'design'].includes(input.revisionKind)) {
+      throw Error('revisionKind 需要是 wording 或 design。');
+    }
+    const result = assessReviewCarry(state.plan, contract, prior, input.revisionKind);
+    planFields.reviewCarryReason = result.reason;
+    try {
+      ensureArtifact(root, state, state.plan);
+      verifyPlanReview(root, state, prior);
+      if (!sourcePlan || !state.plan.markdown.startsWith(renderPlan(validateContract(state.plan.contract), '')) ||
+          (draft.sourcePlanHash && draft.sourcePlanHash !== state.plan.artifactHash) ||
+          (draft.sourceArtifactHash && draft.sourceArtifactHash !== prior.artifactHash) || prior.hash !== baseline.hash) {
+        throw Error('来源计划、评审或工作区指纹已变化。');
+      }
+      if (result.carry) {
+        const linked = { ...prior, version: state.plan.version + 1, sourcePlanVersion: sourceVersion, sourcePlanHash: sourcePlan.artifactHash };
+        verifyPlanReview(root, state, linked);
+        review = linked;
+        planFields.reviewCarriedOver = true;
+      }
+    } catch (error) {
+      planFields.reviewCarryReason = '原评审证据已失效，需要重新评审。' + error.message;
     }
   }
+  planFields.dispositions = mergePlanDecisions(previous, input.dispositions ?? [], source, ids);
+  return { body, planFields, review };
+}
+
+function staleDraft(state) {
+  const error = Error('计划草稿已变化或属于其他任务。请核对任务并合并最新草稿和答复。');
+  error.latestDraft = state.draft;
+  error.decisions = state.questions.filter(q => !q.runId && q.answer && !q.closed);
+  throw error;
+}
+
+function currentPlanDraft(state, input) {
+  const draft = state.draft;
+  if (!isPlanDraft(draft) || input.taskId !== state.id || !matchesDraft(input, draft) ||
+      (input.draftFile !== undefined && draft.draftFile !== input.draftFile) ||
+      draft.baseVersion !== (state.plan?.version ?? 0)) staleDraft(state);
+  return draft;
+}
+
+function stagedFile(dir, ticket) {
+  if (!Number.isSafeInteger(ticket.draftRevision) || ticket.draftRevision < 0) throw Error('Invalid draft revision');
+  return path.join(path.dirname(draftFile(dir, ticket.draftId)), ticket.draftId + '-' + ticket.draftRevision + '.save.json');
+}
+
+function readStaged(dir, ticket) {
+  let raw;
+  try { raw = readFile(stagedFile(dir, ticket)); }
+  catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+  const staged = JSON.parse(raw);
+  if (!matchesDraft(staged, ticket) || staged.draftId !== ticket.draftId ||
+      (ticket.payloadHash && digest(JSON.stringify(staged.payload)) !== ticket.payloadHash)) {
+    throw Error('暂存请求与计划草稿不匹配');
+  }
+  return staged.payload;
+}
+
+// A checkpoint commits its new revision and intended text together. If the
+// process stops before updating the editable file, the next writer finishes
+// the same change under the task lock.
+function finishCheckpoint(dir, state) {
+  const pending = state.draft?.pendingEdit;
+  if (!pending) return;
+  const file = draftFile(dir, state.draft.draftId);
+  const current = readFile(file);
+  if (current !== pending.markdown) {
+    if (digest(current) !== pending.previousHash) throw Error('中断后草稿又被编辑，请核对 pendingEdit 与草稿文件');
+    atomicWrite(file, pending.markdown);
+  }
+  delete state.draft.pendingEdit;
+  writeJson(path.join(dir, 'state.json'), state);
+}
+
+export function checkpointPlan(root, id, input) {
   return updateTask(root, id, state => {
+    if (state.run) throw Error('请先完成当前运行');
+    const draft = currentPlanDraft(state, input);
+    initializeDraft(root, state);
+    const dir = taskDir(root, id);
+    if (readStaged(dir, draft)) throw Error('草稿已暂存待保存，请先重试 save-plan');
+    const current = readFile(draftFile(dir, draft.draftId));
+    const markdown = editBody(current, input);
+    if (markdown === current) return draft;
+    draft.pendingEdit = { previousHash: digest(current), markdown };
+    draft.draftRevision = state.revision + 1;
+    return draft;
+  });
+}
+
+export function savePlan(root, id, input, { requireDraft = false } = {}) {
+  // Give a pre-upgrade ticket a persistent identity before its first outbox
+  // write, so even a failure publishing state.json can be retried by identity.
+  if (input.taskId === id && !input.draftId) {
+    const { draft } = readTask(root, id);
+    if (isPlanDraft(draft) && !draft.draftId) openPlanDraft(root, id);
+  }
+  return updateTask(root, id, state => {
+    const dir = taskDir(root, id);
+    const receipt = state.plan?.saveReceipt;
+    if (!state.draft && receipt && input.taskId === id && matchesDraft(input, receipt) &&
+        state.plan.version === receipt.baseVersion + 1) {
+      const saved = readStaged(dir, receipt);
+      if (!saved) throw Error('缺少草稿的保存回执');
+      confirmReplay(input, saved);
+      ensureArtifact(root, state, state.plan);
+      return new Unchanged(state.plan);
+    }
     if (state.run) throw Error('Complete or recover the active run before replacing its plan');
     if (pendingQuestions(state)) throw Error('Answer pending decisions before saving the plan');
-    const draft = state.draft;
-    if ((requireDraft || draft || input.draftRevision !== undefined) &&
-        (!draft || !['plan', 'revise-plan'].includes(draft.phase) || input.taskId !== id ||
-         input.draftRevision !== draft.draftRevision || input.baseVersion !== draft.baseVersion)) {
-      const error = Error('计划草稿已变化或属于其他任务，请核对任务并合并最新草稿和答复。');
-      error.latestDraft = draft;
-      error.decisions = state.questions.filter(q => !q.runId && q.answer && !q.closed);
-      throw error;
-    }
+    const guarded = requireDraft || state.draft || input.draftRevision !== undefined || input.draftId !== undefined || input.taskId !== undefined;
+    const draft = guarded ? currentPlanDraft(state, input) : null;
     const current = state.plan?.version ?? 0;
     if (input.baseVersion !== undefined && input.baseVersion !== current) throw Error('Plan version changed; reload the latest plan.');
+    const staged = draft && readStaged(dir, draft);
+    let payload;
+    if (staged) {
+      confirmReplay(input, staged);
+      payload = staged;
+    } else {
+      payload = savePayload(input);
+      if (input.fromDraft === true && draft) payload.markdown = readFile(draftFile(dir, draft.draftId));
+      if (payload.contract === undefined && draft && state.plan) payload.contract = state.plan.contract;
+    }
+    requiredText(payload.markdown, 'plan markdown');
+    const contract = validateContract(payload.contract);
+    const aliases = { deliverables: contract.deliverables, scope: contract.allowedChanges, acceptance: contract.acceptanceCriteria };
+    for (const [key, value] of Object.entries(aliases)) {
+      if (payload[key] !== undefined && JSON.stringify(payload[key]) !== JSON.stringify(value)) {
+        throw Error('旧计划字段 ' + key + ' 与结构化交付目标冲突，请核对后保存');
+      }
+    }
+    const baseline = snapshot(root);
+    const { body, planFields, review } = preparePlanReview(root, state, draft, payload, contract, baseline);
+    const markdown = renderPlan(contract, renderPlanDecisions(body, planFields.dispositions));
     const version = current + 1;
     const artifact = 'plan-v' + version + '.md';
-    const baseline = snapshot(root);
-    const markdown = renderPlan(contract, input.markdown);
-    const plan = { ...input, ...aliases, contract, markdown, version, hash: baseline.hash, artifact,
-      artifactHash: digest(markdown), createdAt: now() };
-    atomicWrite(path.join(taskDir(root, id), artifact), plan.markdown);
+    const ticket = draft ? draftCredentials(draft) : null;
+    if (ticket && !staged) writeJson(stagedFile(dir, ticket), { ...ticket, payload });
+    const plan = { ...payload, ...aliases, ...ticket, ...planFields, contract, body, markdown, version, hash: baseline.hash,
+      artifact, artifactHash: digest(markdown), createdAt: now(),
+      saveReceipt: ticket && { ...ticket, payloadHash: digest(JSON.stringify(payload)) } };
+    atomicWrite(path.join(dir, artifact), markdown);
     state.plans.push(plan);
     state.plan = plan;
-    state.planReview = null;
+    state.planReview = review;
     state.resultReview = null;
     state.reviewTickets = {};
     state.draft = null;
@@ -697,6 +985,15 @@ export function beginReview(root, id, kind, { draft = false, focus = '', refresh
     const workspace = snapshot(root);
     const ticket = { taskId: id, kind, ...target, token: randomUUID(), hash: workspace.hash };
     if (kind === 'result') ticket.coverageVersion = 1;
+    if (refresh) {
+      const previous = state.reviewTickets.result;
+      if (!previous || previous.token !== state.draft.ticket?.token) throw Error('评审票据已变化');
+      for (const q of state.questions) {
+        if (!q.closed && q.phase === 'review' && (q.reviewToken === previous.token || (!q.reviewToken && !q.runId))) {
+          Object.assign(q, { closed: true, closedReason: 'review-superseded' });
+        }
+      }
+    }
     state.reviewTickets[kind] = ticket;
     if (draft) state.draft = { phase: 'review', baseVersion: target.version, focus: refresh ? state.draft.focus : focus,
       ticket, evidenceVersion: 2, coverage: coverageFor(root, state, workspace) };
@@ -720,7 +1017,63 @@ function continueFindings(previous, issued, findings) {
   return merged;
 }
 
-export function saveReview(root, id, kind, ticket, report) {
+// Host notes are scoped to the original ticket. A refreshed ticket starts with no notes.
+export function checkpointReviewNotes(root, id, { ticket, notesRevision, markdown }) {
+  requiredText(markdown, 'review notes');
+  return updateTask(root, id, state => {
+    const issued = state.draft?.ticket;
+    if (state.run || state.draft?.phase !== 'review' || !issued || !ticket ||
+        Object.keys(issued).some(key => issued[key] !== ticket[key]) || snapshot(root).hash !== issued.hash) {
+      throw Error('评审来源已变化，请重新核对当前票据。');
+    }
+    state.reviewNotes ??= {};
+    const old = state.reviewNotes[issued.token];
+    const revision = old?.revision ?? 0;
+    if (old && markdown === old.markdown && (notesRevision === revision || notesRevision === revision - 1)) return new Unchanged(old);
+    if (notesRevision !== revision) throw Error('评审笔记已更新，请读取当前笔记后重试。');
+    const note = { revision: revision + 1, ticket: issued, markdown };
+    state.draft.notesRevision = note.revision;
+    state.reviewNotes[issued.token] = note;
+    return note;
+  });
+}
+
+// A validated final submission can be recovered even if publishing the report or
+// state failed. The task lock serializes staging and publication for this token.
+function hostReviewReceipt(root, id, ticket) {
+  if (ticket?.taskId !== id || ticket.kind !== 'result' || !uuid.test(ticket.token)) throw Error('无效的成果评审票据');
+  return path.join(taskDir(root, id), 'review-result-' + ticket.token + '.submission.json');
+}
+
+export function stagedHostReview(root, state) {
+  const ticket = state.draft?.ticket;
+  return state.draft?.phase === 'review' && ticket?.coverageVersion === 1 && fs.existsSync(hostReviewReceipt(root, state.id, ticket));
+}
+
+function reportHash(report) {
+  const json = JSON.stringify(report, (_key, value) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
+  });
+  return digest(json);
+}
+
+export function saveHostReview(root, id, input, validate) {
+  const { ticket, ...fields } = input;
+  const file = hostReviewReceipt(root, id, ticket);
+  const receipt = fs.existsSync(file) ? JSON.parse(readFile(file)) : null;
+  if (receipt && (!receipt.ticket || Object.keys(receipt.ticket).some(k => receipt.ticket[k] !== ticket[k]))) throw Error('评审票据已变化');
+  if (!receipt && !Object.keys(fields).length) throw Error('此票据尚无待重试的正式报告');
+  let report = validate(Object.keys(fields).length ? fields : receipt.report);
+  if (receipt) {
+    const stored = validate(receipt.report);
+    if (!isDeepStrictEqual(stored, report)) throw Error('重试的正式报告与已暂存内容不同');
+    report = stored;
+  }
+  return saveReview(root, id, 'result', ticket, report, { hostReceipt: file });
+}
+
+export function saveReview(root, id, kind, ticket, report, { hostReceipt } = {}) {
   requiredText(report.markdown, 'review markdown');
   checkedItems(report.findings, 'finding');
   for (const f of report.findings) {
@@ -737,6 +1090,17 @@ export function saveReview(root, id, kind, ticket, report) {
   }
   if (status === 'passed' && blocking) throw Error('Passed review conflicts with its findings');
   return updateTask(root, id, state => {
+    if (hostReceipt && !state.draft) {
+      const previous = state.resultReview;
+      if (state.run || !previous || previous.token !== ticket.token || previous.version !== state.plan?.version ||
+          previous.deliveryId !== state.delivery?.id || previous.hash !== ticket.hash || previous.hash !== snapshot(root).hash ||
+          previous.submissionHash !== reportHash(report)) throw Error('成果评审票据或重试内容已变化');
+      for (const key of ['taskId','kind','version','deliveryId','coverageVersion']) {
+        if (ticket[key] !== previous[key]) throw Error('无效的成果评审票据');
+      }
+      ensureArtifact(root, state, previous);
+      return new Unchanged(previous);
+    }
     if (pendingQuestions(state)) throw Error('Answer pending decisions before saving the review');
     if (kind === 'result' && state.draft?.phase === 'review' &&
         (state.draft.evidenceVersion !== 2 || !state.draft.coverage)) {
@@ -777,6 +1141,13 @@ export function saveReview(root, id, kind, ticket, report) {
       const notes = [report.markdown, scopeNotes].filter(Boolean).join('\n\n');
       review.markdown = coverageMarkdown(notes, review.status, review.coverage, review.findings);
     }
+    if (hostReceipt) {
+      review.submissionHash = reportHash(report);
+      if (fs.existsSync(hostReceipt)) {
+        const staged = JSON.parse(readFile(hostReceipt));
+        if (!isDeepStrictEqual(staged.report, report)) throw Error('正式报告已暂存，请使用原票据重试或重新开始评审');
+      } else writeJson(hostReceipt, { ticket: issued, report });
+    }
     review.artifactHash = digest(review.markdown);
     atomicWrite(path.join(taskDir(root, id), artifact), review.markdown);
     state.reviews.push(review);
@@ -804,8 +1175,9 @@ function evaluateGate(root, state, action, { skipReview = false, ids }, workspac
     if (action === 'implement') {
       if (state.delivery?.planVersion === planVersion) return denied('This plan has already been executed');
       const review = state.planReview;
+      if (!review && state.plan.reviewRequired) return denied('来源评审含阻塞项，请先重新评审修订结果。');
       if (review) {
-        ensureArtifact(root, state, review);
+        verifyPlanReview(root, state, review);
         if (review.status !== 'passed' || review.findings.some(f => f.blocking)) return denied('Revise the plan or resolve its review findings');
         if (review.version === planVersion) {
           const check = receipt();

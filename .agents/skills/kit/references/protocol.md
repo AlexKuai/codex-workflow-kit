@@ -6,8 +6,15 @@
 
 1. `new` 输入 `{"requirement":"完整原始需求","title":"简短的任务名","requestId":"本次请求的 UUID"}`。缺需求时先询问。为同一新建操作保留原 JSON，工具失败或回执丢失时重放。返回 `creationReplay:true` 时查看已有进度；若 `boundTaskId` 与返回的 `id` 不同，保留用户后来选的任务，仅说明差异。新创建的草稿从 `baseVersion:0` 开始。后续 `plan` 将 `{"focus":"补充需求或讨论内容"}` 追加到当前任务；也可无参数继续。`revise-plan` 传可选修改重点，逐条交代评审意见的处理方式。写正式计划时保留原始需求和历次补充。
 2. 有分歧时运行 `ask`，例如 `{"questions":[{"id":"audience","question":"谁会看报告？","options":["内部团队","外部客户"]}]}`。无草稿的模型或实施决策还需传发起阶段 `phase`（model / review-plan / implement / fix）。返回的 UUID 用于 `answer {"answers":[{"id":"返回的 UUID","answer":"外部客户"}]}`。子 CLI 的问题已由 runner 保存，直接展示和回答即可。
-3. `save-plan` 原样传回本轮草稿的 `taskId`、`draftRevision`、`baseVersion`，并提供 `markdown` 和 `contract`。正文将原始需求、补充和已答决定对应到交付项 ID 与验收方法，目标摘要由 runner 生成，修订时逐项交代评审意见。追加需求或回答规划问题后，以返回的新草稿和答案重新形成计划。若保存被拒绝，先核对绑定，使用返回的 `latestDraft`、`decisions` 或 `context` 合并内容，再提交。凭据由主会话传递。
+3. `save-plan` 原样传回本轮草稿的 `taskId`、`draftId`、`draftRevision`、`baseVersion`，可提交 `markdown` 或使用 `fromDraft:true` 提交当前草稿。首次保存须给出 `contract`。正文将原始需求、补充和已答决定对应到交付项 ID 与验收方法，目标摘要由 runner 生成，修订时逐项交代评审意见。追加需求或回答规划问题后，以返回的新草稿和答案重新形成计划。若保存被拒绝，先核对绑定，使用返回的 `latestDraft`、`decisions` 或 `context` 合并内容，再提交。凭据由主会话传递。
 4. `model` 无输入时返回可核实的 `hostSettings`、配置候选、任务已保存值及支持的档位。保存示例：`{"model":"<可用模型 ID>","effort":"high","source":"confirmed"}`。从宿主可靠识别时用 `session`。子 CLI 使用原样的模型和档位。宿主值不可用且本会话尚未确认时，用卡片确认配置候选；已切换模型则以新值更新。旧任务可能只保存了上一版的降档值和未绑定宿主的设置，首次使用需重新核实。
+
+### 接续草稿、意见和问答
+
+- `new`、`plan`、`revise-plan` 返回 `draftFile` 和本轮凭据。修订时正文已预填；生成的目标头和累计处理表由 runner 维护。局部修改用 `checkpoint-plan` 传当前凭据和 `edits:[{"oldText":"原段落","newText":"修订段落"}]`；每一处旧文须唯一匹配。也可传完整 `markdown`。以返回的新修订号继续。`resume` 可重新取得草稿位置和凭据。
+- 处理来源报告的每个发现，在 `save-plan` 中传 `dispositions:[{"id":"R1","decision":"accepted","reason":"…"}]`。`decision` 也可为 `rejected`。从受阻执行报告修订时，以 `execution` 标记该报告。沿用同一来源的既有决定可查累计表。查看返回的 `reviewCarriedOver` 和 `reviewCarryReason`；沿用指向原计划及其评审，新的设计文字应明确说明。旧评审有阻塞发现时，新计划须取得新的有效评审。
+- `save-plan` 回执丢失时，使用原草稿凭据重试。提交已暂存时，可省略提交内容；相同请求重放返回原计划。在其他会话改过草稿或来源变化后，按错误提示读取最新状态。
+- 提问时可传稳定的 `requestId` 以便重放。当组未答完时先接续原问题。选择多项时传 `answer {"answers":[{"id":"问题 UUID","answers":["选项一","选项二"]}]}`，自由文字使用 `answer` 字段。用户仅要求解释时调用 `explain-question {"id":"问题 UUID"}`，依原问题解释选项。更正仍可修改的答案用 `correct-answer`，空白或关闭卡片保留待答状态。恢复时显示已保存项及缺答项。可读问答副本导出失败时，根据返回的提醒区分已保存的答案和待导出的文件；通过 `export-questions` 重试。
 
 ### 保存交付目标
 
@@ -40,6 +47,8 @@
 按文字重点发起修复时，保留解析编号时那份 `state.resultReview.token`，与 `focus`、`ids` 一并作为 `reviewToken` 传给 `fix`。等待用户选择期间也沿用这张票据。若评审已更新，重新对照最新报告确认编号，再启动修复。
 
 ## 成果评审
+
+需要分次记录取证时，用 `review-notes` 传完整 `ticket`、`notesRevision`（首次为 0）和 `markdown`。保存返回新版笔记号；`resume` 展示当前票据的笔记。换票后旧笔记保留在 `context` 的 `reviewNotes` 下，引用前应重新取证。只有正式成果评审可用于发起修复。正式报告发布中断或回执丢失时，使用原票据重试 `save-review {"ticket":…}`。状态中的 `stagedReview` 为真表示已有暂存的正式提交。
 
 先调用 `review`，保留本轮 `draft.ticket`。逐项对照 `plan.contract` 的交付 ID、允许或排除的变化、验收和执行报告。遇到 `delivery.contractWarnings`，独立核实调查期间的变化，或修改任务零变更的原因；用 `changeAssessment` 记录实际证据和结论。检查 `draft.coverage.issues`。有交付快照缺失时，即使清单内的文件已全部查完，报告仍须标为 `incomplete`。以 `draft.coverage.files` 为待审清单，核对计划、交付报告、已答问题和上轮发现。关注点决定检查的优先顺序。若用户明确要求仅审部分范围，记录其原话和被排除的路径。
 

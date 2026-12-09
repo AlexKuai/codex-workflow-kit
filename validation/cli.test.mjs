@@ -86,6 +86,8 @@ for (const git of [false, true])
       baseVersion: 0,
     };
     const original = task.draft;
+    assert.ok(original.draftId);
+    assert.ok(existsSync(original.draftFile));
     const latest = cli('resume').draft;
     const credentials = (d) => ({ taskId: d.taskId, draftRevision: d.draftRevision, baseVersion: d.baseVersion });
     assert.ok(latest.draftRevision > supplemented.draftRevision);
@@ -100,7 +102,10 @@ for (const git of [false, true])
     assert.equal(listed[0].current, true);
     assert.equal(cli('list', {}, 'two').some(row => row.current), false);
     cli('use', { id: task.id });
-    cli('save-plan', { ...plan, ...credentials(latest) });
+    const checked = cli('checkpoint-plan', { ...credentials(latest), draftId: latest.draftId, markdown: plan.markdown });
+    const saveRequest = { ...credentials(checked), draftId: checked.draftId, contract: plan.contract, fromDraft: true };
+    const committedPlan = cli('save-plan', saveRequest);
+    assert.equal(cli('save-plan', saveRequest).version, committedPlan.version);
     const savedStatus = cli('status');
     assert.equal(savedStatus.planVersion, 1);
     assert.deepEqual(savedStatus.contract, plan.contract);
@@ -145,14 +150,23 @@ for (const git of [false, true])
       browser: { required: true, status: 'blocked', reason: '测试服务未启动', scenarios: [] },
     };
     assert.throws(() => cli('save-review', { ...incomplete, browser: { ...incomplete.browser, status: 'passed' } }));
+    const note = { ticket: draft.ticket, notesRevision: 0, markdown: '已读入口函数；浏览器待启动。' };
+    assert.equal(cli('review-notes', note).revision, 1);
+    assert.equal(cli('review-notes', note).revision, 1);
+    assert.equal(cli('resume').reviewNotes.markdown, note.markdown);
+    assert.throws(() => cli('review-notes', { ...note, markdown: '过期修改' }));
     writeFileSync(join(root, files[0]), 'export default 100;\n');
     assert.throws(() => cli('save-review', incomplete), /Workspace changed/);
     const fresh = cli('restart-review', {}, 'two');
     assert.notEqual(fresh.ticket.token, draft.ticket.token);
+    assert.equal(cli('resume').reviewNotes, null);
+    assert.equal(cli('context').state.reviewNotes[draft.ticket.token].markdown, note.markdown);
     assert.throws(() => cli('save-review', incomplete));
     assert.equal(cli('resume').draft.ticket.token, fresh.ticket.token);
     assert.equal(cli('save-review', { ...incomplete, status: 'passed', ticket: fresh.ticket }).status, 'incomplete');
     assert.equal(cli('status').resultReview, 'incomplete');
+    assert.equal(cli('save-review', { ticket: fresh.ticket }).status, 'incomplete');
+    assert.throws(() => cli('save-review', { ...incomplete, ticket: fresh.ticket, markdown: '冲突的重试' }));
     const partialReview = cli('$kit-review-result', { focus: '重点核对前五个文件' });
     assert.deepEqual(partialReview.coverage.files.map(row => row.path).sort(), [...files].sort());
     const pagePassed = {

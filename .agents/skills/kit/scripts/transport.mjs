@@ -75,7 +75,7 @@ class AppServer {
     if (method && id !== undefined) {
       Promise.resolve().then(() => {
         if (!this.onRequest) throw new Error('Blocked unexpected app-server request: ' + method);
-        return this.onRequest(method, params);
+        return this.onRequest(method, params, id);
       }).then(result => this.send({ id, result }), error => {
         this.send({ id, error: { code: -32000, message: asError(error).message } });
         this.stop(error);
@@ -318,11 +318,13 @@ export async function runCodex(options) {
       if (method === 'turn/completed') complete(p.turn);
     }
     server.onEvent = event;
-    server.onRequest = async (method, p) => {
+    server.onRequest = async (method, p, requestId) => {
       if (method === 'item/tool/requestUserInput' && p.threadId === threadId && options.onQuestions) {
-        const answers = await options.onQuestions(p.questions, server.lifetime.signal);
+        if (server.turn && p.turnId && server.turn.turnId !== p.turnId) throw Error('Question belongs to another turn');
+        const interaction = JSON.stringify([p.turnId ?? null, p.itemId ?? requestId]);
+        const answers = await options.onQuestions(p.questions, server.lifetime.signal, interaction);
         for (const q of p.questions) {
-          if (!Array.isArray(answers?.[q.id]?.answers) || !answers[q.id].answers.some(v => typeof v === 'string' && v.trim())) {
+          if (!Array.isArray(answers?.[q.id]?.answers) || !answers[q.id].answers.length || !answers[q.id].answers.every(v => typeof v === 'string' && v.trim())) {
             throw new Error('Blocked: missing user answer for ' + q.id);
           }
         }

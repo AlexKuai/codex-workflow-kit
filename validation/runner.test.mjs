@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { askHost, answerQuestions } from '../.agents/skills/kit/scripts/questions.mjs';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execute, requireSupportedEffort, reconcile, resumeWrite } from '../.agents/skills/kit/scripts/runner.mjs';
 import {
-  createTask,
+  createTask, continuePlan, beginRevision, useTask, activeTask,
   readTask,
   savePlan,
   beginReview,
@@ -243,7 +244,10 @@ test('child review, implementation, result review and targeted fix form a manual
   const root = mkdtempSync(join(tmpdir(), 'kit-loop-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const id = createTask(root, 'Create the greeting', hostThreadId);
-  savePlan(root, id, {
+  continuePlan(root, id, 'Use plain greeting text.');
+  const [q] = askHost(root, id, { questions: [{ id: 'encoding', question: 'Which encoding?', options: [] }] });
+  const { draft } = answerQuestions(root, id, { answers: [{ id: q.id, answer: 'Use UTF-8 without BOM.' }] });
+  savePlan(root, id, { taskId: id, draftId: draft.draftId, draftRevision: draft.draftRevision,
     markdown: 'Create a greeting',
     contract: {
       kind: 'modify', deliverables: [{ id: 'D1', description: 'Greeting' }],
@@ -253,7 +257,6 @@ test('child review, implementation, result review and targeted fix form a manual
   });
   updateTask(root, id, (s) => {
     s.model = { model: 'example', effort: 'high', source: 'confirmed', childEffort: 'medium', hostThreadId };
-    s.supplements = [{text:'Use plain greeting text.'}];
   });
   const calls = [];
   const inspect = async () => ({ models: [{ id: 'example', efforts: ['low', 'medium', 'high'] }] });
@@ -280,6 +283,12 @@ test('child review, implementation, result review and targeted fix form a manual
   assert.equal(calls[0].effort, 'high');
   assert.match(calls[0].prompt, /Check the greeting acceptance/);
   assert.match(calls[0].prompt, /Use plain greeting text/);
+  useTask(root, id, 'resumed-host');
+  const resumedId = activeTask(root, 'resumed-host');
+  const revision = beginRevision(root, resumedId);
+  const revised = savePlan(root, resumedId, { taskId: id, draftId: revision.draftId, draftRevision: revision.draftRevision,
+    baseVersion: revision.baseVersion, markdown: 'Create a greeting with the agreed encoding.' });
+  assert.equal(revised.reviewCarriedOver, true);
   await execute(root, id, 'implement', {}, { inspect, transport });
   const ticket = beginReview(root, id, 'result');
   saveReview(root, id, 'result', ticket, {
@@ -317,6 +326,11 @@ test('child review, implementation, result review and targeted fix form a manual
   assert.equal(calls.length, 3);
   assert.match(calls[2].prompt, /R1/);
   assert.match(calls[2].prompt, /Only repair wrong greeting/);
+  for (const call of calls) {
+    assert.ok(call.prompt.includes('Use UTF-8 without BOM.'));
+    assert.ok(call.prompt.includes(q.id));
+  }
+  assert.ok(calls[2].prompt.includes(revised.reviewSource.artifact));
   assert.equal(readTask(root, id).delivery.outcome, 'completed');
   const retried = readTask(root, id).runs.at(-1);
   assert.equal(retried.action, 'fix');

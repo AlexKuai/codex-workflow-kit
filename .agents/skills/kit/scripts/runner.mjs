@@ -2,8 +2,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { beginReview, gate, readTask, saveReview, snapshot, taskDir, updateTask } from './store.mjs';
+import { beginReview, gate, readTask, saveReview, snapshot, taskDir, Unchanged, updateTask } from './store.mjs';
 import { inspectCodex, readChildTurn, runCodex } from './transport.mjs';
+import { addQuestions, promptDecisions, submittedAnswers } from './questions.mjs';
+export { addQuestions } from './questions.mjs';
 
 const text = { type: 'string' };
 const list = (items) => ({ type: 'array', items });
@@ -72,12 +74,13 @@ function promptFor(action, state, options) {
     requirement: state.requirement,
     supplements: state.supplements?.length ? state.supplements : undefined,
     plan: state.plan,
-    decisions: state.questions.filter((q) => q.answer && !q.closed),
+    decisions: promptDecisions(state),
     focus: options.focus || undefined,
     planReview: state.planReview || undefined,
   };
   if (action === 'fix') {
-    payload.previousDelivery = state.delivery;
+    const { abandonedReview, ...previousDelivery } = state.delivery;
+    payload.previousDelivery = previousDelivery;
     payload.selectedFindings = state.resultReview.findings.filter((f) => options.ids.includes(f.id));
   }
   let scopeInstruction;
@@ -129,40 +132,42 @@ export function runIsLive(run) {
   return !!run && ['running', 'waiting'].includes(run.status) && alive(run.pid);
 }
 
-export function addQuestions(state, phase, questions, runId = null) {
-  if (!Array.isArray(questions) || !questions.length) throw Error('questions 不能为空');
-  const seen = new Set();
-  return questions.map((q) => {
-    const prompt = q.question ?? q.prompt;
-    if (typeof q.id !== 'string' || !q.id || seen.has(q.id) || typeof prompt !== 'string' || !prompt.trim())
-      throw Error('问题必须有唯一 id 和正文');
-    seen.add(q.id);
-    const entry = { id: randomUUID(), key: q.id, phase, runId, prompt, options: q.options ?? [], answer: null };
-    if (phase === 'review' && state.reviewTickets?.result) entry.reviewToken = state.reviewTickets.result.token;
-    state.questions.push(entry);
-    return entry;
-  });
-}
-
-async function ask(root, id, runId, phase, questions, signal, notify) {
-  const entries = owned(root, id, runId, (s) => {
+async function ask(root, id, runId, phase, questions, signal, notify, requestId) {
+  const { entries, created } = owned(root, id, runId, s => {
+    if (!['running', 'waiting'].includes(s.run.status)) throw Error('子运行已结束');
+    const count = s.questions.length;
+    const entries = addQuestions(s, phase, questions, runId, requestId);
+    if (count === s.questions.length) return new Unchanged({ entries, created: false });
     s.run.status = 'waiting';
-    return addQuestions(s, phase, questions, runId);
+    return { entries, created: true };
   });
-  notify({ event: 'questions', questions: entries });
+  if (created) notify({ event: 'questions', questions: entries });
   for (;;) {
     signal?.throwIfAborted();
     const state = readTask(root, id);
     if (state.run?.id !== runId || !['waiting', 'running'].includes(state.run.status))
-      throw Error('子任务已结束或失去控制权');
-    const answers = entries.map((e) => state.questions.find((q) => q.id === e.id));
-    if (answers.every((q) => q?.answer)) {
-      owned(root, id, runId, (s) => {
-        s.run.status = 'running';
+      throw Error('等待回答时子运行已结束');
+    if (entries.every(e => state.questions.some(q => q.id === e.id && !q.closed && q.answer != null))) {
+      // The last correction and the handoff are serialized by the task lock.
+      return owned(root, id, runId, s => {
+        signal?.throwIfAborted();
+        if (!['running', 'waiting'].includes(s.run.status)) throw Error('子运行已结束');
+        const replay = entries.every(e => s.questions.some(q => q.id === e.id && q.submittedAt));
+        const answers = submittedAnswers(s, entries);
+        if (replay) return new Unchanged(answers);
+        s.run.status = s.questions.some(q => q.runId === runId && !q.closed && !q.submittedAt) ? 'waiting' : 'running';
+        return answers;
       });
-      return Object.fromEntries(answers.map((q) => [q.key, { answers: [q.answer] }]));
     }
     await delay(500, undefined, { signal });
+  }
+}
+
+function closeRunQuestions(state, runId) {
+  for (const q of state.questions) {
+    if (q.runId === runId && !q.submittedAt && !q.closed) {
+      Object.assign(q, { closed: true, closedReason: 'run-interrupted' });
+    }
   }
 }
 
@@ -229,7 +234,7 @@ function archiveRun(state, delivery, evidence) {
   if (delivery) state.delivery = delivery;
   if (run.action === 'review-plan') delete state.reviewTickets.plan;
   (state.runs ??= []).push({ ...run, status: 'interrupted', delivery, recovery: evidence });
-  for (const q of state.questions.filter(q => q.runId === run.id && !q.answer)) q.closed = true;
+  closeRunQuestions(state, run.id);
   state.run = null;
 }
 
@@ -387,6 +392,9 @@ async function launchStage(root, id, action, options, deps, retry) {
     const before = captured ?? snapshot(root);
     if ((check.hash ?? ticket?.hash) !== before.hash) throw Error('开始运行前项目内容已变化');
     const beforeFile = saveFile(root, id, runId + '.before.json', before);
+    for (const q of s.questions) {
+      if (!q.closed && !q.runId && q.phase === action && q.answer != null) q.submittedAt ??= startedAt;
+    }
     s.model = { model: selected.id, effort, source: catalog.hostSettings ? 'session' : saved.source, hostThreadId };
     s.run = {
       id: runId,
@@ -441,7 +449,7 @@ async function launchStage(root, id, action, options, deps, retry) {
       onTurnAcknowledged: writing ? turnId => owned(root, id, runId, s => {
         Object.assign(s.run, { dispatch: 'acknowledged', turnId });
       }) : undefined,
-      onQuestions: (questions, signal) => ask(root, id, runId, action, questions, signal ?? deps.signal, notify),
+      onQuestions: (questions, signal, requestId) => ask(root, id, runId, action, questions, signal ?? deps.signal, notify, requestId),
     });
     const rawFile = saveFile(root, id, runId + '.raw.txt', result.text);
     const rawHash = createHash('sha256').update(result.text).digest('hex');
@@ -472,6 +480,7 @@ async function launchStage(root, id, action, options, deps, retry) {
     owned(root, id, runId, (s) => {
       s.run.status = 'interrupted';
       s.run.error = e.message;
+      closeRunQuestions(s, runId);
     });
     throw Error(e.message + '；请用 $kit resume 核对本次运行。', { cause: e });
   }
