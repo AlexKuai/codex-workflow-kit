@@ -3,10 +3,12 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { execute } from '../.agents/skills/kit/scripts/runner.mjs';
 import { beginReview, createTask, savePlan, saveReview } from '../.agents/skills/kit/scripts/store.mjs';
 
-const reference = readFileSync(new URL('../.agents/skills/kit/references/engineering.md', import.meta.url), 'utf8');
+const referencePath = fileURLToPath(new URL('../.agents/skills/kit/references/engineering.md', import.meta.url));
+const reference = readFileSync(referencePath, 'utf8');
 const dimensions = [
   'modules and interfaces', 'design choice and alternatives', 'architecture fit', 'data and state',
   'maintainability', 'extensibility', 'compatibility and migration', 'security', 'stability',
@@ -22,7 +24,7 @@ test('the shared engineering reference covers the thirteen dimensions and scopes
   assert.match(reference, /各自给出理由/);
 });
 
-test('plan review, implementation and selected fixes receive the saved design and the same guidance', async t => {
+test('plan review, implementation and fixes receive the saved design and a readable conditional reference', async t => {
   const root = mkdtempSync(join(tmpdir(), 'kit-engineering-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const id = createTask(root, 'Change the formatter and its usage guide', 'engineering-host');
@@ -67,14 +69,17 @@ test('plan review, implementation and selected fixes receive the saved design an
   await execute(root, id, 'fix', { ids: ['R1'] }, deps);
   assert.equal(prompts.length, 3);
   for (const prompt of prompts) {
-    assert.ok(prompt.includes(reference));
+    assert.ok(!prompt.includes(reference), 'the engineering table is not sent with every prompt');
+    const path = prompt.match(/工程规则文件：([^\r\n]+)/)?.[1];
+    assert.equal(path, referencePath);
+    assert.equal(readFileSync(path, 'utf8'), reference, 'reachable even outside the installed Kit directory');
+    assert.match(prompt, /涉及代码调查、设计、修改或修复时，先读取/);
+    assert.match(prompt, /纯文档任务按文档目标验收/);
     const payload = JSON.parse(prompt.slice(prompt.lastIndexOf('\n\n') + 2));
     assert.equal(payload.plan.body, plan);
   }
-  assert.match(prompts[0], /真实调用方及接口契约/);
-  for (const prompt of prompts.slice(1)) {
-    assert.match(prompt, /解释偏差及影响/);
-    assert.match(prompt, /实际运行的检查命令及结果/);
-  }
+  assert.match(reference, /真实调用方及接口契约/);
+  assert.match(reference, /解释偏差及影响/);
+  assert.match(reference, /实际运行的检查命令及结果/);
   assert.equal(readFileSync(join(root, 'guide.md'), 'utf8'), 'See format(value).');
 });

@@ -5,6 +5,6 @@ description: Codex 工作流 Kit 的 $kit-status 入口。查看主会话与任�
 
 # $kit-status
 
-查看主会话与任务绑定、阶段、实际模型、执行报告和待处理事项。
+按[调用协议](../kit/references/protocol.md)使用紧凑回执。
 
-读取同包的 [Kit 主技能](../kit/SKILL.md) 和 [操作协议](../kit/references/protocol.md)，按其中的 `status` 阶段处理本次输入。保留用户参数全文。完成本阶段后给出结果与下一条可选命令。
+运行 `status`，展示绑定、任务阶段、上次实际模型与强度、执行报告和下一步。若需解释扫描范围或升级影响，再读[快照与原文](../kit/references/snapshots.md "snapshot")。

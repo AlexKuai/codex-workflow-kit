@@ -5,6 +5,6 @@ description: Codex 工作流 Kit 的 $kit-implement 入口。授权独立 CLI �
 
 # $kit-implement
 
-授权独立 CLI 执行当前计划。缺少有效评审时可先评审或明确跳过本次评审。
+按[调用协议](../kit/references/protocol.md)使用紧凑回执。
 
-读取同包的 [Kit 主技能](../kit/SKILL.md) 和 [操作协议](../kit/references/protocol.md)，按其中的 `implement` 阶段处理本次输入。保留用户参数全文。完成本阶段后给出结果与下一条可选命令。
+本条命令授权实施。按[独立 CLI](../kit/references/child.md)运行 `implement`。仅缺当前有效评审时，用[问题卡片](../kit/references/questions.md "questions")让用户选择先评审或本次跳过。先评审则运行 `review-plan` 并停下，明确跳过才传 `skipReview:true`。有未解决的阻塞意见时先修订，即使计划重写也应跟踪原意见。新增范围回到规划。

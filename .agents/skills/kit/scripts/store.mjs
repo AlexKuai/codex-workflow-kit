@@ -567,6 +567,11 @@ function draftFile(dir, draftId) {
   return path.join(directory(dir, ['plan-drafts']), checkedId(draftId) + '.md');
 }
 
+export function readDraftBody(dir, draft) {
+  const file = draftFile(dir, draft.draftId);
+  return draft.pendingEdit?.markdown ?? readFile(file);
+}
+
 function initializeDraft(root, state) {
   const draft = state.draft;
   if (!isPlanDraft(draft)) throw Error('需要当前任务的计划草稿');
@@ -923,7 +928,7 @@ export function checkpointPlan(root, id, input) {
     initializeDraft(root, state);
     const dir = taskDir(root, id);
     if (readStaged(dir, draft)) throw Error('草稿已暂存待保存，请先重试 save-plan');
-    const current = readFile(draftFile(dir, draft.draftId));
+    const current = readDraftBody(dir, draft);
     const markdown = editBody(current, input);
     if (markdown === current) return draft;
     draft.pendingEdit = { previousHash: digest(current), markdown };
@@ -963,7 +968,7 @@ export function savePlan(root, id, input, { requireDraft = false } = {}) {
       payload = staged;
     } else {
       payload = savePayload(input);
-      if (input.fromDraft === true && draft) payload.markdown = readFile(draftFile(dir, draft.draftId));
+      if (input.fromDraft === true && draft) payload.markdown = readDraftBody(dir, draft);
       if (payload.contract === undefined && draft && state.plan) payload.contract = state.plan.contract;
     }
     requiredText(payload.markdown, 'plan markdown');

@@ -125,6 +125,10 @@ codex resume <Codex主会话ID> --approve-for-me --enable default_mode_request_u
 
 ## 验证与来源
 
+日常技能调用按阶段读取说明并使用紧凑回执。修订长计划时，可读出指定行、局部替换并用原草稿凭据保存；需要核对时仍可取得完整计划、评审和决定原文。[入口读取预算](validation/READING-BUDGET.md) · [同一份长计划的两轮修订](validation/LONG-PLAN-SMOKE.md)
+
+每个 PR 在 Windows、Ubuntu、macOS 上分别运行 Node.js 20 和 22 的离线回归。需要反复检查锁等待、并发写入或派发前漂移时，在仓库根目录运行 `node validation/stress.mjs`，默认每例 20 次，也可从 GitHub Actions 选择平台、用例和次数。[压力测试用法](validation/STRESS.md) · [新装、升级和终端验收](validation/RELEASE-SMOKE.md)
+
 [跨会话接管与写入实测](validation/RUN-RECOVERY-SMOKE.md) · [可选 exec 传输实测](validation/EXEC-TRANSPORT-SMOKE.md) · [参考工作流的差距与优先级](validation/WORKFLOW-COMPARISON.md) · [逐文件评审实测](validation/REVIEW-COVERAGE-SMOKE.md) · [纯调查交付实测](validation/TASK-CONTRACT-SMOKE.md) · [计划修订与恢复实测](validation/PLAN-REVISION-SMOKE.md) · [工程计划评审实测](validation/ENGINEERING-SMOKE.md) · [混合交付实测](validation/DELIVERABLE-REVIEW-SMOKE.md) · [快照原文与升级实测](validation/SNAPSHOT-LIVE-SMOKE.md)
 
 在本仓库运行 `node --test validation/*.test.mjs` 和 `node validation/manifest.mjs`。后者检查技能入口、README 命令表和文件完整性清单；维护者修改命令定义后可执行 `node validation/manifest.mjs --write` 重新生成。现场验收记录见 [validation](validation)。
