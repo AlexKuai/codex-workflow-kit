@@ -135,4 +135,6 @@ codex resume <Codex主会话ID> --approve-for-me --enable default_mode_request_u
 
 新版实测覆盖原生会话恢复、命令补全、独立 CLI 同强度执行和网页修复复测。[终端实测](validation/V2-TERMINAL-SMOKE.md) · [完整流程实测](validation/V2-WORKFLOW-SMOKE.md)
 
+与参考包逐项对照后，仍可复现局部计划评审放行、已批准建议无法修复等差异。审计记录包含公开命令映射、提交及维护会话索引、两端复现步骤和修复验收条件。[已发布行为核对报告](validation/PUBLISHED-PARITY-AUDIT.md)
+
 设计参考 [chatgpt-claude-workflow-kit](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/tree/69f4470cb0ee1d2e10f23dd9a133187524ab1c7e)。交付包附 [MIT 许可证](.agents/skills/kit/LICENSE)。[Codex 技能说明](https://developers.openai.com/codex/skills) · [Codex CLI 参考](https://developers.openai.com/codex/cli/reference)
