@@ -77,6 +77,7 @@ class AppServer {
     });
     this.process.ended.then(({ code, signal, error }) => {
       clearTimeout(closedOutput);
+      if (shared) this.disconnected = true;
       this.stop(error ?? new Error('Codex app-server exited (' + (signal ?? code) + ').'));
     });
     const receive = line => {
@@ -86,7 +87,10 @@ class AppServer {
         if (!this.failure || (!message.method && this.pending.get(message.id)?.method === 'turn/interrupt')) this.dispatch(message);
       } catch (error) { this.stop(error); }
     };
-    if (shared) this.channel = daemonChannel(this.child, receive, error => this.stop(error));
+    if (shared) this.channel = daemonChannel(this.child, receive, error => {
+      this.disconnected = true;
+      this.stop(error);
+    });
     else {
       this.lines = createInterface({ input: this.child.stdout, crlfDelay: Infinity });
       this.lines.on('line', receive);
@@ -115,10 +119,10 @@ class AppServer {
       // A shared daemon may also serve a native client. Leave unrelated
       // requests untouched, including requests from before our thread starts.
       if (this.channel && (!this.threadId || params.threadId !== this.threadId)) return;
-      const question = method === 'item/tool/requestUserInput' || approvalKind(method) ? new AbortController() : null;
+      const question = method === 'item/tool/requestUserInput' || approvalKind(method, params) ? new AbortController() : null;
       if (question) {
         const prior = this.questions.get(id);
-        if (prior && approvalKind(method) && prior.method === method && JSON.stringify(prior.params) === JSON.stringify(params)) return;
+        if (prior && approvalKind(method, params) && prior.method === method && JSON.stringify(prior.params) === JSON.stringify(params)) return;
         if (prior) throw Error('Conflicting active Codex request ID.');
         this.questions.set(id, { params, question, method });
       }
@@ -201,9 +205,16 @@ class AppServer {
   }
 }
 
+function detachedBrowserReview(server, options) {
+  return options.browserReview && server.channel && (server.disconnected || options.signal?.reason?.code === 'KIT_HOST_DETACHED');
+}
+
 async function withServer(options, action) {
   options.signal?.throwIfAborted();
-  const requireDaemon = options.approvalHost === 'native-daemon';
+  if (options.browserReview && (options.writing || (options.approvalHost && options.approvalHost !== 'native-daemon'))) {
+    throw approvalBlocked('Browser review requires a read-only child on its original native Codex daemon.');
+  }
+  const requireDaemon = options.browserReview || options.approvalHost === 'native-daemon';
   let server = new AppServer(options, requireDaemon || (options.approvalHost == null && Boolean(options.writing)));
   const aborted = () => server.stop(options.signal.reason ?? new Error('Codex run aborted.'));
   options.signal?.addEventListener('abort', aborted, { once: true });
@@ -219,7 +230,7 @@ async function withServer(options, action) {
       info = await guarded(server.initialize());
     } catch (error) {
       if (!server.channel || options.signal?.aborted || expired) throw error;
-      if (requireDaemon) throw new Error('Cannot reach the original native Codex daemon to verify this child.', { cause: error });
+      if (requireDaemon) throw approvalBlocked('Cannot reach the original native Codex daemon to verify this child.');
       // Initialization has sent no thread or turn request. Never switch
       // transports after work has started or approval has been requested.
       await server.close();
@@ -237,7 +248,7 @@ async function withServer(options, action) {
   } finally {
     clearTimeout(deadline);
     options.signal?.removeEventListener('abort', aborted);
-    if (server.failure && server.turn?.turnId && !server.turnEnded) {
+    if (server.failure && server.turn?.turnId && !server.turnEnded && !detachedBrowserReview(server, options)) {
       if (server.channel) {
         try { await server.request('turn/interrupt', server.turn, 2000); }
         catch {
@@ -311,7 +322,20 @@ function stageConfig(config, options) {
   }
   for (const name of Object.keys(config.mcp_servers ?? {})) {
     if (!/^[\w-]+$/.test(name)) throw new Error('Blocked: cannot isolate an MCP server with a nonstandard name.');
-    isolated['mcp_servers.' + name + '.enabled'] = false;
+    if (!options.browserReview || name !== 'playwright') isolated['mcp_servers.' + name + '.enabled'] = false;
+  }
+  if (options.browserReview && (!config.mcp_servers?.playwright || config.mcp_servers.playwright.enabled === false)) {
+    throw approvalBlocked('The configured Playwright MCP server is unavailable or disabled.');
+  }
+  if (options.browserReview) {
+    const { command, args = [] } = config.mcp_servers.playwright;
+    // The official bare npx launcher shares its default persistent Chrome profile.
+    // Give this child a temporary profile; preserve custom endpoints and launcher settings.
+    if (typeof command === 'string' && /^npx(?:\.cmd)?$/iu.test(path.basename(command)) &&
+        Array.isArray(args) && args.length > 0 && args.slice(0, -1).every(a => ['-y', '--yes'].includes(a)) &&
+        /^@playwright\/mcp(?:@[\w.-]+)?$/u.test(args.at(-1))) {
+      isolated['mcp_servers.playwright.args'] = [...args, '--isolated'];
+    }
   }
   return isolated;
 }
@@ -341,7 +365,7 @@ function approvalPolicy(value) {
   return { granular: { ...rule, request_permissions: rule.request_permissions ?? false, skill_approval: rule.skill_approval ?? false } };
 }
 
-async function writingApprovals(server, cwd, mode) {
+async function hostApprovals(server, cwd, mode, writing) {
   const id = process.env.CODEX_THREAD_ID;
   if (!uuid7.test(id ?? '')) throw approvalBlocked('Cannot verify the active host thread for approval inheritance.');
   const host = await server.request('thread/read', { threadId: id, includeTurns: false }).catch(() => {
@@ -349,7 +373,7 @@ async function writingApprovals(server, cwd, mode) {
   });
   const thread = host?.thread;
   if (thread?.id !== id || thread.originator === clientName || thread.threadSource === clientName || !sameWorkspace(thread.cwd, cwd)) {
-    throw approvalBlocked('The host thread identity or workspace does not match the requested write.');
+    throw approvalBlocked('The host thread identity or workspace does not match the requested child stage.');
   }
   const record = await hostRecord(thread?.path);
   const context = record?.context;
@@ -357,19 +381,25 @@ async function writingApprovals(server, cwd, mode) {
       (process.env.CODEX_SESSION_ID && record.meta.session_id && record.meta.session_id !== process.env.CODEX_SESSION_ID)) {
     throw approvalBlocked('Cannot verify the active host turn and workspace for approval inheritance.');
   }
-  if (!['danger-full-access', 'workspace-write'].includes(context.sandbox_policy?.type)) {
-    throw approvalBlocked('Blocked by the active host sandbox: a writing stage needs workspace write access.');
+  if (!(writing ? ['danger-full-access', 'workspace-write'] : ['danger-full-access', 'workspace-write', 'read-only']).includes(context.sandbox_policy?.type)) {
+    throw approvalBlocked('Blocked by the active host sandbox: insufficient access for the requested stage.');
   }
   if (context.file_system_sandbox_policy != null) {
-    try { checkHostScope(record, cwd, true); }
-    catch { throw approvalBlocked('The active host filesystem policy does not grant reproducible workspace write access.'); }
+    try { checkHostScope(record, cwd, writing); }
+    catch { throw approvalBlocked('The active host filesystem policy does not grant reproducible workspace access.'); }
   }
   const policy = approvalPolicy(context.approval_policy);
   const route = reviewer(context.approvals_reviewer);
   if (!policy || !route || (mode === 'auto' && route !== 'auto_review')) {
     throw approvalBlocked('The active host turn does not confirm the requested approval policy and reviewer.');
   }
-  return { approvalPolicy: policy, approvalsReviewer: route };
+  // A browser can need native confirmation. Shell and filesystem escalations must
+  // remain unavailable throughout a read-only review, including automatic reviews.
+  const effective = writing || policy === 'never' ? policy : { granular: {
+    mcp_elicitations: policy.granular?.mcp_elicitations ?? true, rules: false, sandbox_approval: false,
+    request_permissions: false, skill_approval: false,
+  } };
+  return { approvalPolicy: effective, approvalsReviewer: route };
 }
 
 async function startThread(server, options) {
@@ -380,15 +410,17 @@ async function startThread(server, options) {
   if (threadId) {
     if ([process.env.CODEX_THREAD_ID, process.env.CODEX_SESSION_ID].includes(threadId)) throw new Error('Refusing to resume the host thread.');
     const { thread } = await server.request('thread/read', { threadId, includeTurns: false });
-    if (thread.id !== threadId || thread.originator !== clientName || !samePath(thread.cwd, cwd)) {
+    if (thread.id !== threadId || (server.channel ? thread.threadSource : thread.originator) !== clientName || !samePath(thread.cwd, cwd)) {
       throw new Error('Resume requires a dedicated Workflow Kit child thread from this workspace.');
     }
   }
   const params = { cwd, runtimeWorkspaceRoots: [path.resolve(cwd)], sandbox: writing ? 'workspace-write' : 'read-only', model,
     config: stageConfig(config, options), developerInstructions: 'Execute only the assigned Workflow Kit stage in this workspace. Never invoke Kit commands, launch another Codex, delegate to other agents, or change Kit state. Ask genuine questions via request_user_input. Report any unavailable required permission.' };
+  if (options.browserReview) params.developerInstructions += ' Use Playwright MCP for browser evidence. If an operation is declined or unavailable, record the block, continue only other permitted checks, and return an incomplete review. Never retry a denied operation.';
   // Shared threads retain the daemon's originator, so persist our own source on creation.
   if (server.channel && !threadId) params.threadSource = clientName;
-  if (writing) Object.assign(params, await writingApprovals(server, cwd, approvalMode));
+  const inheritApproval = writing || options.browserReview;
+  if (inheritApproval) Object.assign(params, await hostApprovals(server, cwd, approvalMode, writing));
   else params.approvalPolicy = 'never';
   const started = threadId
     ? await server.request('thread/resume', { ...params, threadId, excludeTurns: true })
@@ -404,10 +436,10 @@ async function startThread(server, options) {
   if (roots.some(root => !path.isAbsolute(root) || !samePath(root, cwd))) {
     throw sandboxError('Blocked: Codex returned a workspace or writable root outside the requested project scope.');
   }
-  if (!writing && started.approvalPolicy !== 'never') throw new Error('Blocked: read-only review could escalate outside its sandbox.');
-  if (writing && (reviewer(started.approvalsReviewer) !== params.approvalsReviewer ||
+  if (!inheritApproval && started.approvalPolicy !== 'never') throw new Error('Blocked: read-only review could escalate outside its sandbox.');
+  if (inheritApproval && (reviewer(started.approvalsReviewer) !== params.approvalsReviewer ||
       !isDeepStrictEqual(approvalPolicy(started.approvalPolicy), params.approvalPolicy))) {
-    throw approvalBlocked('Codex did not apply the active host approval policy and reviewer.');
+    throw approvalBlocked('Codex did not apply the required child approval policy and host reviewer.');
   }
   if (!started.thread?.id || (threadId && started.thread.id !== threadId) ||
       [process.env.CODEX_THREAD_ID, process.env.CODEX_SESSION_ID].includes(started.thread.id) ||
@@ -419,9 +451,26 @@ async function startThread(server, options) {
   if (!writing) {
     const servers = await collectPages(server, 'mcpServerStatus/list', { threadId: started.thread.id, detail: 'toolsAndAuthOnly' });
     const active = servers.filter(server => server.runtimeStatus !== 'disabled' || Object.keys(server.tools ?? {}).length);
-    if (active.length) throw new Error('Blocked: MCP servers remain active in read-only review: ' + active.map(s => s.name).join(', '));
+    const unexpected = active.filter(s => !options.browserReview || s.name !== 'playwright');
+    if (unexpected.length) throw new Error('Blocked: MCP servers remain active in read-only review: ' + unexpected.map(s => s.name).join(', '));
+    // Current daemons can advertise a cached tool catalog before starting the server on first use.
+    // The catalog permits dispatch. Only a completed call supplies browser evidence.
+    if (options.browserReview && !(active.length === 1 && ['connected', 'notStarted', 'starting'].includes(active[0].runtimeStatus) &&
+        Object.keys(active[0].tools ?? {}).some(name => name.startsWith('browser_')))) {
+      const status = active[0]?.runtimeStatus ?? 'unavailable';
+      throw approvalBlocked('The child has no available Playwright MCP browser tools (' + status + ', ' + Object.keys(active[0]?.tools ?? {}).length + ' advertised).');
+    }
   }
   return started;
+}
+
+function observedItem(item, browserReview) {
+  if (browserReview && item?.type === 'mcpToolCall' && item.server === 'playwright' &&
+      typeof item.id === 'string' && item.id && /^browser_[a-z0-9_]+$/u.test(item.tool) &&
+      ['completed', 'failed'].includes(item.status)) {
+    return { type: 'playwright', id: item.id, tool: item.tool, status: item.error ? 'failed' : item.status };
+  }
+  return commandObservation(item);
 }
 
 // Write stages always start a dedicated, fresh thread. Read its journal without
@@ -450,7 +499,7 @@ export async function readChildTurn(options) {
       throw new Error('Child thread history does not match the interrupted run.');
     }
     const text = turn.items?.filter(item => item.type === 'agentMessage' && item.phase !== 'commentary').at(-1)?.text;
-    const observations = (turn.items ?? []).map(commandObservation).filter(item => item?.id &&
+    const observations = (turn.items ?? []).map(item => observedItem(item, options.browserReview)).filter(item => item?.id &&
       (item.type === 'search' ? turn.status === 'completed' :
         item.exitCode !== null || ['completed', 'failed', 'declined'].includes(item.status)));
     return { turnId: turn.id, status: turn.status, text, ...(observations.length ? { observations } : {}) };
@@ -478,10 +527,13 @@ export async function runCodex(options) {
     const progress = (kind, text) => options.onProgress?.({ kind, text });
     const approvals = new Map();
     const files = new Map();
+    const browserCalls = new Map();
+    const mcpApprovalAllowed = started.approvalPolicy?.granular?.mcp_elicitations === true;
     const approvalEvent = (entry, status, reason) => {
       if (entry.status === status) return;
       entry.status = status;
-      options.onApproval?.({ requestId: entry.key, kind: entry.kind, scope: entry.scope, status, reason });
+      options.onApproval?.({ requestId: entry.key, kind: entry.kind, scope: entry.scope, status, reason,
+        ...(options.browserReview && entry.itemId && { itemId: entry.itemId }) });
     };
     function event(method, p) {
       if (p.threadId !== threadId) return;
@@ -494,43 +546,62 @@ export async function runCodex(options) {
       if (method === 'item/started' && p.item?.type === 'fileChange') {
         files.set(p.item.id, { type: p.item.type, count: p.item.changes?.length });
       }
+      if (options.browserReview && method === 'item/started' && p.item?.type === 'mcpToolCall' && p.item.server === 'playwright') {
+        browserCalls.set(p.item.id, { tool: p.item.tool, args: p.item.arguments });
+      }
       if (method === 'item/completed') {
+        const observed = observedItem(p.item, options.browserReview);
+        if (observed) options.onObservation?.(observed);
+        browserCalls.delete(p.item?.id);
         files.delete(p.item?.id);
         for (const entry of approvals.values()) {
-          if (entry.itemId !== p.item?.id || !['pending', 'resolved'].includes(entry.status)) continue;
-          if (p.item?.status === 'declined') {
-            approvalEvent(entry, 'denied', 'Native Codex reported that this operation was declined.');
-            server.stop(approvalBlocked('Blocked: native Codex approval was denied.'));
-            return;
+          if (!entry.itemId || entry.itemId !== p.item?.id || !['pending', 'resolved'].includes(entry.status)) continue;
+          if (p.item?.status === 'declined' || (entry.kind === 'playwright' && p.item?.status === 'failed')) {
+            const declined = p.item.status === 'declined';
+            approvalEvent(entry, declined ? 'denied' : 'unsupported', declined ? 'Native Codex reported that this operation was declined.' : 'The Playwright operation failed after native approval.');
+            if (!options.browserReview) {
+              server.stop(approvalBlocked('Blocked: native Codex approval was denied.'));
+              return;
+            }
+            continue;
           }
           if (p.item?.status === 'completed') approvalEvent(entry, 'approved', 'Native Codex completed this operation.');
         }
       }
-      if (method === 'item/completed' && options.onObservation) {
-        const item = commandObservation(p.item);
-        if (item) options.onObservation(item);
+      if (method === 'item/completed' && p.item?.type === 'agentMessage') {
+        if (p.item.phase !== 'commentary') text = p.item.text;
+        else if (options.resultReview && typeof p.item.text === 'string' && p.item.text.trim()) {
+          progress('review-checkpoint', p.item.text.trim().slice(0, 500));
+        }
       }
-      if (method === 'item/completed' && p.item?.type === 'agentMessage' && p.item.phase !== 'commentary') text = p.item.text;
       if (method === 'item/started') {
         if (p.item?.type === 'commandExecution') progress('command', 'Codex 正在执行命令。');
         if (p.item?.type === 'fileChange') progress('file-change', 'Codex 正在修改工作区文件。');
       }
       if (method === 'error' && p.willRetry) progress('retrying', 'Codex 正在重试连接。');
-      if (method === 'item/autoApprovalReview/started') progress('approval', 'Codex 正在等待自动审批。');
-      if (method === 'item/autoApprovalReview/completed') {
-        if (p.review?.status === 'approved') progress('approved', '自动审批已通过。');
-        else {
+      if (method === 'item/autoApprovalReview/started' || method === 'item/autoApprovalReview/completed') {
+        const approval = { requestId: createHash('sha256').update(JSON.stringify([threadId, id, p.reviewId])).digest('hex'),
+          kind: 'auto-review', ...(options.browserReview && typeof p.targetItemId === 'string' && { itemId: p.targetItemId }) };
+        if (method === 'item/autoApprovalReview/started') {
+          progress('approval', 'Codex 正在等待自动审批。');
+          if (options.browserReview) options.onApproval?.({ ...approval, status: 'pending', reason: 'Native Codex is reviewing this operation.' });
+        } else if (p.review?.status === 'approved') {
+          progress('approved', '自动审批已通过。');
+          if (options.browserReview) options.onApproval?.({ ...approval, status: 'approved', reason: 'Native Codex approved this operation.' });
+        } else {
           progress('approval-blocked', '自动审批未通过。');
           const reason = String(p.review?.rationale || p.review?.status || 'denied').slice(0, 500);
-          options.onApproval?.({ requestId: createHash('sha256').update(JSON.stringify([threadId, id, p.reviewId])).digest('hex'),
-            kind: 'auto-review', status: 'denied', reason });
-          server.stop(approvalBlocked('Blocked by automatic approval review: ' + reason));
+          options.onApproval?.({ ...approval, status: p.review?.status === 'denied' ? 'denied' : 'unsupported', reason });
+          if (!options.browserReview) server.stop(approvalBlocked('Blocked by automatic approval review: ' + reason));
         }
       }
       if (method === 'turn/completed') {
         server.turnEnded = true;
         for (const entry of approvals.values()) {
           if (entry.status === 'pending') approvalEvent(entry, 'withdrawn', 'The turn ended with this request pending.');
+          if (entry.kind === 'playwright' && entry.status === 'resolved') {
+            approvalEvent(entry, 'unsupported', 'The native request cleared without a verified browser operation.');
+          }
         }
         options.onTurnCompleted?.({ turnId: id, status: p.turn.status });
         progress('turn-ended', 'Codex 回合已结束，正在收尾。');
@@ -541,25 +612,35 @@ export async function runCodex(options) {
     const interactionId = (p, requestId) => JSON.stringify([p.turnId, p.itemId ?? null, requestId]);
     server.onWithdraw = (p, requestId, method) => {
       if (p.threadId === threadId && server.turn && p.turnId === server.turn.turnId) {
-        if (approvalKind(method)) {
+        if (approvalKind(method, p)) {
           const entry = approvals.get(requestId);
           if (entry?.status === 'pending') approvalEvent(entry, 'resolved', 'Native Codex cleared this request.');
         } else options.onQuestionsWithdrawn?.(interactionId(p, requestId));
       }
     };
     server.onRequest = async (method, p, requestId, signal) => {
-      const kind = approvalKind(method);
+      const kind = approvalKind(method, p);
       if (kind || /requestApproval$/u.test(method)) {
         if (p.threadId !== threadId) throw Error('Approval belongs to another thread.');
         if (!server.turn) await Promise.race([acknowledged, server.stopped]);
         signal.throwIfAborted();
         if (!server.turn || p.turnId !== server.turn.turnId) throw Error('Approval belongs to another turn.');
         const key = createHash('sha256').update(JSON.stringify([threadId, p.turnId, p.itemId, requestId])).digest('hex');
-        const scope = kind && describeApproval(kind, p, options.cwd, files.get(p.itemId));
-        const entry = { key, kind: kind ?? 'unsupported', scope, itemId: p.itemId };
+        const browserRequest = options.browserReview && mcpApprovalAllowed && kind === 'playwright' && (p.serverName === 'playwright' ||
+          (method === 'item/tool/requestUserInput' && browserCalls.has(p.itemId)));
+        const scope = browserRequest ? 'Playwright MCP in the review thread' : kind && describeApproval(kind, p, options.cwd, files.get(p.itemId));
+        // Native form elicitations can omit itemId. Match only an unambiguous
+        // in-flight tool name and arguments from Codex's tool approval metadata.
+        let itemId = p.itemId;
+        if (browserRequest && !itemId && p._meta?.codex_approval_kind === 'mcp_tool_call') {
+          const matches = [...browserCalls].filter(([, call]) => call.tool === p._meta.tool_name &&
+            isDeepStrictEqual(call.args, p._meta.tool_params));
+          if (matches.length === 1) itemId = matches[0][0];
+        }
+        const entry = { key, kind: kind ?? 'unsupported', scope, itemId };
         if (approvals.has(requestId)) throw Error('Reused native approval request ID.');
         approvals.set(requestId, entry);
-        if (!options.writing || !server.channel || !scope) {
+        if (!(options.writing || browserRequest) || !server.channel || !scope) {
           const reason = !server.channel ? privateApprovalReason : 'Unsupported approval scope for this child operation.';
           approvalEvent(entry, 'unsupported', reason);
           throw approvalBlocked('Blocked: ' + reason);
@@ -568,7 +649,7 @@ export async function runCodex(options) {
         // The human's native client sends the decision directly. A resolved
         // notification may also mean cancellation, so never turn it into a grant.
         await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
-        if (entry.status === 'pending') approvalEvent(entry, 'withdrawn', 'The native approval connection ended.');
+        if (entry.status === 'pending' && !detachedBrowserReview(server, options)) approvalEvent(entry, 'withdrawn', 'The native approval connection ended.');
         signal.throwIfAborted();
       }
       if (method === 'item/tool/requestUserInput' && p.threadId === threadId && options.onQuestions) {

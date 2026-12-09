@@ -249,6 +249,101 @@ test('a writing stage resumes the dedicated child and inherits approval settings
   assert.equal(thread.threadId, 'kit-thread');
 });
 
+test('browser review inherits native approvals, isolates Playwright and verifies live and historical calls', async t => {
+  const { host, options, messages } = await setup(t, 'native-browser');
+  host.write({ settings: { ...host.context, sandbox_policy: { type: 'read-only' } } });
+  const approvals = [], observed = [], checkpoints = [];
+  await runCodex({ ...options, browserReview: true, resultReview: true, threadId: 'kit-thread',
+    onApproval: e => approvals.push(e), onObservation: e => observed.push(e),
+    onProgress: e => { if (e.kind === 'review-checkpoint') checkpoints.push(e.text); } });
+  const wire = await messages();
+  const started = wire.find(m => m.method === 'thread/resume').params;
+  assert.equal(started.approvalsReviewer, 'auto_review');
+  assert.deepEqual(started.approvalPolicy, { granular: { sandbox_approval: false, rules: false,
+    skill_approval: false, request_permissions: false, mcp_elicitations: true } });
+  assert.equal(started.sandbox, 'read-only');
+  assert.equal(started.config['mcp_servers.external.enabled'], false);
+  assert.equal(started.config['mcp_servers.playwright.enabled'], undefined);
+  assert.deepEqual(started.config['mcp_servers.playwright.args'], ['-y', '@playwright/mcp@latest', '--isolated']);
+  assert.deepEqual(checkpoints, ['Inspecting review page.']);
+  assert.deepEqual(approvals.map(e => e.status), ['pending', 'resolved', 'approved']);
+  assert.ok(!wire.some(m => m.id === 44 && ('result' in m || 'error' in m)));
+  assert.deepEqual(observed, [{ type: 'playwright', id: 'browser-item', tool: 'browser_snapshot', status: 'completed' }]);
+  const history = await readChildTurn({ ...options, review: true, browserReview: true, threadId: 'kit-thread', turnId: 'kit-turn' });
+  assert.deepEqual(history.observations, observed);
+  assert.doesNotMatch(JSON.stringify({ approvals, observed }), /private page data|private approval/);
+});
+
+test('browser review preserves host never and disabled MCP elicitations', async t => {
+  const granular = { granular: { sandbox_approval: true, rules: true, request_permissions: true, skill_approval: true, mcp_elicitations: false } };
+  for (const policy of ['never', granular]) {
+    const { options, host, messages } = await setup(t, 'native-browser');
+    host.write({ settings: { ...host.context, approval_policy: policy } });
+    await assert.rejects(runCodex({ ...options, browserReview: true }), { code: 'KIT_APPROVAL_BLOCKED' });
+    const started = (await messages()).find(m => m.method === 'thread/start').params;
+    assert.deepEqual(started.approvalPolicy, policy === 'never' ? 'never' :
+      { granular: { sandbox_approval: false, rules: false, request_permissions: false, skill_approval: false, mcp_elicitations: false } });
+  }
+});
+
+test('browser review keeps a disconnected approval pending and never grants a failed operation', async t => {
+  for (const [scenario, statuses] of [
+    ['native-browser-disconnect', ['pending']],
+    ['native-browser-failed', ['pending', 'resolved', 'unsupported']],
+    ['native-browser-guardian-denied', ['pending', 'denied']],
+  ]) {
+    const { options, messages } = await setup(t, scenario);
+    const approvals = [];
+    const run = runCodex({ ...options, browserReview: true, onApproval: e => {
+      assert.equal(e.itemId, 'browser-item');
+      approvals.push(e.status);
+    } });
+    if (scenario === 'native-browser-disconnect') await assert.rejects(run);
+    else assert.equal((await run).text, '{"ok":true}');
+    assert.deepEqual(approvals, statuses);
+    assert.equal((await messages()).filter(m => m.method === 'turn/start').length, 1);
+    assert.ok(!(await messages()).some(m => m.id === 44 && m.result));
+  }
+});
+
+test('MCP approval requires native correlation and never enters business questions', async t => {
+  for (const correlated of [true, false]) {
+    const { options, messages } = await setup(t, correlated ? 'native-browser-correlated' : 'native-browser-standalone');
+    const approvals = [];
+    await runCodex({ ...options, browserReview: true, onApproval: e => approvals.push(e),
+      onQuestions: () => assert.fail('Native approval was routed to business questions') });
+    assert.deepEqual(approvals.map(e => e.status), ['pending', 'resolved', correlated ? 'approved' : 'unsupported']);
+    assert.ok(approvals.every(e => e.itemId === (correlated ? 'browser-item' : undefined)));
+    assert.ok(!(await messages()).some(m => m.id === 44 && m.result));
+  }
+});
+
+test('closing a review host detaches the daemon turn and explicit cancellation interrupts it', async t => {
+  for (const detach of [true, false]) {
+    const { options, messages } = await setup(t, 'native-browser');
+    const stop = new AbortController();
+    const reason = detach ? Object.assign(Error('Host closed'), { code: 'KIT_HOST_DETACHED' }) : Error('User cancelled run');
+    const approvals = [];
+    await assert.rejects(runCodex({ ...options, browserReview: true, signal: stop.signal, onApproval: event => {
+      approvals.push(event.status);
+      if (event.status === 'pending') setImmediate(() => stop.abort(reason));
+    } }), error => error === reason);
+    const wire = await messages();
+    assert.deepEqual(approvals, detach ? ['pending'] : ['pending', 'withdrawn']);
+    assert.equal(wire.filter(m => m.method === 'turn/start').length, 1);
+    assert.equal(wire.filter(m => m.method === 'turn/interrupt').length, detach ? 0 : 1);
+    assert.ok(!wire.some(m => m.id === 44 && m.result));
+  }
+});
+
+test('browser review never overrides a disabled server or switches to private stdio', async t => {
+  for (const scenario of ['native-browser-disabled', 'native-browser-offline', 'normal']) {
+    const { options } = await setup(t, scenario);
+    await assert.rejects(runCodex({ ...options, browserReview: true }), { code: 'KIT_APPROVAL_BLOCKED' });
+    await assert.rejects(runCodex({ ...options, browserReview: true, approvalHost: 'private-stdio' }), { code: 'KIT_APPROVAL_BLOCKED' });
+  }
+});
+
 for (const [scenario, statuses, failure] of [
   ['native-command', ['pending', 'resolved', 'approved']],
   ['native-file', ['pending', 'resolved', 'approved']],

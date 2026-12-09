@@ -45,7 +45,7 @@ function planReceipt(plan) {
 function reportReceipt(report) {
   if (!report) return report;
   return { ...fields(report, ['id', 'action', 'kind', 'token', 'status', 'outcome', 'planVersion', 'version',
-    'artifact', 'deliveryId', 'childExecution', 'changesDetected', 'contractWarnings', 'commandSummary', 'commandLog', 'error', 'threadId', 'model', 'effort', 'stageModel', 'reviewScope', 'unreviewed', 'approvedSuggestionIds', 'nextStep', 'nextCommand']),
+    'artifact', 'deliveryId', 'hostExecution', 'runId', 'reviewerThreadId', 'receiptSource', 'changedFiles', 'kitFilesChanged', 'childExecution', 'changesDetected', 'contractWarnings', 'commandSummary', 'commandLog', 'error', 'threadId', 'model', 'effort', 'stageModel', 'reviewScope', 'unreviewed', 'approvedSuggestionIds', 'nextStep', 'nextCommand']),
     findingCount: report.findings?.length, deliverableCount: report.deliverables?.length,
     unfinishedCount: report.unfinished?.length, firstUnfinished: preview(report.unfinished?.[0]), coverage: coverageSummary(report.coverage) };
 }
@@ -53,7 +53,7 @@ function reportReceipt(report) {
 function runReceipt(run) {
   if (!run) return run;
   return { ...fields(run, ['id', 'action', 'status', 'live', 'hostThreadId', 'answerHostSessionId', 'threadId',
-    'turnId', 'missingThreadId', 'childExecution', 'approval', 'lastApprovalBlock', 'pendingApprovals', 'approvalCommand', 'dispatch', 'transport', 'approvalHost', 'approvalPolicy', 'approvalsReviewer',
+    'turnId', 'missingThreadId', 'executor', 'stageModel', 'hostExecution', 'childExecution', 'approval', 'lastApprovalBlock', 'pendingApprovals', 'approvalCommand', 'dispatch', 'transport', 'approvalHost', 'approvalPolicy', 'approvalsReviewer',
     'model', 'effort', 'actualModel', 'actualEffort', 'progress', 'error', 'rawFile']),
     pendingApprovalCount: run.pendingApprovals?.length, latestDiagnostic: run.diagnostics?.at(-1) };
 }
@@ -85,14 +85,14 @@ export function compactOutput(action, value) {
     case 'correct-answer': return { ...value, draft: draftReceipt(value.draft) };
     case 'plan':
     case 'revise-plan':
-    case 'checkpoint-plan':
-    case 'review':
-    case 'restart-review': return value.requiresReviewChoice ? { ...value, advice: planningAdvice(value.advice) } : draftReceipt(value);
+    case 'checkpoint-plan': return value.requiresReviewChoice ? { ...value, advice: planningAdvice(value.advice) } : draftReceipt(value);
     case 'save-plan': return planReceipt(value);
     case 'review-plan':
-    case 'save-review':
+    case 'review-result':
+    case 'restart-review':
+    case 'finish-write': return reportReceipt(value);
     case 'implement':
-    case 'fix': return reportReceipt(value);
+    case 'fix': return value;
     case 'review-notes': return fields(value, ['revision', 'ticket']);
     case 'poll': return { ...value, run: runReceipt(value.run) };
     case 'reconcile': return recoveryReceipt(value);
@@ -110,7 +110,7 @@ const sections = ['requirement', 'contract', 'decisions', 'draft', 'draft-lines'
   'resultReview', 'questions', 'reviewNotes', 'run'];
 
 export function contextView(state, taskDir, input) {
-  const deliveryView = () => state.delivery && { ...state.delivery,
+  const deliveryView = () => state.delivery?.hostExecution ? state.delivery : state.delivery && { ...state.delivery,
     childExecution: childExecution(state.runs?.findLast(r => r.id === state.delivery.id), state.delivery) };
   switch (input.section) {
     case undefined: return { id: state.id, taskDir, revision: state.revision, plan: planReceipt(state.plan),

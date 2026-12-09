@@ -79,6 +79,7 @@ async function isolatedMcpArgs(command, cwd, signal) {
 
 export async function runExec(options) {
   if (process.env.CODEX_KIT_CHILD === '1' || options.threadId) throw Error('exec 只允许新建专用子线程。');
+  if (options.browserReview) throw Error('Browser review requires the native Codex app-server and Playwright MCP.');
   if (options.approvalMode === 'auto') throw Error('exec 使用 never 审批策略。需要自动审批时请使用 App Server。');
   requireExecSettings(options.model, options.effort);
   const command = options.command ?? nativeCommand();

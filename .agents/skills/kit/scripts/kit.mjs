@@ -117,67 +117,7 @@ async function doctor() {
     }
   }
   report.ok = !issues.length && !report.cliError && !report.projectChecks?.error && !report.snapshot?.error;
-  report.browserCheck = '由当前会话在验收时实际调用 Playwright MCP';
-  return report;
-}
-
-function resultReport(report) {
-  const nonempty = (s) => typeof s === 'string' && !!s.trim();
-  if (
-    !['passed', 'changes-requested', 'incomplete'].includes(report.status) ||
-    !nonempty(report.markdown) ||
-    !Array.isArray(report.findings) ||
-    !Array.isArray(report.checks) ||
-    !report.checks.length
-  )
-    fail('成果报告缺少结论、检查记录或发现清单');
-  for (const f of report.findings)
-    if (
-      !/^R[1-9]\d*$/.test(f.id) ||
-      !['defect', 'environment', 'test', 'suggestion'].includes(f.kind) ||
-      !nonempty(f.description) ||
-      !nonempty(f.evidence) ||
-      typeof f.blocking !== 'boolean'
-    )
-      fail('每个发现需要 R 编号、类型、描述、证据和阻塞标记');
-  const states = ['passed', 'failed', 'blocked', 'not-applicable'];
-  for (const c of report.checks)
-    if (!nonempty(c.description) || !states.includes(c.status) || !nonempty(c.evidence))
-      fail('每项检查必须有状态和依据');
-  const b = report.browser;
-  if (
-    !b ||
-    typeof b.required !== 'boolean' ||
-    !states.includes(b.status) ||
-    !nonempty(b.reason) ||
-    !Array.isArray(b.scenarios)
-  )
-    fail('缺少浏览器适用性、状态、原因或场景');
-  if ((b.required && b.status === 'not-applicable') || (!b.required && b.status !== 'not-applicable'))
-    fail('浏览器适用性和结果冲突');
-  if (
-    b.required &&
-    ['passed', 'failed'].includes(b.status) &&
-    (!nonempty(b.tool) || !nonempty(b.url) || !b.scenarios.length)
-  )
-    fail('浏览器验收缺少实际 MCP 工具、地址或场景');
-  for (const c of b.scenarios) {
-    if (![c.steps, c.expected, c.actual, c.evidence].every(nonempty) || !states.includes(c.status))
-      fail('场景缺少步骤、预期、实际、证据或结果');
-  }
-  if (b.status === 'passed' && b.scenarios.some((c) => c.status !== 'passed')) fail('仍有未通过的浏览器场景');
-  if (b.status === 'failed' && !b.scenarios.some((c) => c.status === 'failed'))
-    fail('失败的浏览器验收缺少失败场景');
-  if (b.status === 'blocked' || b.scenarios.some(s => s.status === 'blocked') || report.checks.some(c => c.status === 'blocked')) {
-    return { ...report, status: 'incomplete' };
-  }
-  if (
-    report.status === 'passed' &&
-    (b.status === 'failed' ||
-      report.checks.some(c => c.status === 'failed') ||
-      report.findings.some((f) => f.blocking || f.kind === 'defect'))
-  )
-    fail('未完成检查或已确认缺陷不能记为整体通过');
+  report.browserCheck = report.transport?.selected === 'exec' ? '网页验收需要 app-server；切换后再运行成果评审。' : '网页验收由独立成果评审线程核实 Playwright MCP 工具并实测。';
   return report;
 }
 
@@ -197,15 +137,19 @@ async function withRunEvents(start, readCurrentRun) {
       }
     }, 500).unref();
   }
-  const stop = () => controller.abort(Error('收到中断信号'));
-  process.once('SIGINT', stop);
-  process.once('SIGTERM', stop);
+  // Closing the host detaches from a shared native review. Only cancel-run
+  // explicitly requests interruption of the remote turn.
+  const detach = () => controller.abort(Object.assign(Error('主终端已断开，请用 $kit-resume 接续原评审。'), { code: 'KIT_HOST_DETACHED' }));
+  const outputError = error => error.code === 'EPIPE' ? detach() : controller.abort(error);
+  const signals = ['SIGHUP', 'SIGINT', 'SIGTERM'];
+  for (const signal of signals) process.once(signal, detach);
+  process.stderr.on('error', outputError);
   try {
     return await start({ signal: controller.signal, notify });
   } finally {
     clearInterval(monitor);
-    process.removeListener('SIGINT', stop);
-    process.removeListener('SIGTERM', stop);
+    for (const signal of signals) process.removeListener(signal, detach);
+    process.stderr.removeListener('error', outputError);
   }
 }
 
@@ -214,6 +158,7 @@ async function main(action, args, views) {
   const { commands } = await import('./commands.mjs');
   const store = await import('./store.mjs');
   const runner = await import('./runner.mjs');
+  const host = await import('./host-write.mjs');
   const questions = await import('./questions.mjs');
   const { projectChecksView } = await import('./named-checks.mjs');
   const p = readInput(args);
@@ -263,17 +208,20 @@ async function main(action, args, views) {
   const unanswered = state.questions.filter((q) => !q.answer && !q.closed);
   const summary = async () => {
     const lastRun = store.runView(state.runs?.at(-1));
+    const live = state.run?.executor === 'host' ? null : runner.runIsLive(state.run);
     const { implementation, repair, retry, skipAllowed, currentHash, advice, specificProjectOutputs } = store.statusGates(root, id, state);
     const projectChecks = projectChecksView(root);
     const snapshot = await snapshotSettings();
     const transport = await transportSettings();
-    const configError = snapshot.error || projectChecks.error || transport.error;
+    const configError = snapshot.error || projectChecks.error;
     const previous = state.resultReview;
     const lastCoverage = previous?.coverageVersion === 1 && Array.isArray(previous.coverage?.files) ? previous.coverage : null;
     const planReview = store.verifiedPlanReviewStatus(root, state, currentHash);
     const resultReview = ['current', 'incomplete'].includes(advice.status) ? state.resultReview.status : advice.status;
+    const task = store.taskSummary(state, id, { planReview, resultReview, implementation, repair, retry, skipAllowed, advice, live });
+    const nextError = configError || (['$kit-review-plan', '$kit-review-result'].includes(task.nextCommand) && transport.error);
     return {
-      ...store.taskSummary(state, id, { planReview, resultReview, implementation, repair, retry, skipAllowed, advice, live: runner.runIsLive(state.run) }),
+      ...task,
       projectChecks,
       transport,
       snapshot: { ...snapshot, specificProjectOutputs },
@@ -314,7 +262,9 @@ async function main(action, args, views) {
         ? {
             id: lastRun.id,
             action: lastRun.action,
-            transport: lastRun.transport ?? 'app-server',
+            executor: lastRun.executor,
+            stageModel: lastRun.stageModel,
+            transport: lastRun.executor === 'host' ? null : lastRun.transport ?? 'app-server',
             progress: lastRun.progress ?? null,
             diagnostics: lastRun.diagnostics ?? [],
             dispatch: lastRun.dispatch ?? null,
@@ -327,28 +277,36 @@ async function main(action, args, views) {
             actualEffort: lastRun.actualEffort ?? null,
             status: lastRun.status,
             threadId: lastRun.threadId,
+            hostExecution: lastRun.hostExecution,
             childExecution: lastRun.childExecution,
             approval: lastRun.approval,
             lastApprovalBlock: lastRun.lastApprovalBlock,
             error: lastRun.error,
           }
         : null,
-      delivery: state.delivery ? store.childExecution(state.runs?.findLast(r => r.id === state.delivery.id), state.delivery).status : undefined,
-      run: state.run ? { ...store.runView(state.run), live: runner.runIsLive(state.run) } : null,
+      delivery: state.delivery ? (state.delivery.hostExecution?.status ?? store.childExecution(state.runs?.findLast(r => r.id === state.delivery.id), state.delivery)?.status) : undefined,
+      run: state.run ? { ...store.runView(state.run), live } : null,
       draft: state.draft ?? null,
-      stagedReview: store.stagedHostReview(root, state),
+      reviewCheckpoints: state.run?.reviewCheckpoints ?? [],
       pending: state.questions.filter(q => !q.answer && !q.closed),
       lastDecision: state.questions.filter((q) => !q.closed && !q.runId).at(-1),
       implementation: configError ? { ok: false, reason: configError } : implementation,
       repair: configError ? { ok: false, reason: configError } : repair,
-      ...(configError && !state.draft && !state.run ? { nextCommand: '$kit-doctor', nextStep: configError } : {}),
+      ...(nextError && !state.draft && !state.run ? { nextCommand: '$kit-doctor', nextStep: nextError } : {}),
     };
   };
   if (action === 'help') {
     const task = await summary();
     return { commands, task, next: task.nextCommand };
   }
-  if (action === 'poll') return runner.pollRun(root, id, { runId: p.runId });
+  if (action === 'poll') {
+    const polled = runner.pollRun(root, id, { runId: p.runId });
+    if (polled.run?.executor === 'host') polled.live = null;
+    return polled;
+  }
+  if (action === 'cancel-run' && (state.run?.executor === 'host' || state.runs?.some(run => run.id === p.runId && run.executor === 'host'))) {
+    return stageReceipt(host.finishHostWrite(root, id, p, { cancel: true }));
+  }
   if (action === 'cancel-run') return update(s => {
     const run = s.run;
     if (!p.runId || run?.id !== p.runId || !runner.runIsLive(run)) fail('需要当前活动的运行 ID。');
@@ -357,16 +315,19 @@ async function main(action, args, views) {
     return { runId: run.id, cancelRequestedAt: run.cancelRequestedAt };
   });
   if (action === 'recap') return runner.recapRun(root, id, p);
-  if (action === 'resume' && p.rebuildThread && (!p.runId || state.run?.action !== 'review-plan')) {
+  if (action === 'resume' && p.rebuildThread && (!p.runId || !['review-plan', 'review-result'].includes(state.run?.action))) {
     fail('重建评审线程需要当前中断的评审运行 ID');
   }
   if (action === 'resume' && state.run) {
     const runId = p.runId ?? state.run.id;
     const run = store.claimRunSession(root, id, runId);
+    if (run.executor === 'host') {
+      const recovery = host.resumeHostWrite(root, id);
+      state = store.readTask(root, id);
+      return { ...await summary(), recovery };
+    }
     if (!runner.runIsLive(run)) {
-      const recovery = await withRunEvents(deps => run.action === 'review-plan'
-        ? runner.recoverReview(root, id, { ...deps, runId, rebuildThread: p.rebuildThread === true })
-        : runner.resumeWrite(root, id, { ...deps, runId }), () => store.readTask(root, id).run);
+      const recovery = await withRunEvents(deps => runner.recoverReview(root, id, { ...deps, runId, rebuildThread: p.rebuildThread === true }), () => store.readTask(root, id).run);
       state = store.readTask(root, id);
       return { ...await summary(), recovery };
     }
@@ -376,6 +337,11 @@ async function main(action, args, views) {
     if (['plan', 'revise-plan'].includes(state.draft?.phase) && (!state.draft.draftId || state.draft.pendingEdit)) {
       store.openPlanDraft(root, id);
       state = store.readTask(root, id);
+    }
+    if (state.draft?.phase === 'review' && !state.run && !unanswered.length) {
+      const result = await withRunEvents(deps => runner.execute(root, id, 'review-result', {}, deps), () => store.readTask(root, id).run);
+      state = store.readTask(root, id);
+      return { ...await summary(), recovery: { review: result } };
     }
     const view = questions.questionView(state);
     return { ...await summary(), pending: view.pending, questions: view,
@@ -391,6 +357,7 @@ async function main(action, args, views) {
     return readSnapshotBackup(root, id, p);
   }
   if (action === 'reconcile') {
+    if (state.run?.executor === 'host') fail('主会话写入请先 resume 核对改动，再用 finish-write 保存实际交付。');
     if (p.confirmedStopped === true && !p.runId) fail('核对停止状态时需要传入刚检查的 runId');
     return stageReceipt(await runner.reconcile(root, id, { runId: p.runId, confirmedStopped: p.confirmedStopped === true }));
   }
@@ -438,26 +405,20 @@ async function main(action, args, views) {
   }
   if (action === 'plan-cancel') return store.cancelPlanDraft(root, id, p);
   if (action === 'checkpoint-plan') return store.checkpointPlan(root, id, p);
-  if (action === 'review-notes') return store.checkpointReviewNotes(root, id, p);
+  if (['review-notes', 'save-review'].includes(action)) fail('成果报告和取证由独立评审线程提交。用 review-result 发起或 resume 接续。');
   if (action === 'revise-plan') return { ...store.beginRevision(root, id, p.focus ?? ''), projectChecks: projectChecksView(root) };
-  if (action === 'review') {
-    if (state.run || ((state.draft || unanswered.length) && !(p.fromPlan && state.draft?.phase === 'review'))) fail('请先 $kit resume');
-    if (!state.plan || !state.delivery) fail('该阶段缺少计划或执行结果');
-    return { ...store.beginReview(root, id, 'result', { draft: true, returnDraft: true, focus: p.focus ?? '', fromPlan: p.fromPlan }), projectChecks: projectChecksView(root) };
-  }
   async function stageReceipt(report) {
     state = store.readTask(root, id);
     const { nextStep, nextCommand } = await summary();
     return { ...report, nextStep, nextCommand };
   }
   if (action === 'save-plan') return stageReceipt(store.savePlan(root, id, p, { requireDraft: true }));
-  if (action === 'save-review') return stageReceipt(store.saveHostReview(root, id, p, resultReport));
-  if (action === 'restart-review') {
-    if (state.draft?.phase !== 'review' || state.run) fail('没有进行中的成果评审');
-    return { ...store.beginReview(root, id, 'result', { draft: true, refresh: true, returnDraft: true }), projectChecks: projectChecksView(root) };
-  }
-  if (['implement', 'fix', 'review-plan'].includes(action)) {
-    return stageReceipt(await withRunEvents(deps => runner.execute(root, id, action, p, deps), () => store.readTask(root, id).run));
+  if (action === 'implement' || action === 'fix') return host.startHostWrite(root, id, action, p);
+  if (action === 'finish-write') return stageReceipt(host.finishHostWrite(root, id, p));
+  if (['review-plan', 'review-result', 'restart-review'].includes(action)) {
+    const stage = action === 'restart-review' ? 'review-result' : action;
+    const options = action === 'restart-review' ? { ...p, restart: true } : p;
+    return stageReceipt(await withRunEvents(deps => runner.execute(root, id, stage, options, deps), () => store.readTask(root, id).run));
   }
   fail('未知操作 ' + action);
 }

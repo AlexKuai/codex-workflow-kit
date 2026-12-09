@@ -35,7 +35,8 @@ if (args.includes('--version')) {
   }
   if (mode === 'bad-jsonl') console.log('{');
   send({ type: 'item.completed', item: { type: 'agent_message', text: 'intermediate message' } });
-  if (mode !== 'no-receipt') fs.writeFileSync(flag('--output-last-message'), '{"answer":"final"}');
+  const receipt = mode === 'review-report' ? fs.readFileSync(path.join(process.env.CODEX_HOME, 'review.json'), 'utf8') : '{"answer":"final"}';
+  if (mode !== 'no-receipt') fs.writeFileSync(flag('--output-last-message'), receipt);
   if (!['no-record', 'host'].includes(mode)) {
     const day = now.toISOString().slice(0, 10).split('-');
     const dir = path.join(process.env.CODEX_HOME, 'sessions', ...day);

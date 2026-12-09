@@ -272,9 +272,20 @@ export function claimRunSession(root, id, runId, session) {
     return updateTask(root, id, state => {
       if (!runId || state.run?.id !== runId) throw Error('运行已变化，请重新查看状态');
       if ((state.run.answerHostSessionId ?? state.run.hostThreadId) === host) return new Unchanged(state.run);
+      if (state.run.executor === 'host') {
+        state.run.authorHostIds = [...new Set([...(state.run.authorHostIds ?? [state.run.hostThreadId]), host])];
+      }
       state.run.answerHostSessionId = host;
       return state.run;
     });
+  });
+}
+
+export function updateBoundTask(root, id, mutate) {
+  const host = requiredText(sessionId(), 'host session');
+  return changeBinding(root, host, binding => {
+    if (binding.id !== id) throw Error('请先在当前主会话绑定任务。');
+    return updateTask(root, id, state => mutate(state, host));
   });
 }
 
@@ -411,6 +422,31 @@ function verifiedDeliverySnapshot(root, state, side) {
     throw Error('交付快照引用无效');
   }
   return readSnapshot(root, state.id, file, d[side + 'Hash']);
+}
+
+function hostDeliveryReceiptFile(root, id, run) {
+  return path.join(taskDir(root, id), checkedId(run.id) + '.delivery.json');
+}
+
+// The task lock serializes staging and archival. State publication may be retried
+// later, even after further project edits or a takeover by another host session.
+export function stageHostDeliveryReceipt(root, id, run, receipt) {
+  writeJson(hostDeliveryReceiptFile(root, id, run), { receipt, hash: reportHash(receipt) });
+}
+
+export function readHostDeliveryReceipt(root, id, run) {
+  let saved;
+  try { saved = JSON.parse(readFile(hostDeliveryReceiptFile(root, id, run))); }
+  catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+  const receipt = saved?.receipt, d = receipt?.delivery;
+  if (!d || saved.hash !== reportHash(receipt) || d.id !== run.id || d.planVersion !== run.planVersion ||
+      d.action !== run.action || d.beforeFile !== run.beforeFile || d.beforeHash !== run.beforeHash ||
+      typeof d.artifact !== 'string' || !d.artifact.startsWith(run.id + '-') || !d.artifact.endsWith('.md') ||
+      !uuid.test(d.artifact.slice(run.id.length + 1, -3))) throw Error('暂存的主会话交付回执无效。');
+  verifiedDeliverySnapshot(root, { id, delivery: d }, 'before');
+  verifiedDeliverySnapshot(root, { id, delivery: d }, 'after');
+  if (readFile(path.join(taskDir(root, id), d.artifact)) !== d.markdown) throw Error('暂存的交付正文已变化。');
+  return receipt;
 }
 
 export function readSnapshot(root, id, file, hash) {
@@ -582,6 +618,7 @@ function deliveryGuidance(state, verified) {
 function nextGuidance(state, verified = {}) {
   const pending = state.questions.filter(q => !q.closed && q.answer == null).length;
   if (pending) return ['$kit-resume', '等待回答 ' + pending + ' 个问题'];
+  if (state.run?.executor === 'host') return ['$kit-resume', '接续主会话写入，核对已改文件并保存交付报告。'];
   if (state.run) return ['$kit-resume', state.run.status === 'interrupted' || verified.live === false ? '接续中断的运行' : '查看运行状态'];
   if (state.draft) return ['$kit-resume', { plan: '继续规划', 'revise-plan': '继续修订计划', review: '继续成果评审' }[state.draft.phase]];
   if (Object.keys(state.reviewTickets ?? {}).length) return ['$kit-resume', '继续未完成的评审'];
@@ -616,9 +653,18 @@ export function verifiedChild(run) {
     run.actualModel === run.model && run.actualEffort === run.effort;
 }
 
+export function hostExecution(run, delivery = run?.delivery) {
+  if (run?.executor !== 'host') return null;
+  if (delivery?.id === run.id && delivery.hostExecution) return delivery.hostExecution;
+  return { runId: run.id, executor: 'host', startedBy: run.hostThreadId,
+    hostThreadId: run.answerHostSessionId ?? run.hostThreadId,
+    status: delivery?.outcome ?? run.status, receiptSource: delivery ? 'host-report' : null };
+}
+
 // Only the runner can bind a validated response to an independent write run.
 // Older archives can still be reviewed, but a passed review establishes no authorship.
 export function childExecution(run, delivery = run?.delivery) {
+  if (run?.executor === 'host') return null;
   if (!(delivery || ['implement', 'fix'].includes(run?.action))) return null;
   const receiptSource = delivery && run?.id === delivery.id && verifiedChild(run) &&
     ['child-response', 'child-history', 'saved-response'].includes(run.receiptSource) ? run.receiptSource : null;
@@ -636,9 +682,11 @@ export function childExecution(run, delivery = run?.delivery) {
 
 export function runView(run) {
   if (!run) return null;
+  if (run.executor === 'host') return { ...run, hostExecution: hostExecution(run) };
   const execution = childExecution(run);
-  const hasNativeRequest = run.pendingApprovals?.some(a => ['command', 'file-change'].includes(a.kind));
-  const attach = ['waiting', 'running'].includes(run.status) && hasNativeRequest && run.threadId !== run.hostThreadId &&
+  const hasNativeRequest = run.pendingApprovals?.some(a => ['command', 'file-change', 'playwright'].includes(a.kind));
+  const canAttach = ['waiting', 'running'].includes(run.status) || (run.status === 'interrupted' && run.approvalHost === 'native-daemon');
+  const attach = canAttach && hasNativeRequest && run.threadId !== run.hostThreadId &&
     typeof run.threadId === 'string' && /^[a-z0-9][a-z0-9_-]{0,127}$/i.test(run.threadId);
   return { ...run, ...(execution && { childExecution: execution, status: run.status === 'completed' ? execution.status : run.status }),
     ...(attach && { approvalCommand: ['codex', 'resume', '--remote', 'unix://', run.threadId] }) };
@@ -650,12 +698,14 @@ export function taskSummary(state, currentId = null, verified) {
   if (state.delivery && state.delivery.planVersion === state.plan?.version) stage = state.delivery.action || 'implement';
   if (state.resultReview && state.resultReview.version === state.plan?.version && state.resultReview.deliveryId === state.delivery?.id) stage = 'review';
   stage = state.run?.action || state.draft?.phase || stage;
-  const execution = state.run && ['implement', 'fix'].includes(state.run.action) ? childExecution(state.run) :
-    state.delivery?.planVersion === state.plan?.version && state.delivery
-      ? childExecution(state.runs?.findLast(r => r.id === state.delivery.id), state.delivery) : null;
+  const activeWrite = writingRun(state.run);
+  const delivery = !activeWrite && state.delivery?.planVersion === state.plan?.version ? state.delivery : null;
+  const run = activeWrite ? state.run : delivery && state.runs?.findLast(r => r.id === delivery.id);
+  const execution = childExecution(run, delivery);
+  const host = hostExecution(run, delivery);
   const [command, step] = nextGuidance(state, verified);
   return { id: state.id, title: conciseTitle(state.title, state.requirement), stage, current: state.id === currentId,
-    ...(execution && { childExecution: execution }),
+    ...(host && { hostExecution: host }), ...(execution && { childExecution: execution }),
     updatedAt: state.updatedAt ?? state.createdAt, nextStep: step,
     ...(verified ? { nextCommand: command } : {}) };
 }
@@ -1055,7 +1105,7 @@ export function cancelPlanDraft(root, id, input) {
   });
 }
 
-function hostStageModel(state) {
+export function hostStageModel(state) {
   const current = state.model;
   if (!sessionId() || current?.hostThreadId !== sessionId() || !['confirmed', 'session'].includes(current.source)) return null;
   return { model: current.model, effort: current.effort, source: current.source, hostThreadId: current.hostThreadId };
@@ -1126,9 +1176,10 @@ export function savePlan(root, id, input, { requireDraft = false } = {}) {
     const artifact = 'plan-v' + version + '.md';
     const ticket = draft ? draftCredentials(draft) : null;
     const stageModel = staged ? staged.stageModel ?? null : hostStageModel(state);
-    if (ticket && !staged) writeJson(stagedFile(dir, ticket), { ...ticket, payload, stageModel });
+    const hostThreadId = staged ? staged.hostThreadId ?? staged.stageModel?.hostThreadId ?? null : sessionId();
+    if (ticket && !staged) writeJson(stagedFile(dir, ticket), { ...ticket, payload, stageModel, hostThreadId });
     const plan = { ...payload, ...aliases, ...ticket, ...planFields, contract, body, markdown, version, hash: baseline.hash,
-      artifact, artifactHash: digest(markdown), stageModel, createdAt: now(),
+      artifact, artifactHash: digest(markdown), stageModel, hostThreadId, createdAt: now(),
       saveReceipt: ticket && { ...ticket, payloadHash: digest(JSON.stringify(payload)) } };
     atomicWrite(path.join(dir, artifact), markdown);
     state.plans.push(plan);
@@ -1170,7 +1221,7 @@ function coverageFor(root, state, workspace) {
   return coverage;
 }
 
-export function beginReview(root, id, kind, { draft = false, focus = '', reviewScope, refresh = false, returnDraft = false, fromPlan } = {}) {
+export function beginReview(root, id, kind, { draft = false, focus = '', reviewScope, refresh = false, returnDraft = false, fromPlan, browserRequired = false, browserReview = false } = {}) {
   return updateTask(root, id, state => {
     if (state.run) throw Error('Complete or recover the active run before opening a review');
     if (draft && kind !== 'result') throw Error('Only the result review has a host review draft');
@@ -1198,7 +1249,15 @@ export function beginReview(root, id, kind, { draft = false, focus = '', reviewS
       }
       ticket.reviewScope = scope;
     }
-    if (kind === 'result') ticket.coverageVersion = 1;
+    if (kind === 'result') {
+      if (typeof browserRequired !== 'boolean' || typeof browserReview !== 'boolean') throw Error('浏览器评审选项须为布尔值。');
+      const previous = state.resultReview;
+      const priorTicket = refresh && state.draft.ticket;
+      ticket.coverageVersion = 1;
+      ticket.browserRequired = browserRequired || (previous?.version === target.version && previous.browser?.required === true) ||
+        priorTicket?.browserRequired === true;
+      ticket.browserReview = browserReview || ticket.browserRequired || priorTicket?.browserReview === true;
+    }
     if (refresh) {
       const previous = state.reviewTickets.result;
       if (!previous || previous.token !== state.draft.ticket?.token) throw Error('评审票据已变化');
@@ -1271,7 +1330,7 @@ export function stagedHostReview(root, state) {
   return state.draft?.phase === 'review' && ticket?.coverageVersion === 1 && fs.existsSync(hostReviewReceipt(root, state.id, ticket));
 }
 
-function reportHash(report) {
+export function reportHash(report) {
   const json = JSON.stringify(report, (_key, value) => {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
     return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
@@ -1308,7 +1367,26 @@ export function saveHostReview(root, id, input, validate) {
   return saveReview(root, id, 'result', ticket, report, { hostReceipt: file });
 }
 
-export function saveReview(root, id, kind, ticket, report, { hostReceipt, recoveredRunId } = {}) {
+function verifyResultReviewer(state, ticket, receiptSource, report) {
+  const { run, delivery, plan } = state;
+  const authors = new Set([plan.hostThreadId, plan.stageModel?.hostThreadId, delivery.threadId,
+    delivery.stageModel?.threadId, delivery.stageModel?.hostThreadId]);
+  for (const write of state.runs ?? []) {
+    if (write.planVersion !== plan.version || !writingRun(write)) continue;
+    if (write.executor === 'host') {
+      for (const id of write.authorHostIds ?? [write.hostThreadId, write.answerHostSessionId]) authors.add(id);
+    } else authors.add(write.threadId);
+  }
+  const interrupted = receiptSource === 'child-interruption' && report.status === 'incomplete' && run?.browserReview &&
+    (run.lastApprovalBlock || run.pendingApprovals?.length);
+  if (run?.action !== 'review-result' || !verifiedChild(run) || authors.has(run.threadId) ||
+      !isDeepStrictEqual(run.resultReviewTicket, ticket) ||
+      (!interrupted && !['child-response', 'child-history', 'saved-response'].includes(receiptSource))) {
+    throw Error('成果评审须由本轮独立评审线程提交匹配票据的回执。');
+  }
+}
+
+export function saveReview(root, id, kind, ticket, report, { hostReceipt, recoveredRunId, receiptSource } = {}) {
   if (kind === 'result' && !hostReceipt) report = reviewProjectChecks(root, report);
   requiredText(report.markdown, 'review markdown');
   checkedItems(report.findings, 'finding');
@@ -1347,13 +1425,16 @@ export function saveReview(root, id, kind, ticket, report, { hostReceipt, recove
     if (state.draft && !(kind === 'result' && state.draft.phase === 'review' && state.draft.ticket?.token === ticket?.token)) {
       throw Error('Review does not match the active draft');
     }
-    if (recoveredRunId !== undefined && (state.run?.id !== recoveredRunId || kind !== 'plan' ||
-        state.run.action !== 'review-plan' || (state.run.planReviewToken && state.run.planReviewToken !== ticket?.token))) {
+    const run = state.run;
+    if (recoveredRunId !== undefined && (!run || run.id !== recoveredRunId ||
+        run.action !== 'review-' + kind || (kind === 'plan' && run.planReviewToken && run.planReviewToken !== ticket?.token))) {
       throw Error('待恢复的评审运行或票据已变化');
     }
-    if (state.run && !(state.run.action === 'review-plan' && kind === 'plan' &&
-        (state.run.status === 'running' || recoveredRunId !== undefined))) {
+    if (run && (run.action !== 'review-' + kind || (run.status !== 'running' && recoveredRunId === undefined))) {
       throw Error('An active run owns this task');
+    }
+    if (kind === 'result' && (run || state.delivery?.executor === 'host' || receiptSource)) {
+      verifyResultReviewer(state, ticket, receiptSource, report);
     }
     const target = subject(state, kind);
     const issued = state.reviewTickets[kind];
@@ -1367,10 +1448,13 @@ export function saveReview(root, id, kind, ticket, report, { hostReceipt, recove
     }
     if (workspace.hash !== issued.hash) throw Error('Workspace changed during review; start a fresh review');
     const artifact = 'review-' + kind + '-' + issued.token + '.md';
-    const stageModel = kind === 'result' ? hostStageModel(state) :
-      state.run?.actualModel && state.run?.actualEffort ? { model: state.run.actualModel, effort: state.run.actualEffort,
-        source: 'child', threadId: state.run.threadId } : null;
+    const stageModel = run?.actualModel && run?.actualEffort
+      ? { model: run.actualModel, effort: run.actualEffort, source: 'child', threadId: run.threadId }
+      : kind === 'result' && hostReceipt ? hostStageModel(state) : null;
     const review = { ...report, ...issued, status, artifact, stageModel, createdAt: now() };
+    if (kind === 'result' && run) {
+      Object.assign(review, { receiptSource, runId: run.id, reviewerThreadId: run.threadId });
+    }
     delete review.returnToPlan;
     if (kind === 'result' && state.draft?.returnToPlan) review.returnToPlan = state.draft.returnToPlan;
     if (kind === 'plan' && issued.reviewScope === 'partial') {
@@ -1406,7 +1490,7 @@ export function saveReview(root, id, kind, ticket, report, { hostReceipt, recove
         report.changeAssessment || '待核对实际变化及交付证据。'].join('\n\n') : '';
       const checkLines = [];
       if (report.projectCheckReview) {
-        checkLines.push('## 主会话复核项目检查');
+        checkLines.push('## 成果评审复核项目检查');
         if (report.projectCheckReview.error) checkLines.push(report.projectCheckReview.error);
         else {
           for (const row of report.namedChecks ?? []) {

@@ -25,14 +25,21 @@ export function daemonChannel(child, receive, fail) {
 }
 
 const methods = new Map([
+  ['mcpServer/elicitation/request', 'playwright'],
   ['item/commandExecution/requestApproval', 'command'],
   ['item/fileChange/requestApproval', 'file-change'],
 ]);
 
-export const approvalKind = method => methods.get(method);
+export function approvalKind(method, params) {
+  // Some CLI versions expose tool approvals through a reserved requestUserInput question.
+  // Such a question must never be answered through Kit's business-question channel.
+  if (method === 'item/tool/requestUserInput' && params?.questions?.some(q => q.id?.startsWith('mcp_tool_call_approval_'))) return 'playwright';
+  return methods.get(method);
+}
 export const privateApprovalReason = 'This private child has no native human approval client. Use a reachable local Codex daemon for human approvals and reconcile this run before retrying.';
 
 export function describeApproval(kind, params, cwd, item) {
+  if (kind === 'playwright') return null; // Only the browser-review stage can service this request.
   if (typeof params.itemId !== 'string' || !params.itemId) return null;
   if (kind === 'command') {
     // Network approvals can unblock multiple operations. Permission-profile

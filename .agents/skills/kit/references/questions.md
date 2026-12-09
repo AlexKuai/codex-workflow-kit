@@ -4,6 +4,6 @@
 
 已保存的问题遇到空答、关闭或部分回答，保留缺答项并停下。说明「〈题目〉仍待选择。回复『继续』或用 `$kit-resume` 重开，也可回复编号」，按原顺序列出选项。仅工具明确报告超时才称超时。用户要求接续时运行 `resume --compact`，仅将 `pending` 原题、原选项重开为卡片，复用原 UUID。卡片不可用时展示相同编号等待。勿重复建题、自动重弹或代选推荐项。
 
-`ask` 示例：`{"questions":[{"id":"audience","question":"谁会看报告？","options":["内部团队","外部客户"]}]}`。可传稳定 `requestId` 重放。无草稿决策需传原 `phase`（model / review-plan / implement / fix）。子 CLI 已存题，直接展示。
+`ask` 示例：`{"questions":[{"id":"audience","question":"谁会看报告？","options":["内部团队","外部客户"]}]}`。可传稳定 `requestId` 重放。实现或修复中传当前 runId。无草稿决策需传原 `phase`（model / review-plan / implement / fix）。子 CLI 已存题，直接展示。
 
 编号能唯一定位原题和选项时提交 `answer {"answers":[{"id":"问题 UUID","optionNumber":2}]}`。有歧义就重开相关待答题。明确文字用 `answer` 字段，多选用 `answers` 数组。解释用 `explain-question {"id":"问题 UUID"}`，更正用 `correct-answer`。可读副本导出失败时按提醒用 `export-questions` 重试。

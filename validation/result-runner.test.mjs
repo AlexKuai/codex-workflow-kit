@@ -1,0 +1,191 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { execute, recoverReview } from '../.agents/skills/kit/scripts/runner.mjs';
+import { startHostWrite, finishHostWrite } from '../.agents/skills/kit/scripts/host-write.mjs';
+import { createTask, savePlan, readTask } from '../.agents/skills/kit/scripts/store.mjs';
+
+const host = 'result-review-host';
+process.env.CODEX_THREAD_ID = host;
+const settings = { model: 'review-model', effort: 'high' };
+const inspect = async () => ({ hostSettings: settings, models: [{ id: settings.model, efforts: ['high'] }] });
+const report = { status: 'passed', markdown: 'Checked the note', findings: [], coverage: [],
+  checks: [{ description: 'Read', status: 'passed', evidence: 'Read the note' }],
+  browser: { required: false, status: 'not-applicable', reason: 'Text only', scenarios: [] } };
+function setup(t) {
+  const root = mkdtempSync(join(tmpdir(), 'kit-result-run-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const id = createTask(root, 'Read a note', host);
+  savePlan(root, id, { baseVersion: 0, markdown: 'Read note', contract: {
+    kind: 'investigate', deliverables: [{ id: 'D1', description: 'note' }],
+    allowedChanges: [], excludedChanges: [], acceptanceCriteria: ['Read note'] } });
+  return { root, id };
+}
+async function delivered(t) {
+  const { root, id } = setup(t);
+  const { runId } = startHostWrite(root, id, 'implement', { skipReview: true });
+  finishHostWrite(root, id, { runId, report: { markdown: 'A note', outcome: 'completed',
+    deliverables: [{ id: 'D1', status: 'completed', evidence: 'A note' }],
+    verification: [{ description: 'Read', status: 'passed', evidence: 'note' }], unfinished: [] } });
+  return { root, id };
+}
+
+test('result reviewer is read-only, separate from author and host, and owns its receipt', async t => {
+  const { root, id } = await delivered(t);
+  const run = (threadId, extra = {}) => execute(root, id, 'review-result', {}, { inspect, transport: async o => {
+    assert.equal(o.writing, false);
+    assert.match(o.prompt, /A note/);
+    await o.onThread(threadId, settings);
+    return { threadId, ...settings, text: JSON.stringify({ ...report, ...extra }) };
+  } });
+  const review = await run('independent');
+  assert.deepEqual(review.stageModel, { ...settings, threadId: 'independent', source: 'child' });
+  assert.equal(review.receiptSource, 'child-response');
+  assert.equal(review.status, 'passed');
+  assert.equal(readTask(root, id).delivery.hostExecution.hostThreadId, host);
+  await assert.rejects(run(host), /独立|作者/);
+  assert.equal(readTask(root, id).resultReview.token, review.token);
+});
+
+test('result recovery publishes only the original reviewer turn with its Playwright observations', async t => {
+  const { root, id } = await delivered(t);
+  await assert.rejects(execute(root, id, 'review-result', { browserRequired: true }, {
+    inspect, transport: async o => {
+      assert.equal(o.browserReview, true);
+      await o.onThread('reviewer', settings);
+      o.onTurnSending();
+      o.onTurnAcknowledged('review-turn');
+      throw Error('lost connection');
+    },
+  }), /lost connection/);
+  const browser = { required: true, status: 'passed', reason: 'Web UI', tool: 'browser_snapshot',
+    url: 'http://localhost:8080', scenarios: [{ steps: 'Read', expected: 'note', actual: 'note', evidence: 'snapshot note', status: 'passed' }] };
+  const history = { turnId: 'review-turn', status: 'completed', text: JSON.stringify({ ...report, browser }),
+    observations: [{ type: 'playwright', id: 'tool-1', tool: 'browser_snapshot', status: 'completed' }] };
+  const wrong = await recoverReview(root, id, { readTurn: async () => ({ ...history, turnId: 'wrong' }) });
+  assert.equal(wrong.next, 'inspect');
+  assert.equal(readTask(root, id).resultReview, null);
+  const result = await recoverReview(root, id, { readTurn: async () => history });
+  assert.equal(result.review.receiptSource, 'child-history');
+  assert.equal(result.review.status, 'passed');
+  assert.equal(result.review.stageModel.threadId, 'reviewer');
+  assert.equal(readTask(root, id).run, null);
+});
+
+test('unobserved browser claims and attempts to drop a browser requirement cannot pass', async t => {
+  const { root, id } = await delivered(t);
+  const browser = { required: true, status: 'passed', reason: 'Web UI', tool: 'browser_snapshot',
+    url: 'http://localhost:8080', scenarios: [{ steps: 'Read', expected: 'note', actual: 'note', evidence: 'snapshot note', status: 'passed' }] };
+  const stage = (opts, browser) => execute(root, id, 'review-result', opts, { inspect, transport: async o => {
+    await o.onThread('reviewer', settings);
+    return { threadId: 'reviewer', ...settings, text: JSON.stringify({ ...report, browser }) };
+  } });
+  assert.equal((await stage({ browserRequired: true }, browser)).status, 'incomplete');
+  const next = await stage({}, report.browser);
+  assert.equal(next.status, 'incomplete');
+  assert.equal(next.browser.required, true);
+});
+
+test('restart after workspace drift replaces the ticket and rechecks the new file', async t => {
+  const { root, id } = await delivered(t);
+  let original;
+  await assert.rejects(execute(root, id, 'review-result', {}, { inspect, transport: async o => {
+    original = readTask(root, id).run.resultReviewTicket;
+    await o.onThread('old-reviewer', settings);
+    o.onTurnSending();
+    o.onTurnAcknowledged('old-turn');
+    writeFileSync(join(root, 'late.txt'), 'edited concurrently');
+    return { threadId: 'old-reviewer', ...settings, text: JSON.stringify(report) };
+  } }), /Workspace changed/);
+  const recovery = await recoverReview(root, id, { readTurn: async () => ({ status: 'unavailable' }) });
+  assert.equal(recovery.next, 'inspect');
+  const saved = await execute(root, id, 'review-result', { restart: true }, { inspect,
+    readTurn: async () => ({ status: 'completed', turnId: 'old-turn', text: JSON.stringify(report) }),
+    transport: async o => {
+      assert.match(o.prompt, /late\.txt/);
+      assert.equal(o.threadId, undefined);
+      await o.onThread('new-reviewer', settings);
+      return { threadId: 'new-reviewer', ...settings, text: JSON.stringify({ ...report, coverage: [
+        { path: 'late.txt', status: 'reviewed', evidence: 'Read the new text' }] }) };
+    } });
+  assert.notEqual(saved.token, original.token);
+  assert.equal(saved.status, 'passed');
+  assert.equal(saved.coverage.files[0].path, 'late.txt');
+});
+
+test('a continued reviewer receives its own checkpoint and immutable ticket', async t => {
+  const { root, id } = await delivered(t);
+  let ticket;
+  await assert.rejects(execute(root, id, 'review-result', {}, { inspect, transport: async o => {
+    assert.equal(o.resultReview, true);
+    await o.onThread('checkpoint-reviewer', settings);
+    o.onTurnSending();
+    o.onTurnAcknowledged('first-turn');
+    o.onProgress({ kind: 'review-checkpoint', text: 'Checked the opening paragraph' });
+    ticket = readTask(root, id).run.resultReviewTicket;
+    throw Error('worker disconnected');
+  } }), /disconnected/);
+  const active = await recoverReview(root, id, { readTurn: async () => ({ status: 'inProgress', turnId: 'first-turn' }) });
+  assert.equal(active.next, 'inspect');
+  const recovery = await recoverReview(root, id, { inspect, readTurn: async () => ({ status: 'failed', turnId: 'first-turn' }),
+    transport: async o => {
+      assert.equal(o.threadId, 'checkpoint-reviewer');
+      assert.deepEqual(readTask(root, id).run.resultReviewTicket, ticket);
+      assert.match(o.prompt, /Checked the opening paragraph/);
+      await o.onThread(o.threadId, settings);
+      return { threadId: o.threadId, ...settings, text: JSON.stringify(report) };
+    } });
+  assert.equal(recovery.review.token, ticket.token);
+  assert.equal(recovery.review.status, 'passed');
+});
+
+for (const turnStatus of ['failed', 'interrupted']) {
+  test('a native approval refusal and terminal '+turnStatus+' produce an incomplete receipt with the original evidence', async t => {
+    const { root, id } = await delivered(t);
+    await assert.rejects(execute(root, id, 'review-result', { browserRequired: true }, { inspect, transport: async o => {
+      await o.onThread('denied-reviewer', settings);
+      o.onTurnSending();
+      o.onTurnAcknowledged('denied-turn');
+      o.onObservation({ id: 'initial', type: 'playwright', status: 'completed', tool: 'browser_snapshot' });
+      o.onProgress({ kind: 'review-checkpoint', text: 'Initial page opened' });
+      o.onApproval({ requestId: 'approval', itemId: 'click-two', kind: 'playwright', status: 'denied', reason: 'User denied click' });
+      throw Error('Original reviewer disconnected');
+    } }), /disconnected/);
+    const run = readTask(root, id).run;
+    const review = (await recoverReview(root, id, { readTurn: async () => ({ status: turnStatus, turnId: 'denied-turn' }),
+      transport: async () => assert.fail('must not dispatch denied operation') })).review;
+    assert.equal(review.status, 'incomplete');
+    assert.equal(review.token, run.resultReviewTicket.token);
+    assert.equal(review.receiptSource, 'child-interruption');
+    assert.equal(review.runId, run.id);
+    assert.equal(review.reviewerThreadId, run.threadId);
+    assert.equal(review.checkpoints[0].text, 'Initial page opened');
+    assert.equal(review.browser.status, 'blocked');
+    assert.equal(review.browser.observations[0].id, 'initial');
+    assert.match(review.checks[0].evidence, /User denied click/);
+  });
+}
+
+for (const status of ['completed', 'failed']) {
+  test('pending click is reconciled by its own '+status+' item on the terminal turn', async t => {
+    const { root, id } = await delivered(t);
+    await assert.rejects(execute(root, id, 'review-result', { browserRequired: true }, { inspect, transport: async o => {
+      await o.onThread('pending-reviewer', settings);
+      o.onTurnSending();
+      o.onTurnAcknowledged('pending-turn');
+      o.onObservation({ id: 'other-click', type: 'playwright', tool: 'browser_click', status: 'completed' });
+      o.onApproval({ requestId: 'request-two', itemId: 'second-click', kind: 'auto-review', status: 'pending' });
+      throw Error('lost connection');
+    } }), /lost connection/);
+    const pending = readTask(root, id).run.pendingApprovals[0];
+    assert.equal(pending.itemId, 'second-click');
+    const browser = { required: true, status: 'passed', reason: 'UI', tool: 'browser_click', url: 'http://localhost:8080',
+      scenarios: [{ steps: 'Click', expected: 'Checked', actual: 'Checked', status: 'passed', evidence: 'Visible checkmark' }] };
+    const recovery = await recoverReview(root, id, { readTurn: async () => ({ status: 'completed', turnId: 'pending-turn',
+      text: JSON.stringify({ ...report, browser }), observations: [{ id: 'second-click', type: 'playwright', tool: 'browser_click', status }] }) });
+    assert.equal(recovery.review.status, status === 'completed' ? 'passed' : 'incomplete');
+    assert.equal(recovery.review.browser.status, status === 'completed' ? 'passed' : 'blocked');
+  });
+}
