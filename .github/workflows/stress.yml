@@ -1,6 +1,8 @@
 name: 离线压力测试
 
 on:
+  push:
+    branches: ['stress/**']
   workflow_dispatch:
     inputs:
       os:
@@ -10,11 +12,10 @@ on:
         default: all
         options: [all, windows-latest, ubuntu-latest, macos-latest]
       scenario:
-        description: 重复执行的用例
+        description: 预置用例名、all 或测试文件::匹配模式（多组用分号分隔）
         required: true
-        type: choice
+        type: string
         default: all
-        options: [all, lock-wait, writer-race, launch-drift]
       repeat:
         description: 每个用例重复次数（正整数）
         required: true
@@ -26,13 +27,13 @@ permissions:
 
 jobs:
   stress:
-    name: ${{ matrix.os }} / ${{ inputs.scenario }} × ${{ inputs.repeat }}
+    name: ${{ matrix.os }} / ${{ inputs.scenario || 'all' }} × ${{ inputs.repeat || '20' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON('{"all":["windows-latest","ubuntu-latest","macos-latest"],"windows-latest":["windows-latest"],"ubuntu-latest":["ubuntu-latest"],"macos-latest":["macos-latest"]}')[inputs.os] }}
+        os: ${{ fromJSON('{"all":["windows-latest","ubuntu-latest","macos-latest"],"windows-latest":["windows-latest"],"ubuntu-latest":["ubuntu-latest"],"macos-latest":["macos-latest"]}')[inputs.os || 'all'] }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -41,6 +42,6 @@ jobs:
       - name: 重复运行选定用例
         shell: bash
         env:
-          SCENARIO: ${{ inputs.scenario }}
-          REPEAT: ${{ inputs.repeat }}
+          SCENARIO: ${{ inputs.scenario || 'all' }}
+          REPEAT: ${{ inputs.repeat || '20' }}
         run: node validation/stress.mjs "$SCENARIO" "$REPEAT"

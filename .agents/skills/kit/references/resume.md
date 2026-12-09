@@ -8,4 +8,6 @@
 - 只读计划评审用 `resume` 核对原运行回执。线程正在运行、被占用或历史读取失败时，按 `inspect` 提示等待或检查。返回 `next:"rebuild-review"` 表示原线程已明确丢失；用交互卡片让用户选择继续等待或重建，只有选中重建才提交 `resume {"runId":"原运行ID","rebuildThread":true}`。
 - 状态文件锁若因进程异常退出留存，核实锁持有者已经退出，再运行 `recover-lock`。跟踪终端进程的退出、阶段报告的有效性、主会话的最终验收三个结果。
 
+无待办时用 `recap` 只读回顾最后一次归档运行，指定其他运行可传 `runId`。说明引用的运行、原子线程回执或本地归档及下一步。用户要求取消活动运行时，用 `cancel-run` 传刚核对的 `runId`；换终端先绑定并接管，再轮询至结束后核对交付。
+
 根据 `resume` 实际返回的阶段接续。规划或修订草稿读取[规划和修订](planning.md "resume-planning")，成果取证草稿读取[成果评审](review-result.md "resume-result")，活动子进程读取[独立 CLI](child.md "resume-child")，待校准的模型读取[模型](model.md "resume-model")。有未答决定时读取[问答](questions.md "questions")。

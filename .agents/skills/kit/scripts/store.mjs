@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { installationChanges } from './package-files.mjs';
 import { namedCheckStatus, projectChecksView } from './named-checks.mjs';
 import { hostname } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
@@ -54,7 +55,27 @@ export function taskDir(root, id) {
   return directory(root, ['.codex-workflow', 'tasks', checkedId(id)]);
 }
 
+function retryBusy(operation, file, timeoutMs, action) {
+  const deadline = performance.now() + timeoutMs;
+  for (;;) {
+    try { return action(); }
+    catch (error) {
+      if (!['EPERM', 'EACCES', 'EBUSY'].includes(error.code)) throw error;
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) {
+        const message = 'Cannot ' + operation + ' ' + file + ' (' + error.code + '). Release the file or check permissions, then retry.';
+        throw Object.assign(Error(message, { cause: error }), { code: error.code });
+      }
+      Atomics.wait(sleepBuffer, 0, 0, Math.min(25, remaining));
+    }
+  }
+}
+
 function readFile(file) {
+  return retryBusy('read', file, 1500, () => readVerifiedFile(file));
+}
+
+function readVerifiedFile(file) {
   for (let attempt = 0; attempt < 8; attempt++) {
     const prior = fs.lstatSync(file, { bigint: true });
     // An atomic replacement may unlink this inode while lstat is collecting its metadata.
@@ -72,14 +93,7 @@ function readFile(file) {
 }
 
 function renamePublished(source, target) {
-  const deadline = Date.now() + 2000;
-  for (;;) {
-    try { fs.renameSync(source, target); return; }
-    catch (error) {
-      if (process.platform !== 'win32' || !['EPERM', 'EBUSY', 'EACCES'].includes(error.code) || Date.now() >= deadline) throw error;
-      Atomics.wait(sleepBuffer, 0, 0, 10);
-    }
-  }
+  retryBusy('publish', target, 5000, () => fs.renameSync(source, target));
 }
 
 function atomicWrite(file, content) {
@@ -124,7 +138,7 @@ function changeBinding(root, session, operation) {
   const folder = directory(root, ['.codex-workflow', 'sessions'], true);
   const lockDir = directory(root, ['.codex-workflow', 'sessions', key], true);
   const file = path.join(folder, key + '.json');
-  return locked(lockDir, key, () => operation(readBinding(file), file), true);
+  return locked(lockDir, key, () => operation(readBinding(file), file));
 }
 
 function conciseTitle(title, requirement) {
@@ -166,10 +180,20 @@ function select(binding, id) {
   binding.selection = randomUUID();
 }
 
+function checkSwitch(root, binding, nextId, session) {
+  if (!binding.id || binding.id === nextId) return;
+  const { run } = readTask(root, binding.id);
+  if (run && ['running', 'waiting'].includes(run.status) &&
+      (run.answerHostSessionId ?? run.hostThreadId) === sessionId(session)) {
+    throw Error('当前会话仍负责活动运行 ' + run.id + '。先等待、取消或由其他会话接管，再切换任务。');
+  }
+}
+
 export function createTask(root, requirement, session, options = {}) {
   requiredText(requirement, 'task requirement');
   return changeBinding(root, session, (binding, file) => {
     const id = randomUUID();
+    checkSwitch(root, binding, id, session);
     publishTask(root, id, requirement, options);
     select(binding, id);
     writeJson(file, binding);
@@ -184,6 +208,9 @@ export function createPlanningTask(root, requirement, { requestId, title } = {},
   return changeBinding(root, session, (binding, file) => {
     let request = binding.requests[key];
     const creationReplay = !!request;
+    if (!request?.complete && (!request || (binding.selection ?? null) === request.selection)) {
+      checkSwitch(root, binding, request?.id, session);
+    }
     if (!request) {
       request = { id: randomUUID(), requirementHash, title: conciseTitle(title, requirement),
         selection: binding.selection ?? null, complete: false };
@@ -231,6 +258,7 @@ export function readTask(root, id) {
 export function useTask(root, id, session) {
   return changeBinding(root, session, (binding, file) => {
     readTask(root, id);
+    checkSwitch(root, binding, id, session);
     select(binding, id);
     writeJson(file, binding);
     return id;
@@ -278,7 +306,11 @@ function currentLock(dir) {
       if (!st.isDirectory() || st.isSymbolicLink()) throw Error('Invalid state lock: ' + slot);
       owner = JSON.parse(readFile(path.join(slot, 'owner.json')));
     } catch (error) {
-      if (error.code === 'ENOENT') return { slot, owner: null };
+      if (error.code === 'ENOENT') {
+        // Only a missing directory is free. An existing slot may contain an
+        // incomplete owner record, or have just been claimed by a successor.
+        return { slot, owner: null, occupied: !!fs.lstatSync(slot, { throwIfNoEntry: false }) };
+      }
       throw error;
     }
     if (!uuid.test(owner.token) || !Number.isSafeInteger(owner.pid) || owner.pid <= 0 || seen.has(owner.token)) throw Error('Invalid state lock owner');
@@ -288,18 +320,29 @@ function currentLock(dir) {
   }
 }
 
-function recoverLock(dir, id, failIfLive = true) {
-  const { owner } = currentLock(dir);
-  if (!owner || (owner.taskId && owner.taskId !== id)) return { recovered: false };
-  if (owner.host !== hostname()) throw Error('State lock is owned by another host');
+function recoverLock(dir, id, observed = currentLock(dir), explicit = true) {
+  const { slot, owner } = observed;
+  if (!owner || (owner.taskId !== id && (!explicit || owner.taskId))) return { recovered: false };
+  if (owner.host !== hostname()) {
+    if (explicit) throw Error('State lock is owned by another host');
+    return { recovered: false };
+  }
   try { process.kill(owner.pid, 0); }
   catch (error) {
-    if (error.code !== 'ESRCH') throw Error('Cannot verify state lock owner: ' + error.message);
+    if (error.code !== 'ESRCH') {
+      if (explicit) throw Error('Cannot verify state lock owner: ' + error.message);
+      return { recovered: false };
+    }
+    const latest = currentLock(dir);
+    if (latest.slot !== slot || !isDeepStrictEqual(latest.owner, owner)) return { recovered: false };
     try { fs.writeFileSync(path.join(dir, 'retired-' + owner.token), now(), { flag: 'wx', mode: 0o600 }); }
-    catch (writeError) { if (writeError.code !== 'EEXIST') throw writeError; }
+    catch (writeError) {
+      if (writeError.code === 'EEXIST') return { recovered: false };
+      throw writeError;
+    }
     return { recovered: true, pid: owner.pid };
   }
-  if (failIfLive) throw Error('State lock has a live owner (PID ' + owner.pid + ')');
+  if (explicit) throw Error('State lock has a live owner (PID ' + owner.pid + ')');
   return { recovered: false };
 }
 
@@ -309,12 +352,17 @@ export function recoverStateLock(root, id) {
   return task.recovered ? task : workspace;
 }
 
-function acquire(dir, claim, id, recoverDead) {
+function acquire(dir, claim, id, sharedWorkspace) {
   const deadline = performance.now() + 15_000;
   for (;;) {
-    const { slot, owner } = currentLock(dir);
-    if (owner && recoverDead && recoverLock(dir, id, false).recovered) continue;
-    if (!owner) {
+    const observed = currentLock(dir);
+    const { slot, owner, occupied } = observed;
+    if (owner) {
+      // The workspace transition lock may have been left by another task.
+      // Its persisted writing run is still checked after acquiring this lock.
+      const ownerTaskId = sharedWorkspace && uuid.test(owner.taskId) ? owner.taskId : id;
+      if (recoverLock(dir, ownerTaskId, observed, false).recovered) continue;
+    } else if (!occupied) {
       try { fs.renameSync(claim, slot); return slot; }
       catch (error) {
         if (!['EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES'].includes(error.code)) throw error;
@@ -329,14 +377,14 @@ function acquire(dir, claim, id, recoverDead) {
   }
 }
 
-function locked(dir, id, mutate, recoverDead = false) {
+function locked(dir, id, mutate, { sharedWorkspace = false } = {}) {
   const token = randomUUID();
   const claim = path.join(dir, '.claim-' + token);
   fs.mkdirSync(claim, { mode: 0o700 });
   let slot;
   try {
     writeJson(path.join(claim, 'owner.json'), { token, taskId: id, pid: process.pid, host: hostname(), createdAt: now() });
-    slot = acquire(dir, claim, id, recoverDead);
+    slot = acquire(dir, claim, id, sharedWorkspace);
     return mutate();
   } finally {
     if (slot) renamePublished(slot, claim);
@@ -531,6 +579,7 @@ function nextStep(state, verified) {
   }
   if (!state.planReview) return '评审计划';
   if (verified?.planReview === 'stale') return '重新评审当前计划';
+  if (state.planReview.status === 'incomplete') return '补齐未审范围并重新评审完整计划';
   if (state.planReview.status !== 'passed') return '根据评审修订计划';
   return verified?.implementation?.ok ? '按已评审计划实现' : '核对计划评审是否仍有效';
 }
@@ -679,6 +728,7 @@ export function continuePlan(root, id, focus = '', options = {}) {
       if (run) run.delivery = state.delivery;
     }
     state.supplements ??= [];
+    const supplementStart = state.draft?.supplementStart ?? state.supplements.length;
     if (focus.trim()) state.supplements.push(focus);
     if (!state.draft) {
       state.draft = { phase: 'plan', taskId: id, draftRevision: state.revision + 1,
@@ -686,6 +736,7 @@ export function continuePlan(root, id, focus = '', options = {}) {
     } else if (focus.trim()) {
       state.draft.draftRevision = state.revision + 1;
     }
+    state.draft.supplementStart = supplementStart;
     state.draft.supplements = [...state.supplements];
     return initializeDraft(root, state);
   });
@@ -740,7 +791,7 @@ export function updateTask(root, id, mutate) {
         checkOtherWriters(root, id);
         if (state.run.beforeHash && snapshot(root).hash !== state.run.beforeHash) throw Error('Workspace changed before the writing run could start');
         publish();
-      });
+      }, { sharedWorkspace: true });
     } else publish();
     if (previousQuestions !== JSON.stringify(state.questions)) {
       // state.json is authoritative. Export while holding the same lock so an older view cannot win a race.
@@ -902,7 +953,7 @@ function readStaged(dir, ticket) {
       (ticket.payloadHash && digest(JSON.stringify(staged.payload)) !== ticket.payloadHash)) {
     throw Error('暂存请求与计划草稿不匹配');
   }
-  return staged.payload;
+  return staged;
 }
 
 // A checkpoint commits its new revision and intended text together. If the
@@ -919,6 +970,30 @@ function finishCheckpoint(dir, state) {
   }
   delete state.draft.pendingEdit;
   writeJson(path.join(dir, 'state.json'), state);
+}
+
+export function cancelPlanDraft(root, id, input) {
+  return updateTask(root, id, state => {
+    const draft = currentPlanDraft(state, input);
+    if (!input.draftId || input.draftId !== draft.draftId || state.run) throw Error('取消需要当前草稿的完整票据');
+    if (draft.supplementStart != null) state.supplements.splice(draft.supplementStart);
+    for (const question of state.questions) {
+      if (!question.closed && !question.runId && question.phase === draft.phase &&
+          (question.scope?.draftId === draft.draftId || (!question.scope?.draftId && !question.submittedAt &&
+          (question.scope?.baseVersion ?? draft.baseVersion) === draft.baseVersion))) {
+        Object.assign(question, { closed: true, closedReason: 'draft-cancelled' });
+      }
+    }
+    (state.archivedPlanDrafts ??= []).push({ ...draft, reason: 'cancelled', archivedAt: now() });
+    state.draft = null;
+    return { cancelledDraftId: draft.draftId, planVersion: state.plan?.version ?? null };
+  });
+}
+
+function hostStageModel(state) {
+  const current = state.model;
+  if (!sessionId() || current?.hostThreadId !== sessionId() || !['confirmed', 'session'].includes(current.source)) return null;
+  return { model: current.model, effort: current.effort, source: current.source, hostThreadId: current.hostThreadId };
 }
 
 export function checkpointPlan(root, id, input) {
@@ -951,7 +1026,7 @@ export function savePlan(root, id, input, { requireDraft = false } = {}) {
         state.plan.version === receipt.baseVersion + 1) {
       const saved = readStaged(dir, receipt);
       if (!saved) throw Error('缺少草稿的保存回执');
-      confirmReplay(input, saved);
+      confirmReplay(input, saved.payload);
       ensureArtifact(root, state, state.plan);
       return new Unchanged(state.plan);
     }
@@ -964,8 +1039,8 @@ export function savePlan(root, id, input, { requireDraft = false } = {}) {
     const staged = draft && readStaged(dir, draft);
     let payload;
     if (staged) {
-      confirmReplay(input, staged);
-      payload = staged;
+      confirmReplay(input, staged.payload);
+      payload = staged.payload;
     } else {
       payload = savePayload(input);
       if (input.fromDraft === true && draft) payload.markdown = readDraftBody(dir, draft);
@@ -985,9 +1060,10 @@ export function savePlan(root, id, input, { requireDraft = false } = {}) {
     const version = current + 1;
     const artifact = 'plan-v' + version + '.md';
     const ticket = draft ? draftCredentials(draft) : null;
-    if (ticket && !staged) writeJson(stagedFile(dir, ticket), { ...ticket, payload });
+    const stageModel = staged ? staged.stageModel ?? null : hostStageModel(state);
+    if (ticket && !staged) writeJson(stagedFile(dir, ticket), { ...ticket, payload, stageModel });
     const plan = { ...payload, ...aliases, ...ticket, ...planFields, contract, body, markdown, version, hash: baseline.hash,
-      artifact, artifactHash: digest(markdown), createdAt: now(),
+      artifact, artifactHash: digest(markdown), stageModel, createdAt: now(),
       saveReceipt: ticket && { ...ticket, payloadHash: digest(JSON.stringify(payload)) } };
     atomicWrite(path.join(dir, artifact), markdown);
     state.plans.push(plan);
@@ -1029,7 +1105,7 @@ function coverageFor(root, state, workspace) {
   return coverage;
 }
 
-export function beginReview(root, id, kind, { draft = false, focus = '', refresh = false, returnDraft = false } = {}) {
+export function beginReview(root, id, kind, { draft = false, focus = '', reviewScope, refresh = false, returnDraft = false } = {}) {
   return updateTask(root, id, state => {
     if (state.run) throw Error('Complete or recover the active run before opening a review');
     if (draft && kind !== 'result') throw Error('Only the result review has a host review draft');
@@ -1039,6 +1115,13 @@ export function beginReview(root, id, kind, { draft = false, focus = '', refresh
     ensureArtifact(root, state, state.plan);
     const workspace = snapshot(root);
     const ticket = { taskId: id, kind, ...target, token: randomUUID(), hash: workspace.hash, rulesHash: rulesDigest(workspace) };
+    if (kind === 'plan') {
+      const scope = reviewScope ?? (focus.trim() ? null : 'full');
+      if (!['full', 'partial'].includes(scope) || (scope === 'partial' && !focus.trim())) {
+        throw Error('计划评审有关注点时须明确 reviewScope 为 full 或 partial，局部评审需要说明范围');
+      }
+      ticket.reviewScope = scope;
+    }
     if (kind === 'result') ticket.coverageVersion = 1;
     if (refresh) {
       const previous = state.reviewTickets.result;
@@ -1051,7 +1134,9 @@ export function beginReview(root, id, kind, { draft = false, focus = '', refresh
     }
     state.reviewTickets[kind] = ticket;
     if (draft) state.draft = { phase: 'review', baseVersion: target.version, focus: refresh ? state.draft.focus : focus,
-      ticket, evidenceVersion: 2, coverage: coverageFor(root, state, workspace) };
+      ticket, evidenceVersion: 2, coverage: coverageFor(root, state, workspace),
+      ...(state.delivery?.commandSummary && { commandSummary: state.delivery.commandSummary }),
+      ...(state.delivery?.commandLog && { commandLog: state.delivery.commandLog }) };
     return returnDraft ? state.draft : ticket;
   });
 }
@@ -1155,7 +1240,8 @@ export function saveReview(root, id, kind, ticket, report, { hostReceipt, recove
   }
   const blocking = report.findings.some(f => f.blocking || (kind === 'result' && f.kind === 'defect'));
   const status = report.status ?? (blocking ? 'changes-requested' : 'passed');
-  if (!(kind === 'plan' ? ['passed', 'changes-requested', 'blocked'] : ['passed', 'changes-requested', 'incomplete']).includes(status)) {
+  if (!(kind === 'plan' ? (ticket?.reviewScope === 'partial' ? ['passed', 'changes-requested', 'blocked', 'incomplete'] :
+      ['passed', 'changes-requested', 'blocked']) : ['passed', 'changes-requested', 'incomplete']).includes(status)) {
     throw Error('Invalid review status: ' + status);
   }
   if (status === 'passed' && blocking) throw Error('Passed review conflicts with its findings');
@@ -1200,8 +1286,27 @@ export function saveReview(root, id, kind, ticket, report, { hostReceipt, recove
     }
     if (workspace.hash !== issued.hash) throw Error('Workspace changed during review; start a fresh review');
     const artifact = 'review-' + kind + '-' + issued.token + '.md';
-    const review = { ...report, ...issued, status, artifact, createdAt: now() };
+    const stageModel = kind === 'result' ? hostStageModel(state) :
+      state.run?.actualModel && state.run?.actualEffort ? { model: state.run.actualModel, effort: state.run.actualEffort,
+        source: 'child', threadId: state.run.threadId } : null;
+    const review = { ...report, ...issued, status, artifact, stageModel, createdAt: now() };
+    if (kind === 'plan' && issued.reviewScope === 'partial') {
+      if (!Array.isArray(report.unreviewed) || !report.unreviewed.length ||
+          report.unreviewed.some(area => typeof area !== 'string' || !area.trim())) throw Error('局部评审需要列出未审范围');
+      review.status = status === 'passed' ? 'incomplete' : status;
+      review.markdown += '\n\n## 未审范围\n' + report.unreviewed.map(area => '- ' + area).join('\n');
+    }
     if (kind === 'result') {
+      review.approvedSuggestionIds = [];
+      for (const item of review.findings) {
+        if (item.approval !== undefined && !(item.kind === 'suggestion' && item.approval?.inScope === true &&
+            typeof item.approval.userRequest === 'string' && item.approval.userRequest.trim() &&
+            typeof item.approval.scopeEvidence === 'string' && item.approval.scopeEvidence.trim() &&
+            state.plan.contract.deliverables.some(d => d.id === item.approval.deliverableId))) {
+          throw Error('建议授权需要用户原话、当前交付项编号和范围内依据');
+        }
+        if (item.approval) review.approvedSuggestionIds.push(item.id);
+      }
       review.coverage = saveCoverage(coverageFor(root, state, workspace), report.coverage);
       review.snapshotFile = 'review-result-' + issued.token + '.snapshot.json';
       writeJson(path.join(taskDir(root, id), review.snapshotFile), workspace);
@@ -1234,8 +1339,9 @@ export function saveReview(root, id, kind, ticket, report, { hostReceipt, recove
       review.submissionHash = reportHash(report);
       if (fs.existsSync(hostReceipt)) {
         const staged = JSON.parse(readFile(hostReceipt));
+        review.stageModel = staged.stageModel ?? null;
         if (!isDeepStrictEqual(staged.report, report)) throw Error('正式报告已暂存，请使用原票据重试或重新开始评审');
-      } else writeJson(hostReceipt, { ticket: issued, report });
+      } else writeJson(hostReceipt, { ticket: issued, report, stageModel });
     }
     review.artifactHash = digest(review.markdown);
     atomicWrite(path.join(taskDir(root, id), artifact), review.markdown);
@@ -1247,7 +1353,7 @@ export function saveReview(root, id, kind, ticket, report, { hostReceipt, recove
   });
 }
 
-function evaluateGate(root, state, action, { skipReview = false, ids }, workspaceHash) {
+function evaluateGate(root, state, action, { skipReview = false, ids, reviewToken, retryDeliveryId }, workspaceHash) {
   const denied = reason => ({ ok: false, reason });
   if (!['implement', 'fix'].includes(action)) return denied('Unknown execution action');
   if (['running', 'starting', 'waiting', 'queued', 'interrupted'].includes(state.run?.status)) return denied('A run requires completion or recovery');
@@ -1262,7 +1368,16 @@ function evaluateGate(root, state, action, { skipReview = false, ids }, workspac
     const { version: planVersion } = state.plan;
     const receipt = () => ({ ok: true, hash: workspaceHash(), planVersion });
     if (action === 'implement') {
-      if (state.delivery?.planVersion === planVersion) return denied('This plan has already been executed');
+      if (state.delivery?.planVersion === planVersion) {
+        const d = state.delivery;
+        const run = state.runs?.findLast(item => item.id === d.id);
+        if (retryDeliveryId !== d.id || d.action !== 'implement' || d.changesDetected !== false || !d.error ||
+            run?.id !== d.id || run.status !== 'interrupted' || !run.recovery?.confirmedFailure ||
+            !Array.isArray(d.kitFilesChanged) || d.kitFilesChanged.length || installationChanges(root, run.kitFilesBefore)?.length !== 0 ||
+            !d.beforeHash || d.beforeHash !== d.afterHash || state.reviews.some(r => r.deliveryId === d.id) ||
+            verifiedDeliverySnapshot(root, state, 'before').hash !== verifiedDeliverySnapshot(root, state, 'after').hash ||
+            workspaceHash() !== d.afterHash) return denied('This plan has already been executed');
+      } else if (retryDeliveryId !== undefined) return denied('待重试的交付已经变化');
       const review = state.planReview;
       if (!review && state.plan.reviewRequired) return denied('来源评审含阻塞项，请先重新评审修订结果。');
       if (review) {
@@ -1284,9 +1399,12 @@ function evaluateGate(root, state, action, { skipReview = false, ids }, workspac
     const baseline = reviewedSnapshot(root, state, review);
     if (rulesDigest(baseline) !== rulesDigest(snapshotPolicy(root))) return denied('扫描规则已变化，请重新评审成果');
     const defects = review.findings.filter(f => f.kind === 'defect').map(f => f.id);
+    const suggestions = reviewToken && reviewToken === review.token ? review.findings.filter(f => f.kind === 'suggestion' &&
+      review.approvedSuggestionIds?.includes(f.id) && f.approval?.inScope === true &&
+      contract.deliverables.some(d => d.id === f.approval.deliverableId)).map(f => f.id) : [];
     const selected = ids ?? defects;
     if (!Array.isArray(selected) || !selected.length || new Set(selected).size !== selected.length ||
-        selected.some(key => !defects.includes(key))) return denied('Select confirmed in-scope defect IDs from the current review');
+        selected.some(key => !defects.includes(key) && !suggestions.includes(key))) return denied('Select confirmed in-scope defect IDs or approved suggestions with the current review token');
     const check = receipt();
     if (review.hash !== check.hash) return denied('Review the current delivery and workspace');
     return { ...check, deliveryId: delivery.id, ids: selected };

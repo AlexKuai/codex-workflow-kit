@@ -32,20 +32,20 @@ function coverageSummary(coverage) {
 function draftReceipt(draft) {
   if (!draft) return draft;
   return { ...fields(draft, ['taskId', 'phase', 'draftId', 'baseVersion', 'draftRevision', 'draftFile',
-    'ticket', 'notesRevision', 'sourceKind', 'sourceArtifact', 'evidenceVersion', 'projectChecks']),
+    'ticket', 'notesRevision', 'sourceKind', 'sourceArtifact', 'evidenceVersion', 'projectChecks', 'commandSummary', 'commandLog']),
     focus: preview(draft.focus), supplementCount: draft.supplements?.length, coverage: coverageSummary(draft.coverage) };
 }
 
 function planReceipt(plan) {
   if (!plan) return plan;
-  return { ...fields(plan, ['taskId', 'version', 'artifact', 'reviewCarriedOver', 'reviewCarryReason', 'reviewSource']),
+  return { ...fields(plan, ['taskId', 'version', 'artifact', 'reviewCarriedOver', 'reviewCarryReason', 'reviewSource', 'stageModel']),
     dispositionCount: plan.dispositions?.length ?? 0 };
 }
 
 function reportReceipt(report) {
   if (!report) return report;
   return { ...fields(report, ['id', 'action', 'kind', 'token', 'status', 'outcome', 'planVersion', 'version',
-    'artifact', 'deliveryId', 'changesDetected', 'contractWarnings', 'error', 'threadId', 'model', 'effort']),
+    'artifact', 'deliveryId', 'changesDetected', 'contractWarnings', 'commandSummary', 'commandLog', 'error', 'threadId', 'model', 'effort', 'stageModel', 'reviewScope', 'unreviewed', 'approvedSuggestionIds']),
     findingCount: report.findings?.length, deliverableCount: report.deliverables?.length,
     unfinishedCount: report.unfinished?.length, firstUnfinished: preview(report.unfinished?.[0]), coverage: coverageSummary(report.coverage) };
 }

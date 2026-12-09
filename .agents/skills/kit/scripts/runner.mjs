@@ -5,10 +5,12 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { beginReview, gate, readSnapshot, readTask, saveReview, snapshot, taskDir, Unchanged, updateTask } from './store.mjs';
 import { prepareTaskSnapshot } from './snapshot-backup.mjs';
+import { installedFiles, installationChanges } from './package-files.mjs';
 import { rulesDigest } from './snapshot.mjs';
 import { inspectCodex, readChildTurn, runCodex } from './transport.mjs';
 import { inspectExec, requireExecSettings, runExec } from './exec-transport.mjs';
 import { projectTransport } from './project-config.mjs';
+import { commandEvidence } from './command-evidence.mjs';
 import { namedCheckStatus, projectChecksView } from './named-checks.mjs';
 import { addQuestions, promptDecisions, submittedAnswers } from './questions.mjs';
 export { addQuestions } from './questions.mjs';
@@ -34,6 +36,8 @@ const reviewSchema = record({
   markdown: text,
   findings: list(finding),
 });
+const partialReviewSchema = record({ ...reviewSchema.properties,
+  status: choice('passed', 'changes-requested', 'blocked', 'incomplete'), unreviewed: list(text) });
 const outcome = choice('completed', 'partial', 'blocked');
 const deliverySchema = record({
   outcome,
@@ -91,6 +95,7 @@ function promptFor(action, state, options) {
     plan: state.plan,
     decisions: promptDecisions(state),
     focus: options.focus || undefined,
+    reviewScope: options.reviewScope,
     planReview: state.planReview || undefined,
     ...(options.reviewRunId && { previousReviewQuestions: state.questions
       .filter(q => q.runId === options.reviewRunId)
@@ -104,6 +109,7 @@ function promptFor(action, state, options) {
   let scopeInstruction;
   if (action === 'review-plan') {
     scopeInstruction = '逐条将原始需求、补充要求、已回答决策对应到交付项 ID 和验收要求。在评审正文记录对应关系；遗漏、相互矛盾或越权的条目必须指出。';
+    if (options.reviewScope === 'partial') scopeInstruction = '只评审用户指定的范围，在 unreviewed 列出未审事项。局部结论不得代表整份计划。';
   } else if (state.plan.contract.kind === 'investigate') {
     scopeInstruction = '这是只读调查。用 markdown 交付完整报告，报告由宿主保存。禁止修改项目文件。';
   } else {
@@ -198,6 +204,19 @@ async function ask(root, id, runId, phase, questions, signal, notify, requestId)
   }
 }
 
+function withdrawQuestions(root, id, runId, requestId) {
+  return owned(root, id, runId, s => {
+    const group = s.questions.filter(q => q.runId === runId && q.requestId === requestId && !q.closed);
+    if (!group.length) return new Unchanged(null);
+    for (const q of group) {
+      q.closed = true;
+      q.closedReason = 'request-withdrawn';
+      delete q.submittedAt;
+    }
+    s.run.status = s.questions.some(q => q.runId === runId && !q.closed && !q.submittedAt) ? 'waiting' : 'running';
+  });
+}
+
 function closeRunQuestions(state, runId) {
   for (const q of state.questions) {
     if (q.runId === runId && !q.submittedAt && !q.closed) {
@@ -241,6 +260,8 @@ function deliveryRecord(root, id, run, contract, parsed, error, before = baselin
   const afterFile = saveFile(root, id, run.id + '-' + randomUUID() + '.after.json', after);
   const changesDetected = before.hash !== after.hash;
   const contractWarnings = [];
+  const kitFilesChanged = installationChanges(root, run.kitFilesBefore);
+  if (kitFilesChanged?.length) contractWarnings.push('本次运行期间 Kit 安装文件发生变化，请核对 kitFilesChanged 中的路径。');
   const investigationDrift = contract?.kind === 'investigate' && changesDetected;
   const scopeChanged = rulesDigest(before) !== rulesDigest(after) ||
     JSON.stringify(before.specificProjectOutputs ?? []) !== JSON.stringify(after.specificProjectOutputs ?? []);
@@ -251,19 +272,25 @@ function deliveryRecord(root, id, run, contract, parsed, error, before = baselin
   } else if (contract && contract.kind !== 'investigate' && !changesDetected) {
     contractWarnings.push('修改任务执行前后的项目快照相同。请独立核对交付项是否已满足，并记录无需修改或尚未交付的证据。');
   }
+  const observed = run.observedItems && commandEvidence(run.observedItems, run.projectChecks);
   return {
     ...parsed,
+    commandLog: observed ? saveFile(root, id, run.id + '-' + randomUUID() + '.commands.json', observed.log) : undefined,
+    commandSummary: observed?.summary,
     id: run.id,
     action: run.action,
     planVersion: run.planVersion,
     threadId: run.threadId,
-    model: run.model,
-    effort: run.effort,
+    model: run.actualModel ?? null,
+    effort: run.actualEffort ?? null,
+    stageModel: run.actualModel && run.actualEffort ? { model: run.actualModel, effort: run.actualEffort,
+      source: 'child', threadId: run.threadId } : null,
     beforeHash: before.hash,
     afterHash: after.hash,
     beforeFile: run.beforeFile,
     afterFile,
     changesDetected,
+    kitFilesChanged,
     contractWarnings,
     outcome: parsed?.outcome ?? 'blocked',
     error: error || null,
@@ -274,7 +301,10 @@ function deliveryRecord(root, id, run, contract, parsed, error, before = baselin
 
 function archiveRun(state, delivery, evidence) {
   const run = state.run;
-  if (delivery) state.delivery = delivery;
+  if (delivery) {
+    state.delivery = delivery;
+    delete run.observedItems;
+  }
   if (run.action === 'review-plan') delete state.reviewTickets.plan;
   (state.runs ??= []).push({ ...run, status: 'interrupted', delivery, recovery: evidence });
   closeRunQuestions(state, run.id);
@@ -303,6 +333,20 @@ async function readHistory(root, run, deps) {
   }
 }
 
+export async function recapRun(root, id, { runId } = {}, deps = {}) {
+  const state = readTask(root, id);
+  if (state.run || state.draft) throw Error('请先接续当前运行或草稿。');
+  const run = runId ? state.runs?.find(item => item.id === runId) : state.runs?.at(-1);
+  if (runId && !run) throw Error('运行 ID 不属于当前任务。');
+  if (!run) return { source: 'task', taskId: id, plan: state.plan?.artifact ?? null };
+  const history = await readHistory(root, run, deps);
+  const receipt = history.status === 'completed' ? history.text : null;
+  return { source: receipt ? 'child-history' : 'task', runId: run.id, action: run.action,
+    threadId: run.threadId ?? null, turnId: history.turnId ?? run.turnId ?? null,
+    threadStatus: history.status, historyError: history.error, response: receipt,
+    artifact: run.delivery?.artifact ?? state.reviews?.find(review => review.token === run.planReviewToken)?.artifact ?? null };
+}
+
 function finishReview(root, id, run, report, evidence) {
   return owned(root, id, run.id, s => {
     (s.runs ??= []).push({ ...s.run, status: 'completed', recovery: evidence });
@@ -328,6 +372,10 @@ export async function recoverReview(root, id, deps = {}) {
   const evidence = { dispatch: run.dispatch ?? 'unknown', threadStatus: history.status,
     historyError: history.error, turnId: history.turnId ?? run.turnId, savedResponseVerified: response !== null };
   const inspect = { action: run.action, runId: run.id, next: 'inspect', evidence };
+  if (run.cancelRequestedAt && run.dispatch === 'unsent') {
+    owned(root, id, run.id, s => archiveRun(s, undefined, evidence));
+    return { action: run.action, next: run.action, evidence };
+  }
   if (history.status === 'inProgress') return inspect;
   // A read-only continuation may have older completed turns on the same thread.
   // Attribute a history receipt only to the matching turn or a fresh thread.
@@ -337,7 +385,7 @@ export async function recoverReview(root, id, deps = {}) {
   if (receipt && run.actualModel === run.model && run.actualEffort === run.effort) {
     try {
       const parsed = JSON.parse(receipt);
-      validateShape(parsed, reviewSchema);
+      validateShape(parsed, state.reviewTickets.plan?.reviewScope === 'partial' ? partialReviewSchema : reviewSchema);
       const report = saveReview(root, id, 'plan', state.reviewTickets.plan, parsed, { recoveredRunId: run.id });
       return finishReview(root, id, run, report, evidence);
     } catch (error) {
@@ -358,12 +406,12 @@ export async function recoverReview(root, id, deps = {}) {
     (matches && ['completed', 'failed'].includes(history.status)) || deps.confirmedStopped;
   if (run.threadId && history.status === 'unavailable' && run.transport !== 'exec') return inspect;
   if (!stopped && run.dispatch !== 'unsent' && !deps.rebuildThread) return inspect;
-  if (deps.reconcileOnly || (run.transport === 'exec' && run.dispatch !== 'unsent')) {
+  if (deps.reconcileOnly || run.cancelRequestedAt || (run.transport === 'exec' && run.dispatch !== 'unsent')) {
     owned(root, id, run.id, s => archiveRun(s, undefined, evidence));
     return { action: run.action, next: run.action, evidence,
       resumeReviewRunId: run.transport !== 'exec' && run.threadId ? run.id : null };
   }
-  const report = await launchStage(root, id, 'review-plan', { focus: run.focus, approvalMode: run.approvalMode },
+  const report = await launchStage(root, id, 'review-plan', { focus: run.focus, reviewScope: run.reviewScope, approvalMode: run.approvalMode },
     deps, { run, evidence, resumeThread: deps.rebuildThread ? null : run.threadId });
   return { action: run.action, next: 'review-plan-completed', review: report, evidence };
 }
@@ -383,11 +431,14 @@ async function recover(root, id, deps, retry) {
   const response = savedResponse(root, id, run);
   const evidence = { dispatch: run.dispatch ?? 'unknown', threadStatus: history.status, turnId: history.turnId ?? run.turnId,
     turnCompleted: run.turnCompleted,
+    confirmedFailure: !response && !run.rawFile && !history.text && history.status !== 'completed' &&
+      (run.turnCompleted?.status === 'failed' ||
+        (history.status === 'failed' && !!run.turnId && history.turnId === run.turnId)),
     historyError: history.error, savedResponseVerified: response !== null, beforeHash: before.hash, currentHash: after.hash };
   if (unsent && before.hash === after.hash) {
-    if (retry) {
+    if (retry && !run.cancelRequestedAt) {
       const options = { skipReview: run.skipReview, ids: run.ids, focus: run.focus, reviewToken: run.reviewToken,
-        approvalMode: run.approvalMode };
+        approvalMode: run.approvalMode, retryDeliveryId: run.retryDeliveryId };
       const delivery = await launchStage(root, id, run.action, options, deps, { run, prepared, evidence });
       return { action: run.action, next: 'review', retry: true, delivery, evidence };
     }
@@ -414,6 +465,14 @@ async function recover(root, id, deps, retry) {
           parsed = candidate;
           error = null;
         } catch (err) { error = err.message; }
+      }
+    }
+    // A history read can restore completed items that arrived while the worker was exiting.
+    if (history.observations && (!run.turnId || history.turnId === run.turnId)) {
+      const observations = s.run.observedItems ??= [];
+      const ids = new Set(observations.map(item => item.id));
+      for (const item of history.observations) {
+        if (item.id && !ids.has(item.id)) { observations.push(item); ids.add(item.id); }
       }
     }
     const delivery = deliveryRecord(root, id, s.run, s.plan.contract, parsed, error, before, prepared.publish());
@@ -471,6 +530,7 @@ async function launchStage(root, id, action, options, deps, retry) {
     throw Error('未找到与当前计划匹配的中断评审');
   }
   const sourceRun = retry?.run ?? archivedReview;
+  if (archivedReview) options = { ...options, focus: archivedReview.focus, reviewScope: archivedReview.reviewScope ?? options.reviewScope };
   const transportMode = sourceRun ? sourceRun.transport ?? 'app-server' : projectTransport(root);
   const exec = transportMode === 'exec';
   if (exec && options.approvalMode === 'auto') throw Error('exec 不支持自动审批。需要自动审批时请选择 app-server。');
@@ -484,7 +544,7 @@ async function launchStage(root, id, action, options, deps, retry) {
   if (!selected) throw Error('子 CLI 无法使用主会话模型 ' + settings.model + '，请核对登录和 $kit model');
   const effort = exec ? requireExecSettings(selected.id, settings.effort) : requireSupportedEffort(settings.effort, selected.efforts);
   const resumeThread = retry?.resumeThread ?? archivedReview?.threadId;
-  let ticket = writing ? null : retry ? initial.reviewTickets.plan : beginReview(root, id, 'plan');
+  let ticket = writing ? null : retry ? initial.reviewTickets.plan : beginReview(root, id, 'plan', { focus: options.focus, reviewScope: options.reviewScope });
   if (!writing && !ticket) throw Error('缺少原评审票据，请先核对中断记录。');
   const configured = writeConfig ?? projectChecksView(root);
   const hasChecks = configured.checks?.length > 0;
@@ -538,9 +598,13 @@ async function launchStage(root, id, action, options, deps, retry) {
       threadId: resumeThread,
       planReviewToken: ticket?.token,
       focus: options.focus || undefined,
+      reviewScope: ticket?.reviewScope,
+      retryDeliveryId: options.retryDeliveryId,
       beforeHash: before.hash,
+      kitFilesBefore: writing ? installedFiles(root, { fingerprint: true }) : undefined,
       beforeFile,
       projectChecks: hasChecks ? configured.checks : undefined,
+      observedItems: writing ? [] : undefined,
       ids: check.ids ?? [],
       reviewToken: action === 'fix' ? initial.resultReview.token : undefined,
       skipReview: options.skipReview === true,
@@ -590,11 +654,11 @@ async function launchStage(root, id, action, options, deps, retry) {
       effort,
       writing: writing && launch.plan.contract.kind !== 'investigate',
       threadId: resumeThread,
-      prompt: promptFor(action, launch, { ...options, ids: run.ids,
+      prompt: promptFor(action, launch, { ...options, reviewScope: ticket?.reviewScope, ids: run.ids,
         reviewRunId: !writing ? sourceRun?.id : undefined,
         projectChecks: hasChecks || configured.error ? configured : undefined }),
       approvalMode: run.approvalMode,
-      schema: writing ? (hasChecks ? deliveryWithChecks : deliverySchema) : reviewSchema,
+      schema: writing ? (hasChecks ? deliveryWithChecks : deliverySchema) : (ticket.reviewScope === 'partial' ? partialReviewSchema : reviewSchema),
       signal: deps.signal,
       onThread: async (threadId, details) => {
         owned(root, id, runId, (s) =>
@@ -611,6 +675,10 @@ async function launchStage(root, id, action, options, deps, retry) {
           throw Error('子线程启动时实际模型或思考强度与主会话不一致。');
         }
       },
+      onObservation: writing ? item => owned(root, id, runId, s => {
+        if (item.id && s.run.observedItems.some(row => row.id === item.id)) return new Unchanged(null);
+        s.run.observedItems.push(item);
+      }) : undefined,
       onProgress: entry => recordEvent('progress', entry),
       onDiagnostic: entry => recordEvent('diagnostic', entry),
       onTurnSending: () => owned(root, id, runId, s => { s.run.dispatch = 'sending'; }),
@@ -620,6 +688,7 @@ async function launchStage(root, id, action, options, deps, retry) {
       onTurnCompleted: ({ status, turnId }) => owned(root, id, runId, s => {
         s.run.turnCompleted = { status, turnId, at: new Date().toISOString() };
       }),
+      onQuestionsWithdrawn: requestId => withdrawQuestions(root, id, runId, requestId),
       onQuestions: (questions, signal, requestId) => ask(root, id, runId, action, questions, signal ?? deps.signal, notify, requestId),
     });
     const rawFile = saveFile(root, id, runId + '.raw.txt', result.text);
@@ -639,11 +708,14 @@ async function launchStage(root, id, action, options, deps, retry) {
       report = deliveryRecord(root, id, current.run, current.plan.contract, parsed);
       report.artifact = saveFile(root, id, runId + '.md', parsed.markdown);
     } else {
-      validateShape(parsed, reviewSchema);
+      validateShape(parsed, ticket.reviewScope === 'partial' ? partialReviewSchema : reviewSchema);
       report = saveReview(root, id, 'plan', ticket, parsed);
     }
     owned(root, id, runId, (s) => {
-      if (writing) s.delivery = report;
+      if (writing) {
+        s.delivery = report;
+        delete s.run.observedItems;
+      }
       (s.runs ??= []).push({ ...s.run, status: 'completed', delivery: writing ? report : undefined });
       s.run = null;
     });

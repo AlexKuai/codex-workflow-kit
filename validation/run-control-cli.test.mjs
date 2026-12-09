@@ -30,6 +30,9 @@ test('installed use and poll are read-only for a live run; resume transfers its 
     return addQuestions(state, 'review-plan', [{ id: 'language', question: 'Language?', options: ['English', '中文'] }], runId);
   });
   const answer = { answers: [{ id: q.id, answer: '中文' }] };
+  const other = cli('carol', 'new', { requestId: randomUUID(), requirement: 'Separate task' });
+  assert.throws(() => cli('alice', 'use', { id: other.id }), /活动运行/);
+  assert.throws(() => cli('alice', 'new', { requestId: randomUUID(), requirement: 'Another task' }), /活动运行/);
   const revision = readTask(root, id).revision;
   cli('bob', 'use', { id });
   assert.equal(cli('bob', 'poll', { runId }).run.id, runId);
@@ -41,6 +44,8 @@ test('installed use and poll are read-only for a live run; resume transfers its 
   assert.equal(resumed.run.threadId, 'original-child');
   assert.equal(resumed.run.answerHostSessionId, 'bob');
   assert.throws(() => cli('alice', 'answer', answer), /主会话/);
+  assert.throws(() => cli('alice', 'cancel-run', { runId }), /接管/);
+  assert.throws(() => cli('bob', 'cancel-run', { runId: randomUUID() }), /运行 ID/);
   cli('bob', 'answer', answer);
   assert.equal(readTask(root, id).questions[0].answer, '中文');
   assert.throws(() => cli('alice', 'reconcile', { confirmedStopped: true }), /runId/);
@@ -48,6 +53,7 @@ test('installed use and poll are read-only for a live run; resume transfers its 
   mkdirSync(join(root, '.codex'));
   writeFileSync(join(root, '.codex', 'kit.json'), '{"transport":"unknown"}');
   assert.equal(cli('bob', 'status').transport.selected, 'app-server');
+  assert.ok(cli('bob', 'cancel-run', { runId }).cancelRequestedAt);
 });
 
 test('doctor reports an unavailable App Server and probes exec only as an explicit alternative', t => {
@@ -70,8 +76,12 @@ test('doctor reports an unavailable App Server and probes exec only as an explic
   assert.ok(original.cliError && original.execAlternative);
   mkdirSync(join(root, '.codex'));
   writeFileSync(join(root, '.codex', 'kit.json'), JSON.stringify({ transport: 'exec' }));
+  writeFileSync(join(skills, 'kit', 'references', 'obsolete.md'), 'old reference');
+  mkdirSync(join(skills, 'kit-unrelated'));
+  writeFileSync(join(skills, 'kit-unrelated', 'SKILL.md'), 'another tool');
   const changed = doctor(0);
   assert.equal(changed.transport.selected, 'exec');
   assert.equal(changed.ok, true);
+  assert.deepEqual(changed.packageExtras, ['kit/references/obsolete.md']);
   assert.equal(changed.availableModels, null);
 });

@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { askHost, answerQuestions } from '../.agents/skills/kit/scripts/questions.mjs';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { compactOutput } from '../.agents/skills/kit/scripts/output-view.mjs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { execute, requireSupportedEffort, reconcile, resumeWrite } from '../.agents/skills/kit/scripts/runner.mjs';
+import { execute, requireSupportedEffort, reconcile, resumeWrite, recapRun } from '../.agents/skills/kit/scripts/runner.mjs';
 import {
-  createTask, continuePlan, beginRevision, useTask, activeTask,
-  readTask,
+  createTask, continuePlan, beginRevision, cancelPlanDraft, gate, useTask, activeTask,
+  readTask, taskDir,
   savePlan,
   beginReview,
   saveReview,
@@ -41,6 +42,167 @@ function configuredTask(t) {
   return { root, id, inspect: async () => ({ models: [{ id: 'm', efforts: ['low'] }] }) };
 }
 
+test('a write records Kit changes even outside project snapshot scope; recap selects the archived child turn', async t => {
+  const { root, id, inspect } = configuredTask(t);
+  mkdirSync(join(root, '.codex'), { recursive: true });
+  writeFileSync(join(root, '.codex', 'kit.json'), JSON.stringify({ snapshot: { excludeDirectories: ['.agents'] } }));
+  const skill = join(root, '.agents', 'skills', 'kit-new');
+  mkdirSync(skill, { recursive: true });
+  writeFileSync(join(skill, 'SKILL.md'), 'before');
+  // The scope change must be reflected in the plan baseline before authorizing a write.
+  savePlan(root, id, { baseVersion: 1, markdown: 'Update note', contract: readTask(root, id).plan.contract });
+  const transport = async options => {
+    await options.onThread('writer', { model: 'm', effort: 'low' });
+    options.onTurnSending();
+    options.onTurnAcknowledged('child-turn');
+    writeFileSync(join(skill, 'SKILL.md'), 'after');
+    return { threadId: 'writer', model: 'm', effort: 'low', text: JSON.stringify({ outcome: 'blocked', markdown: 'No note',
+      verification: [], deliverables: [{ id: 'D1', status: 'blocked', evidence: 'no note' }], unfinished: ['note'] }) };
+  };
+  const report = await execute(root, id, 'implement', { skipReview: true }, { inspect, transport });
+  assert.equal(report.changesDetected, false);
+  assert.deepEqual(report.kitFilesChanged, ['kit-new/SKILL.md']);
+  assert.ok(report.contractWarnings.some(w => w.includes('kitFilesChanged')));
+  const recap = await recapRun(root, id, { runId: report.id }, { readTurn: async opts => {
+    assert.equal(opts.threadId, 'writer');
+    assert.equal(opts.turnId, 'child-turn');
+    return { status: 'completed', turnId: opts.turnId, text: 'original child response' };
+  } });
+  assert.equal(recap.source, 'child-history');
+  assert.equal(recap.response, 'original child response');
+  await assert.rejects(recapRun(root, id, { runId: 'wrong' }), /运行 ID/);
+});
+
+test('partial review records omissions and cannot release a plan; cancel preserves the full review', async t => {
+  const { root, id, inspect } = configuredTask(t);
+  const transport = async options => {
+    await options.onThread('reviewer', { model: 'm', effort: 'low' });
+    const report = { status: 'passed', markdown: 'Checked D1', findings: [] };
+    if (options.schema.properties.unreviewed) report.unreviewed = ['Verification steps'];
+    return { threadId: 'reviewer', model: 'm', effort: 'low', text: JSON.stringify(report) };
+  };
+  const focus = 'Check the contract';
+  await assert.rejects(execute(root, id, 'review-plan', { focus }, { inspect, transport }), /reviewScope/);
+  const partial = await execute(root, id, 'review-plan', { focus, reviewScope: 'partial' }, { inspect, transport });
+  assert.equal(partial.status, 'incomplete');
+  assert.match(partial.markdown, /Verification steps/);
+  assert.equal(gate(root, id, 'implement', { skipReview: true }).ok, false);
+  const full = await execute(root, id, 'review-plan', { focus, reviewScope: 'full' }, { inspect, transport });
+  assert.equal(full.stageModel.source, 'child');
+  const draft = continuePlan(root, id, 'Discard this request');
+  const [q] = askHost(root, id, { questions: [{ id: 'scope', question: 'Additional requirement?' }] });
+  const answer = answerQuestions(root, id, { answers: [{ id: q.id, answer: 'Discard this answer' }] });
+  assert.throws(() => cancelPlanDraft(root, id, draft));
+  cancelPlanDraft(root, id, answer.draft);
+  assert.equal(gate(root, id, 'implement').ok, true);
+  const next = continuePlan(root, id, 'New draft');
+  assert.throws(() => cancelPlanDraft(root, id, answer.draft));
+  assert.deepEqual(next.supplements, ['New draft']);
+  assert.equal(readTask(root, id).questions.find(question => question.id === q.id).closedReason, 'draft-cancelled');
+});
+
+test('suggestions require current, explicit scope approval and stage attribution survives recalibration', async t => {
+  const { root, id, inspect } = configuredTask(t);
+  const first = readTask(root, id).plan;
+  assert.equal(first.stageModel, null);
+  const second = savePlan(root, id, { baseVersion: 1, contract: first.contract, markdown: 'Write note' });
+  assert.deepEqual(second.stageModel, { model: 'm', effort: 'low', source: 'confirmed', hostThreadId });
+  const delivery = await execute(root, id, 'implement', { skipReview: true }, { inspect, transport: async options => {
+    await options.onThread('author', { model: 'm', effort: 'low' });
+    writeFileSync(join(root, 'note.txt'), 'Text');
+    return { threadId: 'author', model: 'm', effort: 'low', text: JSON.stringify({ outcome: 'completed',
+      markdown: 'Saved note', deliverables: [{ id: 'D1', status: 'completed', evidence: 'note.txt' }],
+      verification: [{ description: 'Read', status: 'passed', evidence: 'Text' }], unfinished: [] }) };
+  } });
+  assert.equal(delivery.stageModel.source, 'child');
+  const review = beginReview(root, id, 'result');
+  const finding = { id: 'R1', kind: 'suggestion', blocking: false, description: 'Clarify note', evidence: 'note.txt' };
+  const approval = { inScope: true, userRequest: 'Please clarify this note', scopeEvidence: 'Text of note.txt', deliverableId: 'D1' };
+  const report = { markdown: 'Checked note', findings: [finding], coverage: [{ path: 'note.txt', status: 'reviewed', evidence: 'Text' }] };
+  for (const invalid of [{ ...approval, inScope: false }, { ...approval, deliverableId: 'D2' }, { ...approval, userRequest: '' }]) {
+    assert.throws(() => saveReview(root, id, 'result', review, { ...report, findings: [{ ...finding, approval: invalid }] }));
+  }
+  const saved = saveReview(root, id, 'result', review, { ...report, findings: [{ ...finding, approval }, { ...finding, id: 'R2' }] });
+  const compact = compactOutput('save-review', saved);
+  assert.equal(compact.status, 'passed');
+  assert.equal(compact.token, review.token);
+  assert.deepEqual(compact.approvedSuggestionIds, ['R1']);
+  assert.match(saved.markdown, /Please clarify this note/);
+  for (const options of [{}, { ids: ['R1'] }, { ids: ['R1'], reviewToken: 'old' }, { ids: ['R2'], reviewToken: review.token }]) {
+    assert.equal(gate(root, id, 'fix', options).ok, false);
+  }
+  assert.equal(gate(root, id, 'fix', { ids: ['R1'], reviewToken: review.token }).ok, true);
+  updateTask(root, id, s => { s.model = { model: 'replacement', effort: 'high', source: 'confirmed', hostThreadId: 'other' }; });
+  const next = beginReview(root, id, 'result');
+  const current = saveReview(root, id, 'result', next, report);
+  assert.equal(current.stageModel, null);
+  assert.equal(gate(root, id, 'fix', { ids: ['R1'], reviewToken: review.token }).ok, false);
+  const history = readTask(root, id);
+  assert.equal(history.plan.stageModel.model, 'm');
+  assert.equal(history.reviews.find(r => r.token === review.token).stageModel.model, 'm');
+});
+
+test('only the selected, confirmed failed and unchanged implementation can be retried', async t => {
+  const { root, id, inspect } = configuredTask(t);
+  const transport = async options => {
+    await options.onThread('writer', { model: 'm', effort: 'low' });
+    options.onTurnSending();
+    options.onTurnAcknowledged('failed-turn');
+    options.onTurnCompleted({ status: 'failed', turnId: 'failed-turn' });
+    throw Error('model turn failed');
+  };
+  await assert.rejects(execute(root, id, 'implement', { skipReview: true }, { inspect, transport }));
+  const { delivery } = await reconcile(root, id, { readTurn: async () => ({ status: 'failed', turnId: 'failed-turn' }) });
+  const retry = { skipReview: true, retryDeliveryId: delivery.id };
+  assert.equal(gate(root, id, 'implement', { skipReview: true }).ok, false);
+  assert.equal(gate(root, id, 'implement', { ...retry, retryDeliveryId: 'old' }).ok, false);
+  assert.equal(gate(root, id, 'implement', retry).ok, true);
+  writeFileSync(join(root, 'drift'), 'new');
+  assert.equal(gate(root, id, 'implement', retry).ok, false);
+  rmSync(join(root, 'drift'));
+  const completed = await execute(root, id, 'implement', retry, { inspect, transport: async options => {
+    await options.onThread('second-writer', { model: 'm', effort: 'low' });
+    writeFileSync(join(root, 'note.txt'), 'Retry delivered');
+    return { threadId: 'second-writer', model: 'm', effort: 'low', text: JSON.stringify({
+      outcome: 'completed', markdown: 'Saved the requested note', deliverables: [{ id: 'D1', status: 'completed', evidence: 'note.txt' }],
+      verification: [{ description: 'Read the note', status: 'passed', evidence: 'Retry delivered' }], unfinished: [],
+    }) };
+  } });
+  assert.equal(completed.outcome, 'completed');
+  assert.equal(readTask(root, id).delivery.id, completed.id);
+  assert.notEqual(completed.id, delivery.id);
+  assert.equal(gate(root, id, 'implement', retry).ok, false);
+});
+
+test('a changed, unknown, ambiguous or already-reviewed failure receipt cannot authorize the same plan', async t => {
+  for (const [name, history] of [
+    ['different turn', { turnId: 'earlier-turn', status: 'failed' }],
+    ['unknown', { status: 'unavailable' }],
+    ['ambiguous', { status: 'failed', turnId: 'selected-turn', text: 'partial final report' }],
+    ['reviewed', { status: 'failed', turnId: 'selected-turn' }],
+  ]) {
+    await t.test(name, async subtest => {
+      const { root, id, inspect } = configuredTask(subtest);
+      await assert.rejects(execute(root, id, 'implement', { skipReview: true }, { inspect, transport: async options => {
+        await options.onThread('writer', { model: 'm', effort: 'low' });
+        options.onTurnSending();
+        options.onTurnAcknowledged('selected-turn');
+        throw Error('connection lost');
+      } }));
+      const { delivery } = await reconcile(root, id, { confirmedStopped: true, readTurn: async () => history });
+      const retry = { skipReview: true, retryDeliveryId: delivery.id };
+      if (name === 'reviewed') {
+        assert.equal(gate(root, id, 'implement', retry).ok, true);
+        const ticket = beginReview(root, id, 'result');
+        saveReview(root, id, 'result', ticket, { markdown: 'Checked failed delivery', findings: [], coverage: [] });
+      }
+      assert.equal(gate(root, id, 'implement', retry).ok, false);
+      await assert.rejects(execute(root, id, 'implement', retry, { inspect: () => assert.fail('unexpected launch') }),
+        /already been executed/);
+    });
+  }
+});
+
 test('interrupted writes keep actual changes for review and cannot be replayed', async (t) => {
   const { root, id, inspect } = configuredTask(t);
   const transport = async (options) => {
@@ -64,6 +226,32 @@ test('interrupted writes keep actual changes for review and cannot be replayed',
     execute(root, id, 'implement', { skipReview: true }, { inspect, transport }),
     /already been executed/,
   );
+});
+
+test('withdrawing one worker request keeps its partial answers and releases only that question group', async t => {
+  const { root, id, inspect } = configuredTask(t);
+  const transport = async options => {
+    await options.onThread('reader', { model: 'm', effort: 'low' });
+    const controller = new AbortController();
+    const pending = options.onQuestions([{ id: 'x', question: 'X?' }, { id: 'y', question: 'Y?' }], controller.signal, 'one');
+    const other = options.onQuestions([{ id: 'x', question: 'Other X?' }], undefined, 'two');
+    const [first, , kept] = readTask(root, id).questions;
+    answerQuestions(root, id, { answers: [{ id: first.id, answer: 'partial' }] });
+    controller.abort();
+    options.onQuestionsWithdrawn('one');
+    await assert.rejects(pending);
+    const state = readTask(root, id);
+    assert.equal(state.run.status, 'waiting');
+    assert.equal(state.questions[0].answer, 'partial');
+    assert.equal(state.questions[0].history.length, 1);
+    assert.ok(state.questions.slice(0, 2).every(q => q.closedReason === 'request-withdrawn' && !q.submittedAt));
+    assert.throws(() => answerQuestions(root, id, { answers: [{ id: first.id, answer: 'late' }] }));
+    answerQuestions(root, id, { answers: [{ id: kept.id, answer: 'real answer' }] });
+    assert.deepEqual(await other, { x: { answers: ['real answer'] } });
+    assert.equal(readTask(root, id).run.status, 'running');
+    return { threadId: 'reader', model: 'm', effort: 'low', text: JSON.stringify({ status: 'passed', markdown: 'OK', findings: [] }) };
+  };
+  await execute(root, id, 'review-plan', {}, { inspect, transport });
 });
 
 test('a worker reads exact answers from the persistent question journal', async (t) => {
@@ -94,6 +282,41 @@ const noteReport = {
   deliverables: [{ id: 'D1', status: 'completed', evidence: 'note.txt' }],
   verification: [{ description: 'read note', status: 'passed', evidence: 'note.txt' }],
 };
+
+for (const interrupted of [false, true]) test('observed command failures survive through the review entry, interrupted=' + interrupted, async t => {
+  const { root, id, inspect } = configuredTask(t);
+  mkdirSync(join(root, '.codex'), { recursive: true });
+  const check = { name: 'unit', command: ['npm', 'test'] };
+  writeFileSync(join(root, '.codex', 'kit.json'), JSON.stringify({ checks: [check] }));
+  const report = { ...noteReport, namedChecks: [{ ...check, status: 'passed', exitCode: 0, evidence: 'worker response' }] };
+  const command = { id: 'cmd', type: 'command', command: 'pwsh -Command "npm test"', exitCode: 1, status: 'failed', durationMs: 3 };
+  const search = { id: 'web', type: 'search' };
+  const running = execute(root, id, 'implement', { skipReview: true }, { inspect, transport: async options => {
+    await options.onThread('writer', { model: 'm', effort: 'low' });
+    options.onTurnSending();
+    options.onTurnAcknowledged('turn');
+    options.onObservation(command);
+    options.onObservation(command);
+    if (interrupted) throw Error('lost final events');
+    options.onObservation(search);
+    return { threadId: 'writer', model: 'm', effort: 'low', text: JSON.stringify(report) };
+  } });
+  let delivery;
+  if (interrupted) {
+    await assert.rejects(running, /lost final events/);
+    ({ delivery } = await reconcile(root, id, { readTurn: async () => ({ turnId: 'turn', status: 'completed',
+      text: JSON.stringify(report), observations: [command, search] }) }));
+  } else delivery = await running;
+  assert.equal(delivery.namedChecks[0].exitCode, 0);
+  assert.deepEqual(delivery.commandSummary, { total: 1, failed: 1, webSearches: 1,
+    checks: [{ name: 'unit', ran: 1, lastExitCode: 1 }], failedCommands: [{ command: command.command, exitCode: 1 }] });
+  const log = JSON.parse(readFileSync(join(taskDir(root, id), delivery.commandLog), 'utf8'));
+  assert.deepEqual(log, { webSearches: 1, commands: [{ command: command.command, exitCode: 1, status: 'failed', durationMs: 3 }] });
+  assert.deepEqual(readTask(root, id).runs.at(-1).delivery.commandSummary, delivery.commandSummary);
+  const draft = beginReview(root, id, 'result', { draft: true, returnDraft: true });
+  assert.deepEqual(draft.commandSummary, delivery.commandSummary);
+  assert.equal(draft.commandLog, delivery.commandLog);
+});
 
 async function interruptedWrite(options) {
   await options.onThread('child', { model: options.model, effort: options.effort });
@@ -278,7 +501,7 @@ test('child review, implementation, result review and targeted fix form a manual
     }
     return { model: 'example', effort: 'high', text: JSON.stringify(report), threadId: 'example-thread' };
   };
-  await execute(root, id, 'review-plan', { focus: 'Check the greeting acceptance' }, { inspect, transport });
+  await execute(root, id, 'review-plan', { focus: 'Check the greeting acceptance', reviewScope: 'full' }, { inspect, transport });
   assert.equal(calls[0].writing, false);
   assert.equal(calls[0].effort, 'high');
   assert.match(calls[0].prompt, /Check the greeting acceptance/);

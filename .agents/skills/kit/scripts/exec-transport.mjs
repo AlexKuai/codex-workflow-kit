@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { nativeCommand } from './transport.mjs';
-import { watchChild } from './child-lifecycle.mjs';
+import { commandObservation } from './command-evidence.mjs';
+import { childGroup, watchChild } from './child-lifecycle.mjs';
 
 const uuid7 = /^[\da-f]{8}-[\da-f]{4}-7[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i;
 const samePath = (a, b) => typeof a === 'string' && typeof b === 'string' && path.isAbsolute(a) && path.relative(a, b) === '';
@@ -166,16 +167,16 @@ export async function runExec(options) {
       ...featureArgs, ...mcpArgs, '--output-schema', schema, '--output-last-message', receipt, '-'];
     signal.throwIfAborted();
     const started = Date.now();
-    const child = spawn(command[0], [...command.slice(1), ...args], { cwd, shell: false, windowsHide: true,
+    const child = spawn(command[0], [...command.slice(1), ...args], { cwd, shell: false, windowsHide: true, ...childGroup,
       env: { ...process.env, CODEX_KIT_CHILD: '1' }, stdio: ['pipe', 'pipe', 'pipe'] });
     const life = watchChild(child, { onDiagnostic: options.onDiagnostic });
     child.stderr.resume();
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
-    let threadId, turnStarted = false, completed = false, failure;
+    let threadId, streamTurnId, turnStarted = false, completed = false, failure;
     function stop(error) {
       if (failure) return;
       failure = error;
-      void life.close();
+      void life.close(true);
     }
     const abort = () => stop(signal.reason);
     signal.addEventListener('abort', abort, { once: true });
@@ -194,15 +195,30 @@ export async function runExec(options) {
           }
           threadId = e.thread_id;
           await options.onThread?.(threadId, { model: null, effort: null, approvalPolicy: null, approvalsReviewer: null });
+        } else if (e.thread_id != null && e.thread_id !== threadId) {
+          return;
         } else if (e.type === 'turn.started') {
           if (!threadId || turnStarted) throw Error('Codex exec 回合与当前子线程不匹配。');
           turnStarted = true;
+          if (e.turn_id != null && (typeof e.turn_id !== 'string' || !e.turn_id)) throw Error('Invalid exec turn ID.');
+          streamTurnId = e.turn_id;
+        } else if (e.turn_id != null && e.turn_id !== streamTurnId) {
+          return;
         } else if (e.type === 'turn.completed') {
           if (!turnStarted || completed) throw Error('Codex exec 返回了意外的回合完成事件。');
           completed = true;
-        } else if (e.type === 'turn.failed') throw Error('Codex exec 回合失败。');
-        else if (e.type === 'item.completed' && e.item?.type === 'command_execution') {
-          options.onProgress?.({ kind: 'command', text: 'Codex exec 已结束一项命令，退出码 ' + (e.item.exit_code ?? '未知') });
+        } else if (e.type === 'turn.failed') {
+          if (!turnStarted || completed || typeof e.error?.message !== 'string' || !e.error.message.trim()) {
+            throw Error('Unexpected or malformed exec turn.failed event.');
+          }
+          options.onTurnCompleted?.({ status: 'failed', ...(streamTurnId && { turnId: streamTurnId }) });
+          throw Error('Codex exec 回合失败。');
+        } else if (e.type === 'item.completed' && turnStarted && !completed) {
+          const item = commandObservation(e.item);
+          if (item) options.onObservation?.(item);
+          if (item?.type === 'command') {
+            options.onProgress?.({ kind: 'command', text: 'Codex exec 已结束一项命令，退出码 ' + (item.exitCode ?? '未知') });
+          }
         }
       }).catch(stop);
     });

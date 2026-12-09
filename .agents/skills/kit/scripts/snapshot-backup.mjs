@@ -78,6 +78,12 @@ export function prepareTaskSnapshot(root, id) {
         }
       }
     },
+    reset() {
+      pending.clear();
+      existing.clear();
+      files.length = 0;
+      newBytes = 0;
+    },
     finish() { return { newBytes, files }; },
   } });
   return { workspace, publish() {

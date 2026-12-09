@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, realpath, rm, symlink } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -90,6 +92,45 @@ test('review requests read-only isolation, forwards real answers and reads the c
   assert.equal(thread.approvalPolicy, 'never');
   assert.deepEqual(wire.find(m => m.id === 'ask').result, { answers: { flavor: { answers: ['vanilla'] } } });
   assert.deepEqual(wire.find(m => m.method === 'turn/start').params.outputSchema, schema);
+});
+
+test('withdrawal suppresses a late callback and only withdraws the matching typed request ID and thread', async t => {
+  const { options, messages } = await setup(t, 'withdraw');
+  let released;
+  const withdrawn = new Promise(resolve => { released = resolve; });
+  let resolvedId;
+  const interactions = new Set();
+  const result = await runCodex({ ...options, timeoutMs: 6000,
+    onQuestionsWithdrawn: id => { resolvedId = id; released(); },
+    onQuestions: async (questions, signal, id) => {
+      interactions.add(id);
+      await withdrawn;
+      if (questions.length === 2) {
+        assert.equal(signal.aborted, true);
+        assert.equal(resolvedId, id);
+        return { first: { answers: ['late'] }, second: { answers: ['late'] } };
+      }
+      assert.equal(signal.aborted, false);
+      return { kept: { answers: ['real answer'] } };
+    } });
+  assert.equal(result.text, '{"ok":true}');
+  assert.equal(interactions.size, 2);
+  const wire = await messages();
+  assert.ok(wire.some(row => row.id === '7' && row.result?.answers.kept));
+  assert.ok(!wire.some(row => row.id === 7 && (row.result || row.error)));
+});
+
+test('completed command and search observations stay within the selected turn and can be restored from history', async t => {
+  const { options } = await setup(t, 'observations');
+  const observations = [];
+  await runCodex({ ...options, onObservation: item => observations.push(item) });
+  assert.deepEqual(observations, [
+    { type: 'command', id: 'c1', command: 'npm test', exitCode: 3, status: 'failed', durationMs: 15 },
+    { type: 'search', id: 's1' },
+  ]);
+  const historical = await setup(t, 'history-evidence');
+  const read = await readChildTurn({ ...historical.options, threadId: 'kit-thread', turnId: 'kit-turn' });
+  assert.deepEqual(read.observations, observations);
 });
 
 test('an approved native decision lets a workspace write stage finish', async t => {
@@ -231,6 +272,24 @@ test('cancellation interrupts a writer, stops an unresponsive child and preserve
   assert.ok((await messages()).some(m => m.method === 'turn/interrupt'));
   const writer = Number(await readFile(path.join(options.cwd, 'partial.txt'), 'utf8'));
   assert.throws(() => process.kill(writer, 0), { code: 'ESRCH' });
+});
+
+test('forced cancellation also stops the running CLI descendant', async t => {
+  const { options } = await setup(t, 'cancel-tree');
+  const abort = new AbortController();
+  const run = assert.rejects(runCodex({ ...options, writing: true, signal: abort.signal }), /abort/i);
+  try {
+    const ready = path.join(options.cwd, 'child-ready');
+    const deadline = Date.now() + 10_000;
+    while (!existsSync(ready) && Date.now() < deadline) await delay(30);
+    assert.ok(existsSync(ready), 'descendant started');
+  } finally {
+    abort.abort();
+    await run;
+  }
+  await writeFile(path.join(options.cwd, 'release-child'), 'cancelled');
+  await delay(500);
+  assert.equal(existsSync(path.join(options.cwd, 'child-survived')), false);
 });
 
 test('only explicit missing-thread errors for the requested child are tagged', async t => {

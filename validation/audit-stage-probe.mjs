@@ -16,7 +16,7 @@ const root = mkdtempSync(join(tmpdir(), 'kit-stage-comparison-'));
 const source = fileURLToPath(new URL('../.agents/skills/', import.meta.url));
 const skills = join(root, '.agents/skills');
 const host = randomUUID();
-// A future fix may pass the gate. Keep the CLI invocation offline in that case too.
+// The stage transitions below use an installed copy and deterministic offline child responses.
 const env = { ...process.env, CODEX_THREAD_ID: host, CODEX_KIT_CHILD: '', CODEX_KIT_TRANSPORT: 'app-server',
   CODEX_KIT_CLI: process.execPath };
 const suggestion = '用户已批准：将范围内的按钮文案改为「查看详情」。';
@@ -64,41 +64,45 @@ try {
   store.saveReview(root, reviewedId, 'plan', planTicket, { status: 'passed', markdown: '已核对计划。', findings: [] });
   assert.equal(cli('status').implementation.ok, true);
   const draft = cli('plan');
-  const cancelError = cli('plan-cancel', { draftId: draft.draftId }, 1).error;
-  assert.match(cancelError, /未知操作/);
-  assert.equal(cli('resume').draft.draftId, draft.draftId);
-  assert.equal(cli('status').implementation.ok, false);
+  const cancelledDraft = cli('plan-cancel', draft);
+  assert.equal(cancelledDraft.cancelledDraftId, draft.draftId);
+  assert.equal(cli('status').implementation.ok, true);
   const id = newPlan();
   const { execute } = await import(pathToFileURL(join(scripts, 'runner.mjs')));
   // Supply a deterministic child response. State transitions and review/fix gates are the installed Kit.
-  const originalHost = process.env.CODEX_THREAD_ID;
-  process.env.CODEX_THREAD_ID = host;
-  try {
-    await execute(root, id, 'implement', { skipReview: true }, {
-      inspect: async () => ({ models: [{ id: 'fixture', efforts: ['high'] }], hostSettings: { model: 'fixture', effort: 'high' } }),
-      transport: async options => {
-        await options.onThread('fixture-thread', { model: 'fixture', effort: 'high' });
-        writeFileSync(join(root, 'app.txt'), '查看');
-        return { threadId: 'fixture-thread', model: 'fixture', effort: 'high', text: JSON.stringify({
-          outcome: 'completed', markdown: '已写入文案', deliverables: [{ id: 'D1', status: 'completed', evidence: 'app.txt' }],
-          verification: [{ description: '读取文案', status: 'passed', evidence: '查看' }], unfinished: [],
-        }) };
-      },
-    });
-  } finally {
-    if (originalHost === undefined) delete process.env.CODEX_THREAD_ID;
-    else process.env.CODEX_THREAD_ID = originalHost;
+  async function writeStage(action, options, label) {
+    const originalHost = process.env.CODEX_THREAD_ID;
+    process.env.CODEX_THREAD_ID = host;
+    try {
+      return await execute(root, id, action, options, {
+        inspect: async () => ({ models: [{ id: 'fixture', efforts: ['high'] }], hostSettings: { model: 'fixture', effort: 'high' } }),
+        transport: async options => {
+          await options.onThread('fixture-thread', { model: 'fixture', effort: 'high' });
+          writeFileSync(join(root, 'app.txt'), label);
+          return { threadId: 'fixture-thread', model: 'fixture', effort: 'high', text: JSON.stringify({
+            outcome: 'completed', markdown: '已写入文案', deliverables: [{ id: 'D1', status: 'completed', evidence: 'app.txt' }],
+            verification: [{ description: '读取文案', status: 'passed', evidence: label }], unfinished: [],
+          }) };
+        },
+      });
+    } finally {
+      if (originalHost === undefined) delete process.env.CODEX_THREAD_ID;
+      else process.env.CODEX_THREAD_ID = originalHost;
+    }
   }
+  await writeStage('implement', { skipReview: true }, '查看');
   const next = cli('review-result');
-  cli('save-review', { ticket: next.ticket, status: 'changes-requested', markdown: suggestion,
+  cli('save-review', { ticket: next.ticket, status: 'passed', markdown: suggestion,
     checks: [{ description: '读取文案', status: 'passed', evidence: 'app.txt' }],
     coverage: next.coverage.files.map(row => ({ path: row.path, status: 'reviewed', evidence: '已读文件' })),
-    findings: [{ id: 'R1', kind: 'suggestion', blocking: true, description: suggestion, evidence: '用户明确选择此文案。' }],
+    findings: [{ id: 'R1', kind: 'suggestion', blocking: false, description: suggestion, evidence: '用户明确选择此文案。',
+      approval: { inScope: true, userRequest: suggestion, deliverableId: 'D1', scopeEvidence: '允许修改 app.txt 的按钮文案。' } }],
     browser: { required: false, status: 'not-applicable', reason: '纯文本夹具', scenarios: [] } });
-  const result = cli('fix', { ids: ['R1'] }, 1);
-  assert.match(result.error, /confirmed in-scope defect IDs/);
-  assert.equal(readFileSync(join(root, 'app.txt'), 'utf8'), '查看');
-  console.log('codex', JSON.stringify({ cancelError, fixError: result.error, fileAfterFix: readFileSync(join(root, 'app.txt'), 'utf8') }));
+  assert.match(cli('fix', { ids: ['R1'] }, 1).error, /current review token/);
+  const fixedDelivery = await writeStage('fix', { ids: ['R1'], reviewToken: next.ticket.token }, '查看详情');
+  assert.equal(readFileSync(join(root, 'app.txt'), 'utf8'), '查看详情');
+  console.log('codex', JSON.stringify({ cancelled: !!cancelledDraft.cancelledDraftId, afterFix: fixedDelivery.outcome,
+    fileAfterFix: readFileSync(join(root, 'app.txt'), 'utf8') }));
 } finally {
   for (const fn of cleanup.reverse()) await fn();
   rmSync(root, { recursive: true, force: true });

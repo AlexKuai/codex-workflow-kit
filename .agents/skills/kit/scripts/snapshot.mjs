@@ -128,24 +128,53 @@ function inventory(root, policy) {
   return { files, specificProjectOutputs: [...specific].sort() };
 }
 
+class UnstableSnapshot extends Error {}
+
+// Between enumeration and open/readlink, a workspace entry can disappear or
+// change type. Errors from configuration validation and backup storage are final.
+function readWorkspace(action) {
+  try { return action(); }
+  catch (error) {
+    if (!['ENOENT', 'ENOTDIR', 'EISDIR', 'ELOOP', 'EINVAL'].includes(error.code)) throw error;
+    throw new UnstableSnapshot('Workspace changed during snapshot: ' + error.message, { cause: error });
+  }
+}
+
 export function snapshot(root, { backup } = {}) {
   const absoluteRoot = fs.realpathSync(root);
   const config = readProjectConfig(absoluteRoot);
   const policy = configuredPolicy(config.snapshot);
   const checksHash = checksDigest(config);
-  const before = inventory(absoluteRoot, policy);
+  function verifyPolicy() {
+    const current = readProjectConfig(absoluteRoot);
+    if (checksDigest(current) !== checksHash || rulesDigest(configuredPolicy(current.snapshot)) !== rulesDigest(policy)) {
+      throw Error('Workspace configuration changed during snapshot; repeat against a stable workspace.');
+    }
+  }
+  try { return capture(absoluteRoot, policy, checksHash, verifyPolicy, backup); }
+  catch (error) {
+    // Legacy collectors cannot discard partially collected bytes.
+    if (!(error instanceof UnstableSnapshot) || (backup && !backup.reset)) throw error;
+    verifyPolicy();
+    backup?.reset();
+    return capture(absoluteRoot, policy, checksHash, verifyPolicy, backup);
+  }
+}
+
+function capture(absoluteRoot, policy, checksHash, verifyPolicy, backup) {
+  const before = readWorkspace(() => inventory(absoluteRoot, policy));
   const buffer = Buffer.allocUnsafe(64 * 1024);
   const entries = before.files.map(item => {
     const entry = { path: item.path, type: item.type };
     const file = path.join(absoluteRoot, item.path);
     if (item.type === 'symlink') {
-      entry.target = fs.readlinkSync(file);
+      entry.target = readWorkspace(() => fs.readlinkSync(file));
       entry.hash = digest(entry.target);
     }
     if (item.type === 'file') {
-      const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+      const fd = readWorkspace(() => fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0)));
       try {
-        if (stamp(fs.fstatSync(fd, { bigint: true })) !== item.stamp) throw Error('File changed during snapshot: ' + item.path);
+        if (stamp(fs.fstatSync(fd, { bigint: true })) !== item.stamp) throw new UnstableSnapshot('File changed during snapshot: ' + item.path);
         const hash = createHash('sha256');
         const chunks = backup && item.size <= backup.maxFileBytes ? [] : null;
         let count;
@@ -156,7 +185,7 @@ export function snapshot(root, { backup } = {}) {
           size += count;
           if (chunks && size <= backup.maxFileBytes) chunks.push(Buffer.from(chunk));
         }
-        if (size !== item.size) throw Error('File changed during snapshot: ' + item.path);
+        if (size !== item.size) throw new UnstableSnapshot('File changed during snapshot: ' + item.path);
         Object.assign(entry, { hash: hash.digest('hex'), size });
         if (process.platform !== 'win32') entry.executable = item.executable;
         if (backup) backup.capture({ ...entry }, chunks && Buffer.concat(chunks, size));
@@ -166,11 +195,10 @@ export function snapshot(root, { backup } = {}) {
     }
     return entry;
   });
-  const after = inventory(absoluteRoot, policy);
-  const afterConfig = readProjectConfig(absoluteRoot);
-  if (JSON.stringify(before) !== JSON.stringify(after) ||
-      checksDigest(afterConfig) !== checksHash || rulesDigest(configuredPolicy(afterConfig.snapshot)) !== rulesDigest(policy)) {
-    throw Error('Workspace changed during snapshot; repeat against a stable workspace.');
+  const after = readWorkspace(() => inventory(absoluteRoot, policy));
+  verifyPolicy();
+  if (JSON.stringify(before) !== JSON.stringify(after)) {
+    throw new UnstableSnapshot('Workspace changed during snapshot; repeat against a stable workspace.');
   }
   const saved = { entries, checksHash, excludedDirectories: policy.excludeDirs, excludedFiles: policy.excludeFiles,
     projectOutputs: policy.projectOutputs, specificProjectOutputs: before.specificProjectOutputs, rulesHash: rulesDigest(policy) };

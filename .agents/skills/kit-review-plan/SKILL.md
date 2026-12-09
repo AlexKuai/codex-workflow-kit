@@ -7,4 +7,4 @@ description: Codex 工作流 Kit 的 $kit-review-plan 入口。由独立 Codex C
 
 按[调用协议](../kit/references/protocol.md)使用紧凑回执。
 
-按[独立 CLI](../kit/references/child.md)运行 `review-plan`，用 `focus` 传可选关注点。报告只读评审的结论、阻塞项和待处理问题。
+按[独立 CLI](../kit/references/child.md)运行 `review-plan`，用 `focus` 传用户原话。按用户意图传 `reviewScope:"full"`（完整评审，可加重点）或 `"partial"`（明确只查子集）。局部报告在 `unreviewed` 列出未审范围，完整实施前重审。报告只读评审的结论、阻塞项和待处理问题。

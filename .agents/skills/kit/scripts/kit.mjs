@@ -72,6 +72,12 @@ async function doctor() {
       issues.push(name);
   }
   const report = { node: process.version, packageVersion: manifest.version, packageIssues: issues, root };
+  if (Object.hasOwn(manifest.files, 'kit/scripts/package-files.mjs') &&
+      !issues.includes('kit/scripts/package-files.mjs') && !issues.includes('kit/scripts/commands.mjs')) {
+    const { installedFiles } = await import('./package-files.mjs');
+    report.packageExtras = Object.keys(installedFiles(root))
+      .filter(name => name !== 'kit/manifest.json' && !Object.hasOwn(manifest.files, name)).sort();
+  }
   const git = spawnSync('git', ['-C', root, 'rev-parse', '--is-inside-work-tree'], {
     encoding: 'utf8',
     windowsHide: true,
@@ -175,14 +181,29 @@ function resultReport(report) {
   return report;
 }
 
-async function withRunEvents(start) {
+async function withRunEvents(start, readCurrentRun) {
   const controller = new AbortController();
+  let monitor;
+  function notify(event) {
+    process.stderr.write(JSON.stringify(event) + '\n');
+    if (event.event !== 'started') return;
+    clearInterval(monitor);
+    monitor = setInterval(() => {
+      try {
+        const run = readCurrentRun();
+        if (run?.id === event.runId && run.cancelRequestedAt) controller.abort(Error('用户取消了本次运行'));
+      } catch (error) {
+        controller.abort(error);
+      }
+    }, 500).unref();
+  }
   const stop = () => controller.abort(Error('收到中断信号'));
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
   try {
-    return await start({ signal: controller.signal, notify: event => process.stderr.write(JSON.stringify(event) + '\n') });
+    return await start({ signal: controller.signal, notify });
   } finally {
+    clearInterval(monitor);
     process.removeListener('SIGINT', stop);
     process.removeListener('SIGTERM', stop);
   }
@@ -264,6 +285,8 @@ async function main(action, args, views) {
       taskDir: store.taskDir(root, id),
       planVersion: state.plan?.version ?? null,
       planArtifact: state.plan?.artifact,
+      stageModels: { plan: state.plan?.stageModel ?? null, planReview: state.planReview?.stageModel ?? null,
+        delivery: state.delivery?.stageModel ?? null, resultReview: state.resultReview?.stageModel ?? null },
       contract: state.plan?.contract ?? null,
       reviewCarry: state.plan ? { carried: state.plan.reviewCarriedOver === true, reason: state.plan.reviewCarryReason ?? null,
         source: state.plan.reviewSource ?? null } : null,
@@ -320,6 +343,14 @@ async function main(action, args, views) {
     return { commands, task, next: task.nextCommand };
   }
   if (action === 'poll') return runner.pollRun(root, id, { runId: p.runId });
+  if (action === 'cancel-run') return update(s => {
+    const run = s.run;
+    if (!p.runId || run?.id !== p.runId || !runner.runIsLive(run)) fail('需要当前活动的运行 ID。');
+    if (!store.sessionId() || (run.answerHostSessionId ?? run.hostThreadId) !== store.sessionId()) fail('请先用 resume 接管本次运行。');
+    run.cancelRequestedAt ??= new Date().toISOString();
+    return { runId: run.id, cancelRequestedAt: run.cancelRequestedAt };
+  });
+  if (action === 'recap') return runner.recapRun(root, id, p);
   if (action === 'resume' && p.rebuildThread && (!p.runId || state.run?.action !== 'review-plan')) {
     fail('重建评审线程需要当前中断的评审运行 ID');
   }
@@ -329,7 +360,7 @@ async function main(action, args, views) {
     if (!runner.runIsLive(run)) {
       const recovery = await withRunEvents(deps => run.action === 'review-plan'
         ? runner.recoverReview(root, id, { ...deps, runId, rebuildThread: p.rebuildThread === true })
-        : runner.resumeWrite(root, id, { ...deps, runId }));
+        : runner.resumeWrite(root, id, { ...deps, runId }), () => store.readTask(root, id).run);
       state = store.readTask(root, id);
       return { ...await summary(), recovery };
     }
@@ -398,6 +429,7 @@ async function main(action, args, views) {
       return (s.model = { model: p.model, effort: p.effort, hostThreadId: store.sessionId(), source: p.source });
     });
   }
+  if (action === 'plan-cancel') return store.cancelPlanDraft(root, id, p);
   if (action === 'checkpoint-plan') return store.checkpointPlan(root, id, p);
   if (action === 'review-notes') return store.checkpointReviewNotes(root, id, p);
   if (action === 'revise-plan') return { ...store.beginRevision(root, id, p.focus ?? ''), projectChecks: projectChecksView(root) };
@@ -413,7 +445,7 @@ async function main(action, args, views) {
     return { ...store.beginReview(root, id, 'result', { draft: true, refresh: true, returnDraft: true }), projectChecks: projectChecksView(root) };
   }
   if (['implement', 'fix', 'review-plan'].includes(action)) {
-    return withRunEvents(deps => runner.execute(root, id, action, p, deps));
+    return withRunEvents(deps => runner.execute(root, id, action, p, deps), () => store.readTask(root, id).run);
   }
   fail('未知操作 ' + action);
 }
