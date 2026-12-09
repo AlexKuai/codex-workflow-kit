@@ -84,15 +84,14 @@ try {
     const baseline = phase(ok(run(side, 'status')));
     for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
       const result = run(side, 'status', {}, { op: 'read', code, ms: 400 });
-      if (result.exit === 0) assert.equal(phase(result.output), baseline);
-      else assert.ok(result.error.includes(code), result.error);
+      assert.equal(phase(ok(result)), baseline);
       const recovered = phase(ok(run(side, 'status')));
       assert.equal(recovered, baseline);
       console.log(JSON.stringify({ side, action: 'status', op: 'read', code, ms: 400, exit: result.exit, hits: result.hits, recovered }));
     }
     const request = side === 'reference' ? { text: supplement } : { focus: supplement };
     const result = run(side, 'plan', request, { op: 'replace', code: 'EPERM', ms: 2600 });
-    if (result.exit !== 0) assert.ok(result.error.includes('EPERM'), result.error);
+    ok(result);
     const after = ok(run(side, 'status'));
     console.log(JSON.stringify({ side, action: 'plan', op: 'replace', ms: 2600, exit: result.exit, hits: result.hits, after: phase(after) }));
   }
@@ -105,13 +104,16 @@ try {
   const { checkKit } = await import(pathToFileURL(path.join(ref.root, '.claude/scripts/kit-manifest.mjs')));
   const checked = checkKit(path.join(ref.root, '.claude'));
   const doctor = run('codex', 'doctor').output;
+  assert.ok(checked.extra.some(file => file.endsWith('/' + name)));
+  assert.deepEqual(doctor.packageIssues, []);
+  assert.deepEqual(doctor.packageExtras, ['kit/references/' + name]);
   console.log(JSON.stringify({ op: 'extra-owned-file', reference: { ok: checked.ok, extra: checked.extra },
     codex: { packageIssues: doctor.packageIssues, namedInReport: JSON.stringify(doctor).includes(name) } }));
 
   const { captureSnapshot } = await import(pathToFileURL(path.join(ref.root, '.claude/scripts/file-snapshot.mjs')));
   const { snapshot } = await import(pathToFileURL(path.join(skills, 'kit/scripts/snapshot.mjs')));
   for (const [side, capture] of [['reference', captureSnapshot], ['codex', snapshot]]) {
-    const dir = fs.mkdtempSync(path.join(ref.parent, 'snapshot-'));
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(ref.parent, 'snapshot-')));
     const seed = path.join(dir, 'guide.md');
     fs.writeFileSync(seed, 'baseline');
     const originalOpen = fs.openSync;
@@ -134,6 +136,7 @@ try {
     catch (cause) { error = cause.message; }
     finally { fs.openSync = originalOpen; fs.readSync = originalRead; }
     assert.ok(injected);
+    assert.ok(first?.entries.some(entry => entry.path === 'example.md'), error);
     assert.ok(capture(dir).entries.some(entry => entry.path === 'example.md'));
     console.log(JSON.stringify({ side, op: 'snapshot-one-addition', firstIncluded: first?.entries.some(entry => entry.path === 'example.md') ?? null, error }));
   }
@@ -154,6 +157,7 @@ process.stdout.write = (chunk, ...args) => {
       console.log(JSON.stringify({ method: 'serverRequest/resolved', params: { threadId, requestId: message.id } }));
       console.log(JSON.stringify({ method: 'item/started', params: { threadId, turnId, item: { type: 'commandExecution' } } }));
       setTimeout(() => {
+        console.log(JSON.stringify({ method: 'item/completed', params: { threadId, turnId, item: { type: 'agentMessage', phase: 'final_answer', text: '{"ok":true}' } } }));
         console.log(JSON.stringify({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } }));
       }, 500).unref();
     }, 100);
@@ -177,6 +181,8 @@ await import(${JSON.stringify(fixture)});
   }).then(() => 'completed', error => error.message);
   const captured = fs.readFileSync(wire, 'utf8').trim().split('\n').map(JSON.parse);
   const reply = captured.find(item => item.id === 'ask' && item.result?.answers);
+  assert.equal(result, 'completed');
+  assert.equal(reply, undefined, 'a withdrawn question received a late answer');
   console.log(JSON.stringify({ side: 'codex', op: 'withdraw-question', result,
     lateReply: reply?.result ?? null }));
 

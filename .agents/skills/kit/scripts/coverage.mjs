@@ -224,6 +224,13 @@ export function coverageMarkdown(markdown, status, coverage, findings) {
       lines.push('    ' + [defect.id, JSON.stringify(defect.description), JSON.stringify(defect.evidence)].join('  '));
     }
   }
+  const approved = findings.filter(f => f.kind === 'suggestion' && f.approval);
+  if (approved.length) {
+    lines.push('', '## 用户批准的范围内建议', '');
+    for (const { id, approval } of approved) {
+      lines.push('    ' + [id, approval.deliverableId, JSON.stringify(approval.userRequest), JSON.stringify(approval.scopeEvidence)].join('  '));
+    }
+  }
   if (coverage.files.length) {
     lines.push('', '## 逐文件评审记录', '');
     for (const file of coverage.files) {

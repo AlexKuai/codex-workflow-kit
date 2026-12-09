@@ -130,7 +130,8 @@ test('review reconnect distinguishes busy, unavailable and confirmed missing, th
 
 test('an unsent review resumes its dedicated thread and a busy race leaves the same thread recoverable', async t => {
   const { root, id } = task(t);
-  await assert.rejects(execute(root, id, 'review-plan', {}, { inspect, transport: async o => {
+  const focus = 'Only inspect the contract';
+  await assert.rejects(execute(root, id, 'review-plan', { focus, reviewScope: 'partial' }, { inspect, transport: async o => {
     await o.onThread('reviewer', settings);
     throw Error('before dispatch');
   } }), /before dispatch/);
@@ -144,9 +145,13 @@ test('an unsent review resumes its dedicated thread and a busy race leaves the s
   assert.equal(again.dispatch, 'unsent');
   const done = await recoverReview(root, id, { runId: again.id, inspect, readTurn, transport: async o => {
     assert.equal(o.threadId, 'reviewer');
-    return reply;
+    assert.ok(o.prompt.includes(focus));
+    assert.ok(o.schema.properties.unreviewed);
+    return { ...reply, text: JSON.stringify({ ...review, unreviewed: ['Acceptance tests'] }) };
   } });
-  assert.equal(done.review.status, 'passed');
+  assert.equal(done.review.status, 'incomplete');
+  assert.equal(done.review.reviewScope, 'partial');
+  assert.deepEqual(done.review.unreviewed, ['Acceptance tests']);
 });
 
 test('completed review is recovered from the exact turn without launching another CLI', async t => {

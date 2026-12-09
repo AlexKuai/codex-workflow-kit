@@ -5,9 +5,10 @@
 ```sh
 node validation/stress.mjs
 node validation/stress.mjs writer-race 5
+node validation/stress.mjs "validation/store.test.mjs::session bindings;validation/lock-wait.test.mjs::" 2
 ```
 
-第一个命令依次运行全部用例，每例 20 次。第二个命令仅运行写入竞争，共 5 次。第一个参数可取 `all` 或下表的用例名，第二个参数须为正整数。
+第一个命令依次运行全部预置用例，每例 20 次。第二个命令仅运行写入竞争，共 5 次。第三个命令自选两组测试，空模式运行该文件的全部测试。第一个参数可取 `all`、预置用例名或以分号分隔的测试文件与正则模式；第二个参数须为正整数。推送到 `stress/**` 分支会在三种系统上运行所有预置用例。
 
 | 用例 | 每轮核对的结果 |
 | --- | --- |

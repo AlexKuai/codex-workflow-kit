@@ -1,3 +1,22 @@
+import { spawnSync } from 'node:child_process';
+import { join } from 'node:path';
+
+// POSIX children in their own process group can be stopped with their descendants.
+// Windows uses the OS process tree while the original CLI is still alive.
+export const childGroup = { detached: process.platform !== 'win32' };
+
+function forceStop(child, tree) {
+  if (tree && process.platform === 'win32') {
+    const taskkill = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe');
+    const result = spawnSync(taskkill, ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: 3000 });
+    if (result.status === 0) return;
+  } else if (tree) {
+    try { process.kill(-child.pid, 'SIGKILL'); return; }
+    catch (error) { if (error.code !== 'ESRCH') throw error; }
+  }
+  child.kill('SIGKILL');
+}
+
 // A Codex process can exit while a dev server or MCP process still holds its pipes.
 // Let buffered records arrive first. Only dispose our handles once the drain expires.
 export function watchChild(child, { onDiagnostic } = {}) {
@@ -42,12 +61,13 @@ export function watchChild(child, { onDiagnostic } = {}) {
   });
   child.once('close', (code, signal) => finish({ code, signal }));
 
-  async function close() {
+  async function close(tree = false) {
     if (!settled && !exit && !terminate) {
       if (child.stdin?.writable) child.stdin.end();
       terminate = setTimeout(() => {
         if (child.exitCode !== null || child.signalCode !== null) return;
-        child.kill('SIGKILL');
+        try { forceStop(child, tree); }
+        catch (error) { releasePipes(); child.unref(); finish({ error }); return; }
         abandon = setTimeout(() => {
           releasePipes();
           child.unref();

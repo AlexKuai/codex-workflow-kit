@@ -1,5 +1,7 @@
 # 参考包已发布行为核对
 
+以下为修复前基线。复现原结果请使用[审计提交的两个探针](https://github.com/AlexKuai/codex-workflow-kit/tree/2fe0446/validation)。当前工作树的同名探针已改为验证修复后的行为，逐项结果见[修复与复测记录](PARITY-RETEST.md)。
+
 **结论（2026-12-09）：Codex Kit 已覆盖日常工作流，尚未完整对齐参考包。** 从新建、规划、计划评审、修订、实现到成果评审和修复，正常路径已有对应入口。实际差异集中在用户改变决定、评审只覆盖一部分、写入中断和交付证据不足时。最直接的复现是：同一项范围内的小改动，用户明确批准并给出 R1 后，参考包完成修复，Codex Kit 拒绝这个编号。[阶段探针及观察](audit-stages.md)
 
 本轮以两个仓库已发布的主线为准，先保留修复前证据。参考包基线为 `69f4470`，Codex 基线为 `d9e14d7`（PR #10 合并后）。会话中的建议只用于找到实际交付的入口、代码和断言。未执行的提案不在对齐范围内。[参考基线](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/tree/69f4470cb0ee1d2e10f23dd9a133187524ab1c7e) · [Codex 基线](https://github.com/AlexKuai/codex-workflow-kit/tree/d9e14d7d29d130ec27eb5f7e70967181f214014f)

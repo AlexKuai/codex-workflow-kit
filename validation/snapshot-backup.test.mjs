@@ -9,12 +9,47 @@ import { createTask, readTask, savePlan, snapshot, statusGates, taskDir } from '
 import { execute, reconcile } from '../.agents/skills/kit/scripts/runner.mjs';
 
 function workspace(t) {
-  const root = fs.mkdtempSync(path.join(tmpdir(), 'kit-backup-'));
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(tmpdir(), 'kit-backup-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const id = createTask(root, 'Edit a note', 'backup-tests');
   const dir = taskDir(root, id);
   return { root, id, dir, folder: path.join(dir, 'objects'), write: (name, bytes) => fs.writeFileSync(path.join(root, name), bytes) };
 }
+
+test('a stable second scan backs up only files and bytes from the successful attempt', t => {
+  const { root, id, folder, write } = workspace(t);
+  write('a.txt', 'old');
+  write('seed.txt', 'seed');
+  const open = fs.openSync;
+  let scans = 0;
+  t.mock.method(fs, 'openSync', function (file, ...args) {
+    if (file === path.join(root, 'seed.txt') && ++scans === 1) {
+      fs.unlinkSync(path.join(root, 'a.txt'));
+      write('example.txt', 'example');
+    }
+    return open.call(this, file, ...args);
+  });
+  const saved = prepareTaskSnapshot(root, id).publish();
+  assert.equal(scans, 2);
+  assert.deepEqual(saved.backup.files.map(entry => entry.path), ['example.txt', 'seed.txt']);
+  assert.equal(saved.backup.newBytes, 11);
+  assert.equal(fs.readdirSync(folder).length, 2);
+  assert.equal(saved.hash, snapshot(root).hash);
+});
+
+test('a workspace changing on both attempts leaves no published backups', t => {
+  const { root, id, folder, write } = workspace(t);
+  write('seed.txt', 'stable');
+  const open = fs.openSync;
+  let scans = 0;
+  t.mock.method(fs, 'openSync', function (file, ...args) {
+    if (file === path.join(root, 'seed.txt')) write('new-' + (++scans), 'created');
+    return open.call(this, file, ...args);
+  });
+  assert.throws(() => prepareTaskSnapshot(root, id), /changed during snapshot/);
+  assert.equal(scans, 2);
+  assert.equal(fs.existsSync(folder), false);
+});
 
 test('pure snapshots, status and abandoned preflight create no objects; publication deduplicates by content', t => {
   const { root, id, folder, write } = workspace(t);

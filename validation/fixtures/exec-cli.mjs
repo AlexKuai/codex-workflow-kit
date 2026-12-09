@@ -19,9 +19,20 @@ if (args.includes('--version')) {
     : time.slice(0, 8) + '-' + time.slice(8) + '-7abc-8def-' + randomUUID().slice(-12);
   const send = event => console.log(JSON.stringify(event));
   send({ type: 'thread.started', thread_id: threadId });
-  send({ type: 'turn.started' });
-  send({ type: 'item.completed', item: { type: 'command_execution', exit_code: 0 } });
-  if (mode === 'error') { send({ type: 'turn.failed' }); process.exit(1); }
+  if (mode === 'premature-failure') send({ type: 'turn.failed', error: { message: 'early' } });
+  send({ type: 'turn.started', turn_id: 'turn' });
+  const item = { type: 'command_execution', id: 'cmd', command: 'npm test', status: 'failed', exit_code: 2,
+    duration_ms: 11, aggregated_output: 'private output' };
+  send({ type: 'item.started', item });
+  send({ type: 'item.completed', thread_id: 'foreign', item });
+  send({ type: 'item.completed', turn_id: 'foreign', item });
+  send({ type: 'item.completed', item });
+  send({ type: 'item.completed', item: { id: 's1', type: 'web_search', query: 'private query' } });
+  if (['error', 'foreign-failure', 'malformed-failure'].includes(mode)) {
+    send({ type: 'turn.failed', ...(mode === 'foreign-failure' && { thread_id: 'foreign' }),
+      ...(mode !== 'malformed-failure' && { error: { message: 'native failure' } }) });
+    process.exit(1);
+  }
   if (mode === 'bad-jsonl') console.log('{');
   send({ type: 'item.completed', item: { type: 'agent_message', text: 'intermediate message' } });
   if (mode !== 'no-receipt') fs.writeFileSync(flag('--output-last-message'), '{"answer":"final"}');

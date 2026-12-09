@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createTask, readTask, recoverStateLock, taskDir, updateTask } from '../.agents/skills/kit/scripts/store.mjs';
@@ -12,6 +13,49 @@ function workspace(t) {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   return { root, id: createTask(root, 'Exercise the state lock', 'lock-host') };
 }
+
+test('the next edit retires a dead short lock and reads the last committed revision', t => {
+  const { root, id } = workspace(t);
+  const moduleUrl = new URL('../.agents/skills/kit/scripts/store.mjs', import.meta.url).href;
+  const script = `import { updateTask } from ${JSON.stringify(moduleUrl)};
+    updateTask(process.argv[1], process.argv[2], state => { state.title = 'lost'; process.exit(72); });`;
+  assert.equal(spawnSync(process.execPath, ['--input-type=module', '-e', script, root, id]).status, 72);
+  updateTask(root, id, state => { assert.equal(state.revision, 0); state.title = 'resumed'; });
+  assert.equal(readTask(root, id).title, 'resumed');
+  assert.equal(readTask(root, id).revision, 1);
+  assert.equal(readdirSync(taskDir(root, id)).filter(name => name.startsWith('retired-')).length, 1);
+});
+
+test('a changed owner record cannot be retired using an earlier process check', t => {
+  const { root, id } = workspace(t);
+  const dir = taskDir(root, id), slot = join(dir, 'state.lock');
+  mkdirSync(slot);
+  const owner = { taskId: id, token: randomUUID(), host: hostname(), pid: process.pid + 1 };
+  writeFileSync(join(slot, 'owner.json'), JSON.stringify(owner));
+  t.mock.method(process, 'kill', () => {
+    writeFileSync(join(slot, 'owner.json'), JSON.stringify({ ...owner, pid: process.pid }));
+    throw Object.assign(Error('exited'), { code: 'ESRCH' });
+  });
+  assert.equal(recoverStateLock(root, id).recovered, false);
+  assert.equal(existsSync(join(dir, 'retired-' + owner.token)), false);
+});
+
+test('retiring another task’s abandoned transition lock preserves its recorded writing run', t => {
+  const { root, id } = workspace(t);
+  const next = createTask(root, 'Another edit', 'other-host');
+  updateTask(root, id, state => { state.run = { id: randomUUID(), action: 'implement' }; });
+  const dir = join(root, '.codex-workflow'), slot = join(dir, 'state.lock');
+  mkdirSync(slot);
+  const exited = spawnSync(process.execPath, ['-e', '']);
+  assert.equal(exited.status, 0);
+  const owner = { token: randomUUID(), taskId: id, pid: exited.pid, host: hostname() };
+  writeFileSync(join(slot, 'owner.json'), JSON.stringify(owner));
+  assert.throws(() => updateTask(root, next, state => { state.run = { id: randomUUID(), action: 'fix' }; }),
+    /Workspace has a writing run/);
+  assert.equal(existsSync(join(dir, 'retired-' + owner.token)), true);
+  assert.equal(readTask(root, next).run, null);
+  assert.equal(readTask(root, id).run.action, 'implement');
+});
 
 test('a waiting editor observes the preceding process commit and acquires its released lock', async t => {
   const { root, id } = workspace(t);

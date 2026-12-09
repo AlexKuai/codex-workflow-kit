@@ -3,7 +3,8 @@ import { accessSync, constants, existsSync, realpathSync, statSync } from 'node:
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 
-import { watchChild } from './child-lifecycle.mjs';
+import { commandObservation } from './command-evidence.mjs';
+import { childGroup, watchChild } from './child-lifecycle.mjs';
 
 const clientName = 'codex-workflow-kit';
 const isWindows = process.platform === 'win32';
@@ -45,11 +46,12 @@ class AppServer {
   constructor({ cwd, command = nativeCommand(), onDiagnostic }) {
     this.nextId = 1;
     this.pending = new Map();
+    this.questions = new Map();
     this.lifetime = new AbortController();
     this.stopped = new Promise(resolve => { this.resolveStop = resolve; });
     this.child = spawn(command[0], [...command.slice(1), 'app-server'], {
       cwd, env: { ...process.env, CODEX_KIT_CHILD: '1' }, stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true, shell: false,
+      windowsHide: true, shell: false, ...childGroup,
     });
     this.child.stderr.resume(); // Diagnostics may contain account or local configuration details.
     // A failed write to a closing server can precede its final stdout records.
@@ -98,13 +100,34 @@ class AppServer {
   dispatch(message) {
     const { id, method, params = {} } = message;
     if (method && id !== undefined) {
+      const question = method === 'item/tool/requestUserInput' ? new AbortController() : null;
+      if (question) {
+        if (this.questions.has(id)) throw Error('Duplicate active question request ID.');
+        this.questions.set(id, { params, question });
+      }
+      const signal = question ? AbortSignal.any([this.lifetime.signal, question.signal]) : this.lifetime.signal;
+      const settle = () => {
+        if (signal.aborted) return false;
+        if (question) this.questions.delete(id);
+        return true;
+      };
       Promise.resolve().then(() => {
+        signal.throwIfAborted();
         if (!this.onRequest) throw new Error('Blocked unexpected app-server request: ' + method);
-        return this.onRequest(method, params, id);
-      }).then(result => this.send({ id, result }), error => {
+        return this.onRequest(method, params, id, signal);
+      }).then(result => { if (settle()) this.send({ id, result }); }, error => {
+        if (!settle()) return;
         this.send({ id, error: { code: -32000, message: asError(error).message } });
         this.stop(error);
       });
+    } else if (method === 'serverRequest/resolved') {
+      const entry = this.questions.get(params.requestId);
+      if (entry && params.threadId === entry.params.threadId &&
+          (params.turnId == null || params.turnId === entry.params.turnId)) {
+        this.questions.delete(params.requestId);
+        entry.question.abort();
+        this.onWithdraw?.(entry.params, params.requestId);
+      }
     } else if (method) {
       this.onEvent?.(method, params);
     } else if (this.pending.has(id)) {
@@ -146,7 +169,7 @@ class AppServer {
 
   async close() {
     this.lifetime.abort();
-    const { error } = await this.process.close();
+    const { error } = await this.process.close(Boolean(this.failure));
     this.lines.close();
     if (error) throw error;
   }
@@ -314,7 +337,10 @@ export async function readChildTurn(options) {
       throw new Error('Child thread history does not match the interrupted run.');
     }
     const text = turn.items?.filter(item => item.type === 'agentMessage' && item.phase !== 'commentary').at(-1)?.text;
-    return { turnId: turn.id, status: turn.status, text };
+    const observations = (turn.items ?? []).map(commandObservation).filter(item => item?.id &&
+      (item.type === 'search' ? turn.status === 'completed' :
+        item.exitCode !== null || ['completed', 'failed', 'declined'].includes(item.status)));
+    return { turnId: turn.id, status: turn.status, text, ...(observations.length ? { observations } : {}) };
   });
 }
 
@@ -343,6 +369,10 @@ export async function runCodex(options) {
         return;
       }
       if (id !== server.turn.turnId) return;
+      if (method === 'item/completed' && options.onObservation) {
+        const item = commandObservation(p.item);
+        if (item) options.onObservation(item);
+      }
       if (method === 'item/completed' && p.item?.type === 'agentMessage' && p.item.phase !== 'commentary') text = p.item.text;
       if (method === 'item/started') {
         if (p.item?.type === 'commandExecution') progress('command', 'Codex 正在执行命令。');
@@ -364,14 +394,20 @@ export async function runCodex(options) {
       }
     }
     server.onEvent = event;
-    server.onRequest = async (method, p, requestId) => {
+    const interactionId = (p, requestId) => JSON.stringify([p.turnId, p.itemId ?? null, requestId]);
+    server.onWithdraw = (p, requestId) => {
+      if (p.threadId === threadId && server.turn && p.turnId === server.turn.turnId) {
+        options.onQuestionsWithdrawn?.(interactionId(p, requestId));
+      }
+    };
+    server.onRequest = async (method, p, requestId, signal) => {
       if (method === 'item/tool/requestUserInput' && p.threadId === threadId && options.onQuestions) {
         if (!server.turn) await Promise.race([acknowledged, server.stopped]);
-        server.lifetime.signal.throwIfAborted();
+        signal.throwIfAborted();
         if (server.turn.turnId !== p.turnId) throw Error('Question belongs to another turn');
         progress('question', '正在等待用户回答 Codex 的问题。');
-        const interaction = JSON.stringify([p.turnId ?? null, p.itemId ?? requestId]);
-        const answers = await options.onQuestions(p.questions, server.lifetime.signal, interaction);
+        const answers = await options.onQuestions(p.questions, signal, interactionId(p, requestId));
+        signal.throwIfAborted();
         for (const q of p.questions) {
           if (!Array.isArray(answers?.[q.id]?.answers) || !answers[q.id].answers.length || !answers[q.id].answers.every(v => typeof v === 'string' && v.trim())) {
             throw new Error('Blocked: missing user answer for ' + q.id);

@@ -49,6 +49,15 @@ for await (const line of createInterface({ input: process.stdin })) {
         send({ id, error: { message: 'no rollout found for thread id ' + target } });
         break;
       }
+      if (scenario === 'history-evidence') {
+        reply({ thread: { id: params.threadId, cwd: process.cwd(), originator: 'codex-workflow-kit',
+          turns: [{ id: turnId, status: 'completed', items: [
+            { id: 'c1', type: 'commandExecution', command: 'npm test', exitCode: 3, status: 'failed', durationMs: 15 },
+            { id: 's1', type: 'webSearch', query: 'private query' },
+            { id: 'pending', type: 'commandExecution', command: 'unfinished', status: 'inProgress' },
+          ] }] } });
+        break;
+      }
       if (scenario.startsWith('multi-turn')) {
         reply({ thread: { id: params.threadId, cwd: process.cwd(), originator: 'codex-workflow-kit',
           turns: [{ id: 'old', status: 'failed', items: [] }, { id: turnId, status: scenario === 'multi-turn-busy' ? 'inProgress' : 'completed', items: [] }] } });
@@ -85,11 +94,43 @@ for await (const line of createInterface({ input: process.stdin })) {
         notify('turn/completed', { turn: { id: turnId, status: 'completed' } });
         break;
       }
+      if (scenario === 'observations') {
+        const item = { id: 'c1', type: 'commandExecution', command: 'npm test', exitCode: 3,
+          status: 'failed', durationMs: 15, aggregatedOutput: 'private output' };
+        notify('item/started', { item });
+        notify('item/completed', { item, threadId: 'other' });
+        notify('item/completed', { item, turnId: 'other' });
+        notify('item/completed', { item });
+        notify('item/completed', { item: { id: 's1', type: 'webSearch', query: 'private query' } });
+        finish();
+        break;
+      }
+      if (scenario === 'withdraw') {
+        const ask = (id, keys) => send({ id, method: 'item/tool/requestUserInput',
+          params: { threadId, turnId, itemId: 'shared', questions: keys.map(id => ({ id, question: 'Choose ' + id })) } });
+        ask(7, ['first', 'second']);
+        ask('7', ['kept']);
+        notify('serverRequest/resolved', { threadId: 'foreign', requestId: '7' });
+        notify('serverRequest/resolved', { turnId: 'foreign', requestId: '7' });
+        setTimeout(() => send({ method: 'serverRequest/resolved', params: { threadId, requestId: 7 } }), 100);
+        break;
+      }
       if (scenario === 'retry') {
         notify('error', { willRetry: true, error: { message: 'sensitive-connection-details' } });
         notify('item/started', { item: { type: 'commandExecution', command: 'sensitive-command' } });
         notify('item/started', { item: { type: 'fileChange' }, turnId: 'foreign' });
         setTimeout(finish, 120);
+        break;
+      }
+      if (scenario === 'cancel-tree') {
+        const script = `const fs = require('node:fs');
+          const timer = setInterval(() => {
+            if (fs.existsSync('release-child')) { fs.writeFileSync('child-survived', 'yes'); clearInterval(timer); }
+          }, 25);
+          setTimeout(() => clearInterval(timer), 15000).unref();
+          fs.writeFileSync('child-ready', 'yes');`;
+        spawn(process.execPath, ['-e', script], { stdio: 'ignore', windowsHide: true }).unref();
+        setInterval(() => {}, 1000);
         break;
       }
       if (scenario === 'cancel-write') {
@@ -121,7 +162,10 @@ for await (const line of createInterface({ input: process.stdin })) {
       else if (scenario !== 'hang') finish();
       break;
     case 'turn/interrupt': reply({}); break;
-    case undefined: if (id === 'ask' || id === 'approve') finish(); break;
+    case undefined:
+      if (id === 'ask' || id === 'approve') finish();
+      if (scenario === 'withdraw' && id === '7') setTimeout(finish, 100);
+      break;
     default: send({ id, error: { code: -32601, message: 'unknown method ' + method } });
   }
 }

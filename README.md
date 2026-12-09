@@ -80,9 +80,13 @@ $kit-review-result 复测上一轮的键盘导航问题
 
 ## 成果评审如何接续
 
+计划评审时，`$kit-review-plan 重点检查接口` 仍会评审整份计划；`$kit-review-plan 只审接口` 会列出未审范围，需补完整评审才能凭评审通过实施。草稿尚未发布时，可以在当前会话要求取消本轮草稿，回到原计划。
+
 `$kit-review-result [关注点或验证要求]` 列出本轮交付的改动文件，并带上同一计划下仍待审的文件。可以先查用户关心的模块，再逐个审阅源码、配置和测试。假如 37 个文件中只完整读了 5 个，报告会记为 `incomplete`，并列出其余 32 个。下次用同一命令接续；已经核实的缺陷可以先用 `$kit-fix` 修复。网页交互另用 Playwright MCP 验证。
 
 `$kit-status` 显示最近一次文件审阅的数量和待审数。旧报告保留原文，复审时会生成逐文件清单。非 Git 项目也可比较快照；删除文件的旧正文需要从已有历史或备份取得。
+
+成果通过后，如果你明确批准范围内的小调整，评审会保留你的原话、对应交付项和编号。输入 `$kit-fix R1` 只执行该编号；不带参数时仍只修已确认缺陷。交付记录同时保留子 CLI 实际执行的命令、退出码及搜索次数，供主会话复核。
 
 代码计划在“设计要点”中记录十三项工程维度。计划评审核对真实调用方，实现和修复说明实际偏差，成果评审再用代码和测试核实。纯文档任务按文档目标验收。混合交付还需核对说明、示例、配置和页面行为是否一致。PDF、Word 和图片分别记录已读范围和实际查看的页、图或帧。[工程维度](.agents/skills/kit/references/engineering.md) · [交付物取证示例](.agents/skills/kit/references/deliverables.md)
 
@@ -135,6 +139,6 @@ codex resume <Codex主会话ID> --approve-for-me --enable default_mode_request_u
 
 新版实测覆盖原生会话恢复、命令补全、独立 CLI 同强度执行和网页修复复测。[终端实测](validation/V2-TERMINAL-SMOKE.md) · [完整流程实测](validation/V2-WORKFLOW-SMOKE.md)
 
-与参考包逐项对照后，仍可复现局部计划评审放行、已批准建议无法修复等差异。审计记录包含公开命令映射、提交及维护会话索引、两端复现步骤和修复验收条件。[已发布行为核对报告](validation/PUBLISHED-PARITY-AUDIT.md)
+参考包审计列出的 12 项差距已有对应修复和回归。复测记录注明了已在真实浏览器核对的操作、离线替身覆盖的场景，以及仍依赖宿主的权限交互。[修复与复测记录](validation/PARITY-RETEST.md) · [修复前审计](validation/PUBLISHED-PARITY-AUDIT.md)
 
 设计参考 [chatgpt-claude-workflow-kit](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/tree/69f4470cb0ee1d2e10f23dd9a133187524ab1c7e)。交付包附 [MIT 许可证](.agents/skills/kit/LICENSE)。[Codex 技能说明](https://developers.openai.com/codex/skills) · [Codex CLI 参考](https://developers.openai.com/codex/cli/reference)

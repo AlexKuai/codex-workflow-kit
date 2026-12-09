@@ -63,8 +63,9 @@ test('exec probes only current active host settings, never infers a catalog or l
 for (const writing of [false, true]) test('exec applies bounded native options and reads final receipt, writing=' + writing, async t => {
   const f = fixture(t, 'ok');
   f.host('workspace-write');
-  const events = [];
+  const events = [], observations = [];
   const r = await runExec({ ...f.options, writing,
+    onObservation: item => observations.push(item),
     onTurnSending: () => events.push('sending'), onThread: (_, d) => {
       assert.equal(d.model, null);
       assert.equal(d.approvalPolicy, null);
@@ -72,6 +73,10 @@ for (const writing of [false, true]) test('exec applies bounded native options a
     },
     onTurnCompleted: e => events.push(e.status), onTurnAcknowledged: id => events.push(id) });
   assert.deepEqual(events, ['sending', 'thread', 'completed', 'turn']);
+  assert.deepEqual(observations, [
+    { type: 'command', id: 'cmd', command: 'npm test', status: 'failed', exitCode: 2, durationMs: 11 },
+    { type: 'search', id: 's1' },
+  ]);
   assert.equal(r.approvalPolicy, 'never');
   assert.equal(r.model, 'configured-model');
   assert.equal(r.effort, 'high');
@@ -113,12 +118,13 @@ for (const mode of ['no-record', 'foreign', 'changed-model']) test('actual setti
   assert.ok(r.text);
 });
 
-for (const mode of ['no-receipt', 'missing-completion', 'nonzero', 'bad-jsonl', 'host', 'error']) {
+for (const mode of ['no-receipt', 'missing-completion', 'nonzero', 'bad-jsonl', 'host', 'error', 'premature-failure', 'malformed-failure', 'foreign-failure']) {
   test('exec cannot adopt malformed, incomplete or foreign output: ' + mode, async t => {
     const f = fixture(t, mode);
-    let completed = false, sent = 0;
-    await assert.rejects(runExec({ ...f.options, onTurnCompleted: () => { completed = true; }, onTurnSending: () => sent++ }));
-    assert.equal(completed, mode === 'no-receipt');
+    let terminal, sent = 0;
+    await assert.rejects(runExec({ ...f.options, onTurnCompleted: event => { terminal = event; }, onTurnSending: () => sent++ }));
+    assert.deepEqual(terminal, mode === 'no-receipt' ? { status: 'completed' } :
+      mode === 'error' ? { status: 'failed', turnId: 'turn' } : undefined);
     assert.equal(sent, 1);
   });
 }
