@@ -75,6 +75,22 @@ test('export failure preserves answers and can be retried without replaying the 
   assert.ok(readFileSync(history, 'utf8').includes('Support'));
 });
 
+test('numbered replies use the original option order, including on questions saved before upgrade', t => {
+  const { root, id, state } = fixture(t);
+  const [q] = askHost(root, id, request);
+  updateTask(root, id, s => { delete s.questions[0].scope; });
+  const before = state();
+  assert.throws(() => answerQuestions(root, id, { answers: [{ optionNumber: 2 }] }));
+  for (const entry of [{ optionNumber: 0 }, { optionNumber: 3 }, { optionNumber: '2' },
+    { optionNumber: 2, answer: 'Operations' }, { optionNumber: 2, answers: ['Support'] }]) {
+    assert.throws(() => answerQuestions(root, id, { answers: [{ id: q.id, ...entry }] }));
+  }
+  assert.deepEqual(state(), before);
+  assert.equal(questionView(state()).pending[0].id, q.id);
+  answerQuestions(root, id, { answers: [{ id: q.id, optionNumber: 2 }] });
+  assert.equal(state().questions[0].answer, 'Support');
+});
+
 test('refresh closes the old ticket’s partial answers, preserves their history and rejects stale asks', t => {
   const { root, id, state } = fixture(t, false);
   updateTask(root, id, s => { s.delivery = { id: 'delivery', planVersion: 1 }; });

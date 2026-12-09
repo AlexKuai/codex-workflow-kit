@@ -100,5 +100,5 @@ const original = packageText(readme);
 const region = /<!-- kit-commands -->[\s\S]*?<!-- end-kit-commands -->/;
 if (!region.test(original)) throw Error('README missing Kit command table markers');
 generated(readme, original.replace(region, '<!-- kit-commands -->\n' + table + '\n<!-- end-kit-commands -->'));
-generated(join(skills, 'kit', 'manifest.json'), JSON.stringify({ version: '2.10.1', files }, null, 2) + '\n');
+generated(join(skills, 'kit', 'manifest.json'), JSON.stringify({ version: '2.10.2', files }, null, 2) + '\n');
 console.log(commands.length + ' skill entries, ' + Object.keys(files).length + ' package files verified');

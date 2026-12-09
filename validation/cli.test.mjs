@@ -73,10 +73,31 @@ for (const git of [false, true])
     assert.ok(supplemented.draftRevision > task.draft.draftRevision);
     assert.equal(cli('list')[0].title, request.title);
     assert.equal(cli('review-help').commands.length, 2);
-    const [q] = cli('ask', { questions: [{ id: 'language', question: '语言？', options: ['中文', '英文'] }] });
+    const options = ['ICU 时间轴', { label: '医学期刊图版', description: '突出图表注释' }];
+    const [q, layout] = cli('ask', { questions: [
+      { id: 'language', question: '语言？', options: ['中文', '英文'] },
+      { id: 'layout', question: '视觉主线？', options },
+    ] });
     assert.throws(() => cli('save-plan', {}));
     cli('answer', { answers: [{ id: q.id, answer: '中文' }] });
-    assert.equal(cli('resume').draft.phase, 'plan');
+    const waiting = cli('resume', {}, 'one', ['--compact']);
+    assert.equal(waiting.taskId, task.id);
+    assert.equal(waiting.draft.draftId, task.draft.draftId);
+    assert.deepEqual(waiting.pending.map(item => item.id), [layout.id]);
+    assert.deepEqual(waiting.pending[0].options, options);
+    assert.equal(waiting.partialAnswers[0].answer, '中文');
+    assert.throws(() => cli('answer', { answers: [] }));
+    const reopened = cli('resume', {}, 'one', ['--compact']);
+    assert.deepEqual(reopened.pending, waiting.pending);
+    assert.equal(reopened.draft.draftRevision, waiting.draft.draftRevision);
+    const selection = { answers: [{ id: layout.id, optionNumber: 2 }] };
+    cli('answer', selection);
+    cli('answer', selection);
+    const answered = cli('resume');
+    assert.equal(answered.pending.length, 0);
+    const recorded = answered.questions.partialAnswers.find(item => item.id === layout.id);
+    assert.equal(recorded.answer, options[1].label);
+    assert.equal(recorded.history.length, 1);
     const plan = {
       markdown: '生成中文问候',
       contract: {
