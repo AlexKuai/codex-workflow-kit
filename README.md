@@ -113,11 +113,13 @@ codex resume <Codex主会话ID> --approve-for-me --enable default_mode_request_u
 
 运行子阶段前优先核实主会话当前生效的模型与推理强度。例如主会话是 `high`，独立 CLI 也使用 `high`。取不到实际会话设置时，Kit 提供配置候选供你确认一次；`/model` 临时切换后可通过 `$kit-model` 校准。新会话接手时重新核实可用基准。子 CLI 无法应用该组合时会说明原因。第一版的降档记录仅用于查看历史。
 
-项目的 `.codex-workflow/` 保存需求、问答、版本化计划、评审、执行报告及文件内容指纹。快照涵盖未提交、未跟踪和非 Git 文件，跳过项目根的工作流状态以及各级 `.git`、`node_modules`、`.venv`、`__pycache__`、`.playwright-mcp`。原始文件恢复依赖项目自己的备份。按项目约定决定运行数据是否纳入版本管理。
+项目的 `.codex-workflow/` 保存需求、问答、版本化计划、评审、执行报告及文件内容指纹。快照涵盖未提交、未跟踪和非 Git 文件。用 `.codex/kit.json` 中的 `snapshot.excludeDirectories`、`snapshot.excludeFiles` 配置范围；`$kit-status` 和 `$kit-doctor` 可查看生效的规则。实现和修复前后会为合格的小型文本保留可校验的原文，供评审删除和改写时使用。运行目录用本地 `.gitignore` 排除默认 Git 收集。
+
+已有项目升级后可接续原任务。若扫描范围变化，重新评审即可在新范围内建立证据。查看配置示例、原文字节限制和自定义 CLI 路径：[快照、升级与本机配置](.agents/skills/kit/references/snapshots.md)。
 
 ## 验证与来源
 
-[参考工作流的差距与优先级](validation/WORKFLOW-COMPARISON.md) · [逐文件评审实测](validation/REVIEW-COVERAGE-SMOKE.md) · [纯调查交付实测](validation/TASK-CONTRACT-SMOKE.md) · [计划修订与恢复实测](validation/PLAN-REVISION-SMOKE.md) · [工程计划评审实测](validation/ENGINEERING-SMOKE.md) · [混合交付实测](validation/DELIVERABLE-REVIEW-SMOKE.md)
+[参考工作流的差距与优先级](validation/WORKFLOW-COMPARISON.md) · [逐文件评审实测](validation/REVIEW-COVERAGE-SMOKE.md) · [纯调查交付实测](validation/TASK-CONTRACT-SMOKE.md) · [计划修订与恢复实测](validation/PLAN-REVISION-SMOKE.md) · [工程计划评审实测](validation/ENGINEERING-SMOKE.md) · [混合交付实测](validation/DELIVERABLE-REVIEW-SMOKE.md) · [快照原文与升级实测](validation/SNAPSHOT-LIVE-SMOKE.md)
 
 在本仓库运行 `node --test validation/*.test.mjs` 和 `node validation/manifest.mjs`。后者检查技能入口、README 命令表和文件完整性清单；维护者修改命令定义后可执行 `node validation/manifest.mjs --write` 重新生成。现场验收记录见 [validation](validation)。
 

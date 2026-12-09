@@ -9,7 +9,7 @@ description: 项目级 Codex 工作流。用 $kit 查看帮助，或通过 $kit 
 
 ## 开始
 
-从项目根目录调用 `node .agents/skills/kit/scripts/kit.mjs <操作>`。裸 `$kit` 调用 `help`，展示它返回的命令及参数、当前绑定和下一步。每个 `$kit-X` 和 `$kit X` 使用同一个操作，无需递归调用技能。JSON 输入、输出和恢复流程见 [操作协议](references/protocol.md)。使用 `status` 核对当前任务，取原文用 `context`。安装诊断可运行 `doctor`。需要保存状态的阶段应在默认交互模式执行；原生 Plan 模式可查看帮助和状态。
+从项目根目录调用 `node .agents/skills/kit/scripts/kit.mjs <操作>`。裸 `$kit` 调用 `help`，展示它返回的命令及参数、当前绑定和下一步。每个 `$kit-X` 和 `$kit X` 使用同一个操作，无需递归调用技能。JSON 输入、输出和恢复流程见 [操作协议](references/protocol.md)。使用 `status` 核对当前任务，取原文用 `context`。安装诊断可运行 `doctor`。项目排除规则、升级后的评审状态和变更前原文读取见[快照与原文](references/snapshots.md)。需要保存状态的阶段应在默认交互模式执行；原生 Plan 模式可查看帮助和状态。
 
 | 用户输入 | 你的操作 |
 | --- | --- |

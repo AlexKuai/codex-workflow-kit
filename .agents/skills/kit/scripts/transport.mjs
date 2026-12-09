@@ -7,7 +7,18 @@ const clientName = 'codex-workflow-kit';
 const isWindows = process.platform === 'win32';
 const asError = reason => reason instanceof Error ? reason : new Error(String(reason));
 
-function nativeCommand() {
+export function nativeCommand() {
+  const local = process.env.CODEX_KIT_CLI;
+  if (local) {
+    if (!path.isAbsolute(local) || /\.(cmd|bat)$/iu.test(local)) {
+      throw Error('CODEX_KIT_CLI 需要 Codex 可执行文件或 npm JS 入口的绝对路径。');
+    }
+    const entry = realpathSync.native(local);
+    if (!statSync(entry).isFile()) throw Error('CODEX_KIT_CLI 未指向文件：' + local);
+    if (/\.[cm]?js$/iu.test(entry)) return [process.execPath, entry];
+    accessSync(entry, constants.X_OK);
+    return [entry];
+  }
   // Windows npm installations expose a .cmd shim. Run its JS entry point without cmd.exe.
   for (const directory of (process.env.PATH ?? '').split(path.delimiter)) {
     const folder = directory.replace(/^"|"$/g, '');
@@ -25,7 +36,7 @@ function nativeCommand() {
     const npmEntry = path.join(folder, 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
     if (existsSync(npmEntry)) return [process.execPath, npmEntry];
   }
-  throw new Error('Codex CLI executable was not found on PATH.');
+  throw new Error('Codex CLI executable was not found on PATH. Set CODEX_KIT_CLI to its absolute executable or npm JS entry path.');
 }
 
 class AppServer {

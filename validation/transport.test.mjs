@@ -4,11 +4,28 @@ import { mkdtemp, readFile, realpath, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { inspectCodex, readChildTurn, runCodex } from '../.agents/skills/kit/scripts/transport.mjs';
+import { inspectCodex, nativeCommand, readChildTurn, runCodex } from '../.agents/skills/kit/scripts/transport.mjs';
 
 const fixture = fileURLToPath(new URL('./fixtures/transport-server.mjs', import.meta.url));
 process.env.CODEX_THREAD_ID = 'kit-host-for-inspect';
 const schema = { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'], additionalProperties: false };
+
+test('machine-local CLI override resolves native and JS entry points without a shell', async t => {
+  const previous = process.env.CODEX_KIT_CLI;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CODEX_KIT_CLI;
+    else process.env.CODEX_KIT_CLI = previous;
+  });
+  process.env.CODEX_KIT_CLI = process.execPath;
+  const [native] = nativeCommand();
+  assert.ok(path.isAbsolute(native));
+  process.env.CODEX_KIT_CLI = fixture;
+  assert.deepEqual(nativeCommand(), [process.execPath, await realpath(fixture)]);
+  for (const invalid of ['relative/codex', fixture + '.cmd', fixture + '.missing']) {
+    process.env.CODEX_KIT_CLI = invalid;
+    assert.throws(() => nativeCommand());
+  }
+});
 
 async function setup(t, scenario) {
   const cwd = await mkdtemp(path.join(tmpdir(), 'kit-transport-'));

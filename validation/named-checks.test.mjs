@@ -83,9 +83,9 @@ function plan(t) {
   return { root, config, id };
 }
 
-test('invalid config blocks a writing stage before transport and is available to a plan reviewer', async t => {
+test('invalid named checks in a readable configuration block writing and are available to a plan reviewer', async t => {
   const { root, config, id } = plan(t);
-  writeFileSync(config, '{');
+  writeFileSync(config, JSON.stringify({ checks: 'invalid' }));
   await assert.rejects(execute(root, id, 'implement', { skipReview: true }, {
     inspect: () => assert.fail('preflight should precede model inspection') }), /kit\.json/);
   assert.equal(readTask(root, id).run, null);
@@ -94,6 +94,16 @@ test('invalid config blocks a writing stage before transport and is available to
     await options.onThread('child', { model: 'm', effort: 'low' });
     return { model: 'm', effort: 'low', threadId: 'child', text: JSON.stringify({ status: 'blocked', markdown: 'config invalid', findings: [] }) };
   } });
+});
+
+test('a malformed project configuration prevents issuing a snapshot-bound plan review ticket', async t => {
+  const { root, config, id } = plan(t);
+  writeFileSync(config, '{');
+  await assert.rejects(execute(root, id, 'review-plan', {}, {
+    inspect, transport: () => assert.fail('snapshot scope is unknown') }), /kit\.json/);
+  const state = readTask(root, id);
+  assert.equal(state.run, null);
+  assert.ok(!state.reviewTickets.plan);
 });
 
 test('plan review receives the check configuration covered by its ticket after model inspection', async t => {

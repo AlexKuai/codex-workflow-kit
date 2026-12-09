@@ -2,7 +2,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { beginReview, gate, readTask, saveReview, snapshot, taskDir, Unchanged, updateTask } from './store.mjs';
+import { beginReview, gate, readSnapshot, readTask, saveReview, snapshot, taskDir, Unchanged, updateTask } from './store.mjs';
+import { prepareTaskSnapshot } from './snapshot-backup.mjs';
+import { rulesDigest } from './snapshot.mjs';
 import { inspectCodex, readChildTurn, runCodex } from './transport.mjs';
 import { namedCheckStatus, projectChecksView } from './named-checks.mjs';
 import { addQuestions, promptDecisions, submittedAnswers } from './questions.mjs';
@@ -216,19 +218,19 @@ function completeReport(parsed, state) {
 function baseline(root, id, run) {
   if (!/^[0-9a-f-]{36}$/.test(run.id) || run.beforeFile !== run.id + '.before.json')
     throw Error('执行前快照引用无效');
-  const before = JSON.parse(readFileSync(join(taskDir(root, id), run.beforeFile), 'utf8'));
-  const computed = createHash('sha256').update(JSON.stringify(before.entries)).digest('hex');
-  if (computed !== before.hash || (run.beforeHash && before.hash !== run.beforeHash))
-    throw Error('执行前快照内容发生变化');
-  return before;
+  return readSnapshot(root, id, run.beforeFile, run.beforeHash);
 }
 
-function deliveryRecord(root, id, run, contract, parsed, error, before = baseline(root, id, run), after = snapshot(root)) {
+function deliveryRecord(root, id, run, contract, parsed, error, before = baseline(root, id, run), after = prepareTaskSnapshot(root, id).publish()) {
   const afterFile = saveFile(root, id, run.id + '-' + randomUUID() + '.after.json', after);
   const changesDetected = before.hash !== after.hash;
   const contractWarnings = [];
   const investigationDrift = contract?.kind === 'investigate' && changesDetected;
-  if (investigationDrift) {
+  const scopeChanged = rulesDigest(before) !== rulesDigest(after) ||
+    JSON.stringify(before.specificProjectOutputs ?? []) !== JSON.stringify(after.specificProjectOutputs ?? []);
+  if (scopeChanged) {
+    contractWarnings.push('执行前后扫描范围已变化，请结合两份清单核对实际文件改动。');
+  } else if (investigationDrift) {
     contractWarnings.push('只读调查期间检测到项目变化。请逐文件核对来源及影响，并记录核验结论。');
   } else if (contract && contract.kind !== 'investigate' && !changesDetected) {
     contractWarnings.push('修改任务执行前后的项目快照相同。请独立核对交付项是否已满足，并记录无需修改或尚未交付的证据。');
@@ -250,7 +252,7 @@ function deliveryRecord(root, id, run, contract, parsed, error, before = baselin
     outcome: parsed?.outcome ?? 'blocked',
     error: error || null,
     rawFile: run.rawFile ?? null,
-    status: error || investigationDrift ? 'needs-inspection' : 'needs-review',
+    status: error || investigationDrift || scopeChanged ? 'needs-inspection' : 'needs-review',
   };
 }
 
@@ -293,7 +295,8 @@ async function recover(root, id, deps, retry) {
       history.error = error.message;
     }
   }
-  const after = snapshot(root);
+  const prepared = prepareTaskSnapshot(root, id);
+  const after = prepared.workspace;
   const response = savedResponse(root, id, run);
   const evidence = { dispatch: run.dispatch ?? 'unknown', threadStatus: history.status, turnId: history.turnId ?? run.turnId,
     historyError: history.error, savedResponseVerified: response !== null, beforeHash: before.hash, currentHash: after.hash };
@@ -301,7 +304,7 @@ async function recover(root, id, deps, retry) {
     if (retry) {
       const options = { skipReview: run.skipReview, ids: run.ids, focus: run.focus, reviewToken: run.reviewToken,
         approvalMode: run.approvalMode };
-      const delivery = await launchStage(root, id, run.action, options, deps, { run, after, evidence });
+      const delivery = await launchStage(root, id, run.action, options, deps, { run, prepared, evidence });
       return { action: run.action, next: 'review', retry: true, delivery, evidence };
     }
     owned(root, id, run.id, s => archiveRun(s, undefined, evidence));
@@ -329,7 +332,7 @@ async function recover(root, id, deps, retry) {
         } catch (err) { error = err.message; }
       }
     }
-    const delivery = deliveryRecord(root, id, s.run, s.plan.contract, parsed, error, before, after);
+    const delivery = deliveryRecord(root, id, s.run, s.plan.contract, parsed, error, before, prepared.publish());
     if (parsed) delivery.artifact = saveFile(root, id, run.id + '-' + randomUUID() + '.md', parsed.markdown);
     archiveRun(s, delivery, evidence);
     return { action: run.action, delivery, next: 'review', evidence };
@@ -368,8 +371,8 @@ async function launchStage(root, id, action, options, deps, retry) {
   if (action === 'fix' && options.reviewToken !== undefined && options.reviewToken !== initial.resultReview?.token) {
     throw Error('成果审查已更新，请刷新并重新确认本次修复目标。');
   }
-  let captured = retry?.after;
-  const workspaceHash = () => (captured ??= snapshot(root)).hash;
+  let prepared = retry?.prepared;
+  const workspaceHash = () => (prepared ??= prepareTaskSnapshot(root, id)).workspace.hash;
   if (writing) {
     const check = gate(root, id, action, options, retry ? { ...initial, run: null } : initial, workspaceHash);
     if (!check.ok) throw Error(check.reason);
@@ -418,7 +421,7 @@ async function launchStage(root, id, action, options, deps, retry) {
       throw Error('任务已变化，请读取状态后重试');
     const check = writing ? gate(root, id, action, options, s, workspaceHash) : { ok: true };
     if (!check.ok) throw Error(check.reason);
-    const before = captured ?? snapshot(root);
+    const before = prepared?.publish() ?? snapshot(root);
     if ((check.hash ?? ticket?.hash) !== before.hash) throw Error('开始运行前项目内容已变化');
     const beforeFile = saveFile(root, id, runId + '.before.json', before);
     for (const q of s.questions) {

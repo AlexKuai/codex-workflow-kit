@@ -1,31 +1,10 @@
-import { lstatSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { configFile, readProjectConfig } from './project-config.mjs';
 
-const configFile = '.codex/kit.json';
 const nonempty = value => typeof value === 'string' && value.trim().length > 0;
 
 // The host and independent CLI run checks under their own permissions. This module only reads configuration and evidence.
 export function projectChecks(root) {
-  let source;
-  try {
-    const directory = lstatSync(join(root, '.codex'), { throwIfNoEntry: false });
-    if (!directory) return [];
-    const path = join(root, configFile);
-    const file = lstatSync(path, { throwIfNoEntry: false });
-    if (!file) return [];
-    if (!directory.isDirectory()) throw Error('.codex 中的检查配置须在普通目录中，不支持链接。');
-    if (!file.isFile()) throw Error('检查配置必须为项目内的普通文件，不支持链接。');
-    source = readFileSync(path, 'utf8');
-  } catch (error) {
-    throw Error(configFile + ' 无法读取：' + error.message, { cause: error });
-  }
-  let config;
-  try {
-    config = JSON.parse(source.replace(/^\uFEFF/, ''));
-  } catch (error) {
-    throw Error(configFile + ' JSON 无效：' + error.message, { cause: error });
-  }
-  if (!config || typeof config !== 'object' || Array.isArray(config)) throw Error(configFile + ' 须为 JSON 对象。');
+  const config = readProjectConfig(root);
   if (config.checks === undefined) return [];
   if (!Array.isArray(config.checks)) throw Error(configFile + ' 的 checks 须为数组。');
   const names = new Set();
