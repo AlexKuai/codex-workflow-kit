@@ -178,3 +178,81 @@ test('an exited child cancels its outstanding question callback', async t => {
   } }), /exit/i);
   assert.equal(signal?.aborted, true);
 });
+
+test('drains trailing records after exit and distinguishes exit zero from a completed turn', async t => {
+  const { options } = await setup(t, 'late-tail');
+  const result = await runCodex(options);
+  assert.equal(result.text, '{"ok":true}');
+  const quiet = await setup(t, 'quiet-exit');
+  await assert.rejects(runCodex(quiet.options), /exited \(0\)/);
+});
+
+test('releases inherited pipes after a completed turn and leaves the descendant alive', async t => {
+  const { options } = await setup(t, 'held-pipes');
+  const diagnostics = [];
+  const result = await runCodex({ ...options, onDiagnostic: note => diagnostics.push(note.kind) });
+  assert.equal(result.text, '{"ok":true}');
+  assert.deepEqual(diagnostics, ['stdio-open-after-exit']);
+  const descendant = Number(await readFile(path.join(options.cwd, 'descendant.pid'), 'utf8'));
+  assert.doesNotThrow(() => process.kill(descendant, 0));
+});
+
+test('retry and command progress is scoped to this turn and omits command or error contents', async t => {
+  const { options } = await setup(t, 'retry');
+  const progress = [];
+  const timer = globalThis.setTimeout;
+  // Accelerate any implicit stage-wide timer while keeping individual RPC timeouts intact.
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => timer(fn, ms > 60_000 ? 1 : ms, ...args));
+  assert.equal((await runCodex({ ...options, onProgress: p => progress.push(p) })).text, '{"ok":true}');
+  assert.deepEqual(progress.map(p => p.kind), ['retrying', 'command', 'turn-ended']);
+  assert.doesNotMatch(JSON.stringify(progress), /sensitive/);
+});
+
+test('held pipes preserve the original crash and still record the cleanup diagnostic', async t => {
+  const { options } = await setup(t, 'held-pipes-crash');
+  const diagnostics = [];
+  await assert.rejects(runCodex({ ...options, onDiagnostic: note => diagnostics.push(note.kind) }), /exited \(7\)/);
+  assert.deepEqual(diagnostics, ['stdio-open-after-exit']);
+});
+
+test('a completed turn with no final receipt is recorded and rejected', async t => {
+  const { options } = await setup(t, 'no-receipt');
+  const turns = [];
+  await assert.rejects(runCodex({ ...options, onTurnCompleted: turn => turns.push(turn) }), /without a final answer/);
+  assert.deepEqual(turns, [{ turnId: 'kit-turn', status: 'completed' }]);
+});
+
+test('cancellation interrupts a writer, stops an unresponsive child and preserves its partial write', async t => {
+  const { options, messages } = await setup(t, 'cancel-write');
+  const controller = new AbortController();
+  await assert.rejects(runCodex({ ...options, writing: true, signal: controller.signal,
+    onTurnAcknowledged: () => setTimeout(() => controller.abort(), 50),
+  }), /abort/i);
+  assert.ok((await messages()).some(m => m.method === 'turn/interrupt'));
+  const writer = Number(await readFile(path.join(options.cwd, 'partial.txt'), 'utf8'));
+  assert.throws(() => process.kill(writer, 0), { code: 'ESRCH' });
+});
+
+test('only explicit missing-thread errors for the requested child are tagged', async t => {
+  for (const scenario of ['missing-read', 'missing-other', 'missing-resume']) {
+    const { options, messages } = await setup(t, scenario);
+    const request = { ...options, threadId: 'kit-thread' };
+    const run = scenario === 'missing-resume' ? runCodex(request) : readChildTurn(request);
+    await assert.rejects(run, error => {
+      assert.equal(error.code, scenario === 'missing-other' ? undefined : 'THREAD_NOT_FOUND');
+      return true;
+    });
+    assert.ok(!(await messages()).some(m => m.method === 'turn/start'));
+  }
+});
+
+test('review history selects the requested turn, surfaces a busy thread, and keeps single-turn write checks', async t => {
+  const { options } = await setup(t, 'multi-turn');
+  const request = { ...options, threadId: 'kit-thread' };
+  assert.equal((await readChildTurn({ ...request, turnId: 'old', review: true })).status, 'failed');
+  assert.equal((await readChildTurn({ ...request, review: true })).turnId, 'kit-turn');
+  await assert.rejects(readChildTurn(request), /does not match/);
+  const busy = await setup(t, 'multi-turn-busy');
+  assert.deepEqual(await readChildTurn({ ...busy.options, threadId: 'kit-thread', turnId: 'old', review: true }),
+    { turnId: 'kit-turn', status: 'inProgress' });
+});

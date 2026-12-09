@@ -6,6 +6,8 @@ import { beginReview, gate, readSnapshot, readTask, saveReview, snapshot, taskDi
 import { prepareTaskSnapshot } from './snapshot-backup.mjs';
 import { rulesDigest } from './snapshot.mjs';
 import { inspectCodex, readChildTurn, runCodex } from './transport.mjs';
+import { inspectExec, requireExecSettings, runExec } from './exec-transport.mjs';
+import { projectTransport } from './project-config.mjs';
 import { namedCheckStatus, projectChecksView } from './named-checks.mjs';
 import { addQuestions, promptDecisions, submittedAnswers } from './questions.mjs';
 export { addQuestions } from './questions.mjs';
@@ -89,6 +91,9 @@ function promptFor(action, state, options) {
     decisions: promptDecisions(state),
     focus: options.focus || undefined,
     planReview: state.planReview || undefined,
+    ...(options.reviewRunId && { previousReviewQuestions: state.questions
+      .filter(q => q.runId === options.reviewRunId)
+      .map(q => ({ id: q.id, prompt: q.prompt, answer: q.answer, submitted: !!q.submittedAt })) }),
   };
   if (action === 'fix') {
     const { abandonedReview, ...previousDelivery } = state.delivery;
@@ -151,6 +156,18 @@ export function runIsLive(run) {
   return !!run && ['running', 'waiting'].includes(run.status) && alive(run.pid);
 }
 
+export function pollRun(root, id, { runId } = {}) {
+  const state = readTask(root, id);
+  const run = runId && runId !== state.run?.id
+    ? state.runs?.find(r => r.id === runId)
+    : state.run ?? state.runs?.at(-1);
+  if (runId && !run) throw Error('运行 ID 不属于当前任务。');
+  const current = !!run && run.id === state.run?.id;
+  return { taskId: id, runId: run?.id ?? null, run: run ?? null, current,
+    live: current && runIsLive(run),
+    questions: current ? state.questions.filter(q => q.runId === run.id && !q.closed && !q.submittedAt) : [] };
+}
+
 async function ask(root, id, runId, phase, questions, signal, notify, requestId) {
   const { entries, created } = owned(root, id, runId, s => {
     if (!['running', 'waiting'].includes(s.run.status)) throw Error('子运行已结束');
@@ -160,7 +177,7 @@ async function ask(root, id, runId, phase, questions, signal, notify, requestId)
     s.run.status = 'waiting';
     return { entries, created: true };
   });
-  if (created) notify({ event: 'questions', questions: entries });
+  if (created) notify({ event: 'questions', runId, questions: entries });
   for (;;) {
     signal?.throwIfAborted();
     const state = readTask(root, id);
@@ -276,29 +293,97 @@ function savedResponse(root, id, run) {
   return null;
 }
 
+async function readHistory(root, run, deps) {
+  if (!run.threadId || run.transport === 'exec') return { status: 'unavailable' };
+  try {
+    return await (deps.readTurn ?? readChildTurn)({ cwd: root, threadId: run.threadId,
+      turnId: run.turnId, review: run.action === 'review-plan', signal: deps.signal });
+  } catch (error) {
+    deps.signal?.throwIfAborted();
+    return { status: error.code === 'THREAD_NOT_FOUND' ? 'missing' : 'unavailable', error: error.message };
+  }
+}
+
+function finishReview(root, id, run, report, evidence) {
+  return owned(root, id, run.id, s => {
+    (s.runs ??= []).push({ ...s.run, status: 'completed', recovery: evidence });
+    closeRunQuestions(s, run.id);
+    s.run = null;
+    return { action: run.action, next: 'review-plan-completed', review: report, evidence };
+  });
+}
+
+export async function recoverReview(root, id, deps = {}) {
+  const state = readTask(root, id), run = state.run;
+  if (!run || run.action !== 'review-plan' || runIsLive(run) || (deps.runId && deps.runId !== run.id)) {
+    throw Error('仅能接续当前已停止的计划评审。');
+  }
+  if (deps.rebuildThread && (!deps.runId || run.missingThreadId !== run.threadId || !run.threadId)) {
+    throw Error('重建需要已确认丢失的评审线程和对应运行 ID。');
+  }
+  if (run.planReviewToken && run.planReviewToken === state.planReview?.token) {
+    return finishReview(root, id, run, state.planReview, { receipt: 'saved-review' });
+  }
+  const response = savedResponse(root, id, run);
+  const history = await readHistory(root, run, deps);
+  const evidence = { dispatch: run.dispatch ?? 'unknown', threadStatus: history.status,
+    historyError: history.error, turnId: history.turnId ?? run.turnId, savedResponseVerified: response !== null };
+  const inspect = { action: run.action, runId: run.id, next: 'inspect', evidence };
+  if (history.status === 'inProgress') return inspect;
+  // A read-only continuation may have older completed turns on the same thread.
+  // Attribute a history receipt only to the matching turn or a fresh thread.
+  const matches = run.turnId ? history.turnId === run.turnId :
+    !run.resumedThreadId && ['sending', 'acknowledged'].includes(run.dispatch);
+  const receipt = response ?? (matches && history.status === 'completed' ? history.text : null);
+  if (receipt && run.actualModel === run.model && run.actualEffort === run.effort) {
+    try {
+      const parsed = JSON.parse(receipt);
+      validateShape(parsed, reviewSchema);
+      const report = saveReview(root, id, 'plan', state.reviewTickets.plan, parsed, { recoveredRunId: run.id });
+      return finishReview(root, id, run, report, evidence);
+    } catch (error) {
+      evidence.receiptError = error.message;
+    }
+  }
+  if (history.status === 'missing' && !deps.rebuildThread) {
+    owned(root, id, run.id, s => {
+      if (s.run.missingThreadId === run.threadId) return new Unchanged(null);
+      s.run.missingThreadId = run.threadId;
+    });
+    return { ...inspect, next: 'rebuild-review', threadId: run.threadId };
+  }
+  if (deps.rebuildThread && history.status !== 'missing') return inspect;
+  if ((run.turnCompleted || response !== null || (matches && history.status === 'completed')) &&
+      !deps.reconcileOnly && !deps.rebuildThread) return inspect;
+  const stopped = run.turnCompleted || response !== null ||
+    (matches && ['completed', 'failed'].includes(history.status)) || deps.confirmedStopped;
+  if (run.threadId && history.status === 'unavailable' && run.transport !== 'exec') return inspect;
+  if (!stopped && run.dispatch !== 'unsent' && !deps.rebuildThread) return inspect;
+  if (deps.reconcileOnly || (run.transport === 'exec' && run.dispatch !== 'unsent')) {
+    owned(root, id, run.id, s => archiveRun(s, undefined, evidence));
+    return { action: run.action, next: run.action, evidence,
+      resumeReviewRunId: run.transport !== 'exec' && run.threadId ? run.id : null };
+  }
+  const report = await launchStage(root, id, 'review-plan', { focus: run.focus, approvalMode: run.approvalMode },
+    deps, { run, evidence, resumeThread: deps.rebuildThread ? null : run.threadId });
+  return { action: run.action, next: 'review-plan-completed', review: report, evidence };
+}
+
 async function recover(root, id, deps, retry) {
   const state = readTask(root, id),
     run = state.run;
-  if (!run || runIsLive(run)) throw Error('仅能核对已中断且已停止的运行');
+  if (!run || runIsLive(run) || (deps.runId && deps.runId !== run.id)) throw Error('仅能核对当前已中断且已停止的运行');
   if (run.action === 'review-plan') {
-    owned(root, id, run.id, s => archiveRun(s));
-    return { action: run.action, next: run.action, resumeReviewRunId: run.threadId ? run.id : null };
+    return recoverReview(root, id, { ...deps, reconcileOnly: !retry });
   }
   const before = baseline(root, id, run);
-  const unsent = run.dispatch === 'unsent' && !run.turnId && !run.rawFile;
-  let history = { status: 'unavailable' };
-  if (!unsent && run.threadId) {
-    try {
-      history = await (deps.readTurn ?? readChildTurn)({ cwd: root, threadId: run.threadId, turnId: run.turnId, signal: deps.signal });
-    } catch (error) {
-      deps.signal?.throwIfAborted();
-      history.error = error.message;
-    }
-  }
+  const unsent = run.dispatch === 'unsent' && !run.turnId && !run.rawFile && !run.turnCompleted;
+  const history = unsent ? { status: 'unavailable' } : await readHistory(root, run, deps);
   const prepared = prepareTaskSnapshot(root, id);
   const after = prepared.workspace;
   const response = savedResponse(root, id, run);
   const evidence = { dispatch: run.dispatch ?? 'unknown', threadStatus: history.status, turnId: history.turnId ?? run.turnId,
+    turnCompleted: run.turnCompleted,
     historyError: history.error, savedResponseVerified: response !== null, beforeHash: before.hash, currentHash: after.hash };
   if (unsent && before.hash === after.hash) {
     if (retry) {
@@ -313,7 +398,7 @@ async function recover(root, id, deps, retry) {
   // A second app-server can reconstruct a still-running turn as interrupted.
   // Keep the writer claim until completion, a verified reply, or explicit reconciliation.
   const terminal = ['completed', 'failed'].includes(history.status);
-  if (history.status === 'inProgress' || (!unsent && !terminal && response === null && !deps.confirmedStopped)) {
+  if (history.status === 'inProgress' || (!unsent && !terminal && !run.turnCompleted && response === null && !deps.confirmedStopped)) {
     return { action: run.action, next: 'inspect', evidence };
   }
   return owned(root, id, run.id, s => {
@@ -355,11 +440,12 @@ async function launchStage(root, id, action, options, deps, retry) {
   const writing = action !== 'review-plan';
   if (!['review-plan', 'implement', 'fix'].includes(action)) throw Error('未知执行阶段');
   const initial = readTask(root, id);
-  if (retry && (initial.run?.id !== retry.run.id || initial.run.dispatch !== 'unsent' ||
+  if (retry && (initial.run?.id !== retry.run.id || (writing && initial.run.dispatch !== 'unsent') ||
       runIsLive(initial.run) || initial.plan?.version !== retry.run.planVersion)) {
     throw Error('中断的运行或计划已变化，请重新读取状态。');
   }
-  if ((!retry && initial.run) || initial.draft || initial.questions.some((q) => !q.answer && !q.closed))
+  const pending = q => !q.answer && !q.closed && !(retry && q.runId === retry.run.id);
+  if ((!retry && initial.run) || initial.draft || initial.questions.some(pending))
     throw Error('请先 $kit resume 处理进行中的阶段');
   if (!initial.plan) throw Error('请先 $kit plan');
   if (action === 'fix' && options.focus?.trim() && (!Array.isArray(options.ids) || !options.ids.length)) {
@@ -379,36 +465,41 @@ async function launchStage(root, id, action, options, deps, retry) {
   }
   const writeConfig = writing ? projectChecksView(root) : null;
   if (writeConfig?.error) throw Error(writeConfig.error);
-  const catalog = await (deps.inspect ?? inspectCodex)({ cwd: root });
+  const archivedReview = options.resumeReviewRunId ? initial.runs?.at(-1) : null;
+  if (options.resumeReviewRunId && (action !== 'review-plan' || archivedReview?.id !== options.resumeReviewRunId ||
+      archivedReview.status !== 'interrupted' || archivedReview.action !== action ||
+      archivedReview.planVersion !== initial.plan.version || !archivedReview.threadId || archivedReview.transport === 'exec')) {
+    throw Error('未找到与当前计划匹配的中断评审');
+  }
+  const sourceRun = retry?.run ?? archivedReview;
+  const transportMode = sourceRun ? sourceRun.transport ?? 'app-server' : projectTransport(root);
+  const exec = transportMode === 'exec';
+  if (exec && options.approvalMode === 'auto') throw Error('exec 不支持自动审批。需要自动审批时请选择 app-server。');
+  const catalog = await (deps.inspect ?? (exec ? inspectExec : inspectCodex))({ cwd: root, signal: deps.signal });
   const hostThreadId = process.env.CODEX_THREAD_ID;
   const saved = initial.model;
   const confirmedHere = hostThreadId && saved?.hostThreadId === hostThreadId && ['confirmed', 'session'].includes(saved.source);
   const settings = catalog.hostSettings ?? (confirmedHere ? saved : null);
   if (!settings) throw Error('请先用 $kit model 核实当前主会话的模型和思考强度。');
-  const selected = catalog.models.find((m) => m.id === settings.model);
+  const selected = exec ? { id: settings.model } : catalog.models.find((m) => m.id === settings.model);
   if (!selected) throw Error('子 CLI 无法使用主会话模型 ' + settings.model + '，请核对登录和 $kit model');
-  const effort = requireSupportedEffort(settings.effort, selected.efforts);
-  let resumeThread;
-  if (options.resumeReviewRunId) {
-    const previous = initial.runs?.find(
-      (r) =>
-        r.id === options.resumeReviewRunId && r.status === 'interrupted' && r.planVersion === initial.plan.version,
-    );
-    if (action !== 'review-plan' || previous?.action !== 'review-plan' || !previous.threadId)
-      throw Error('未找到与当前计划匹配的中断评审');
-    resumeThread = previous.threadId;
-  }
-  const ticket = writing ? null : beginReview(root, id, 'plan');
+  const effort = exec ? requireExecSettings(selected.id, settings.effort) : requireSupportedEffort(settings.effort, selected.efforts);
+  const resumeThread = retry?.resumeThread ?? archivedReview?.threadId;
+  let ticket = writing ? null : retry ? initial.reviewTickets.plan : beginReview(root, id, 'plan');
+  if (!writing && !ticket) throw Error('缺少原评审票据，请先核对中断记录。');
   const configured = writeConfig ?? projectChecksView(root);
   const hasChecks = configured.checks?.length > 0;
   const launch = readTask(root, id);
   const runId = randomUUID(),
     startedAt = new Date().toISOString();
   const run = updateTask(root, id, (s) => {
-    if (writing && s.revision !== initial.revision) {
+    if ((writing || retry) && s.revision !== initial.revision) {
       throw Error('执行前任务或审查已变化，请刷新当前审查并重新确认目标。');
     }
-    if (retry) archiveRun(s, undefined, retry.evidence);
+    if (retry) {
+      archiveRun(s, undefined, retry.evidence);
+      if (ticket) s.reviewTickets.plan = ticket;
+    }
     if (
       s.run ||
       s.draft ||
@@ -416,12 +507,17 @@ async function launchStage(root, id, action, options, deps, retry) {
       JSON.stringify(s.model) !== JSON.stringify(initial.model) ||
       s.revision !== launch.revision ||
       (!writing && s.reviewTickets.plan?.token !== ticket.token) ||
-      s.questions.some((q) => !q.answer && !q.closed)
+      s.questions.some(pending)
     )
       throw Error('任务已变化，请读取状态后重试');
     const check = writing ? gate(root, id, action, options, s, workspaceHash) : { ok: true };
     if (!check.ok) throw Error(check.reason);
     const before = prepared?.publish() ?? snapshot(root);
+    if (!writing && retry) {
+      // The continuation reviews the current workspace, even when files changed while the earlier reviewer was offline.
+      ticket = { ...ticket, token: randomUUID(), hash: before.hash, rulesHash: rulesDigest(before) };
+      s.reviewTickets.plan = ticket;
+    }
     if ((check.hash ?? ticket?.hash) !== before.hash) throw Error('开始运行前项目内容已变化');
     const beforeFile = saveFile(root, id, runId + '.before.json', before);
     for (const q of s.questions) {
@@ -438,6 +534,10 @@ async function launchStage(root, id, action, options, deps, retry) {
       effort,
       planVersion: s.plan.version,
       hostThreadId,
+      transport: transportMode,
+      resumedThreadId: resumeThread,
+      threadId: resumeThread,
+      planReviewToken: ticket?.token,
       focus: options.focus || undefined,
       beforeHash: before.hash,
       beforeFile,
@@ -446,21 +546,53 @@ async function launchStage(root, id, action, options, deps, retry) {
       reviewToken: action === 'fix' ? initial.resultReview.token : undefined,
       skipReview: options.skipReview === true,
       approvalMode: options.approvalMode === 'auto' ? 'auto' : 'inherit',
-      dispatch: writing ? 'unsent' : undefined,
+      dispatch: 'unsent',
       retryOf: retry?.run.id,
     };
     return s.run;
   });
   const notify = deps.notify ?? (() => {});
+  let lastProgressTime = 0, lastProgressText;
+  function recordEvent(type, entry) {
+    if (!entry?.text) return;
+    const text = String(entry.text).slice(0, 500), kind = String(entry.kind).slice(0, 64);
+    const now = Date.now();
+    if (type === 'progress' && (text === lastProgressText || now - lastProgressTime < 1000)) return;
+    const event = { kind, text, at: new Date(now).toISOString() };
+    const recorded = owned(root, id, runId, s => {
+      if (type === 'progress') s.run.progress = event;
+      else {
+        const diagnostics = s.run.diagnostics ?? [];
+        if (diagnostics.some(d => d.kind === kind && d.text === text)) return new Unchanged(false);
+        s.run.diagnostics = [...diagnostics.slice(-7), event];
+      }
+      return true;
+    });
+    if (type === 'progress') {
+      lastProgressTime = now;
+      lastProgressText = text;
+    }
+    if (recorded) notify({ event: type, runId, ...event });
+  }
   try {
-    notify({ event: 'started', run });
-    const result = await (deps.transport ?? runCodex)({
+    notify({ event: 'started', runId, run });
+    if (archivedReview) {
+      const history = await readHistory(root, archivedReview, deps);
+      if (history.status === 'missing') {
+        owned(root, id, runId, s => { s.run.missingThreadId = resumeThread; });
+      }
+      if (['unavailable', 'inProgress', 'missing'].includes(history.status)) {
+        throw Error('原评审线程尚不能接续：' + history.status);
+      }
+    }
+    const result = await (deps.transport ?? (exec ? runExec : runCodex))({
       cwd: root,
       model: selected.id,
       effort,
       writing: writing && launch.plan.contract.kind !== 'investigate',
       threadId: resumeThread,
       prompt: promptFor(action, launch, { ...options, ids: run.ids,
+        reviewRunId: !writing ? sourceRun?.id : undefined,
         projectChecks: hasChecks || configured.error ? configured : undefined }),
       approvalMode: run.approvalMode,
       schema: writing ? (hasChecks ? deliveryWithChecks : deliverySchema) : reviewSchema,
@@ -475,20 +607,27 @@ async function launchStage(root, id, action, options, deps, retry) {
             approvalsReviewer: details?.approvalsReviewer,
           }),
         );
-        if (details?.model !== selected.id || details?.effort !== effort) {
+        if (!(exec && details?.model == null && details?.effort == null) &&
+            (details?.model !== selected.id || details?.effort !== effort)) {
           throw Error('子线程启动时实际模型或思考强度与主会话不一致。');
         }
       },
-      onTurnSending: writing ? () => owned(root, id, runId, s => { s.run.dispatch = 'sending'; }) : undefined,
-      onTurnAcknowledged: writing ? turnId => owned(root, id, runId, s => {
+      onProgress: entry => recordEvent('progress', entry),
+      onDiagnostic: entry => recordEvent('diagnostic', entry),
+      onTurnSending: () => owned(root, id, runId, s => { s.run.dispatch = 'sending'; }),
+      onTurnAcknowledged: turnId => owned(root, id, runId, s => {
         Object.assign(s.run, { dispatch: 'acknowledged', turnId });
-      }) : undefined,
+      }),
+      onTurnCompleted: ({ status, turnId }) => owned(root, id, runId, s => {
+        s.run.turnCompleted = { status, turnId, at: new Date().toISOString() };
+      }),
       onQuestions: (questions, signal, requestId) => ask(root, id, runId, action, questions, signal ?? deps.signal, notify, requestId),
     });
     const rawFile = saveFile(root, id, runId + '.raw.txt', result.text);
     const rawHash = createHash('sha256').update(result.text).digest('hex');
     owned(root, id, runId, (s) => {
       Object.assign(s.run, { rawFile, rawHash, threadId: result.threadId, actualModel: result.model, actualEffort: result.effort });
+      if (exec) s.run.approvalPolicy = result.approvalPolicy ?? null;
     });
     if (result.model !== selected.id || result.effort !== effort) {
       throw Error('子线程实际模型或思考强度与主会话不一致，已保留原始报告。');

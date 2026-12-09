@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { Unchanged, updateTask } from './store.mjs';
+import { sessionId, Unchanged, updateTask } from './store.mjs';
 export { exportQuestionHistory } from './store.mjs';
 
 const planning = phase => ['plan', 'revise-plan'].includes(phase);
@@ -101,7 +101,7 @@ export function explainQuestion(s, id) {
     context: question.context ?? s.requirement, explanation: question.explanation, impact: question.impact };
 }
 
-export function answerQuestions(root, id, p, { correct = false } = {}) {
+export function answerQuestions(root, id, p, { correct = false, session } = {}) {
   if (!Array.isArray(p.answers) || !p.answers.length) throw Error('需要至少一个真实回答');
   return updateTask(root, id, s => {
     const seen = new Set();
@@ -112,6 +112,10 @@ export function answerQuestions(root, id, p, { correct = false } = {}) {
       if (!q || seen.has(q.id) || (a.answers !== undefined && (!Array.isArray(a.answers) || a.answer !== undefined)) ||
           !values(answer).length || !values(answer).every(nonblank)) throw Error('问题 ID 重复、答案缺失或无效');
       seen.add(q.id);
+      if (q.runId && q.runId === s.run?.id) {
+        const owner = s.run.answerHostSessionId ?? s.run.hostThreadId;
+        if (owner && owner !== sessionId(session)) throw Error('此运行的问题已交给另一主会话。请查看当前运行归属。');
+      }
       if (q.multiSelect === false && values(answer).length > 1) throw Error('此题只能选择一个回答');
       if (q.closed) throw Error('问题已关闭');
       if (q.answer != null && isDeepStrictEqual(values(q.answer), values(answer))) continue;

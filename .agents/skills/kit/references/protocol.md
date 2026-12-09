@@ -82,11 +82,16 @@
 
 项目配置了命名检查时，主会话在自己的权限内按原参数从项目根目录逐项复跑，保留原有断言。将结果随 `save-review` 的 `namedChecks` 数组提交。例如 `{"name":"单元测试","command":["npm","test"],"status":"passed","exitCode":0,"evidence":"执行了 18 项测试，全部通过"}`。失败填写 `failed` 和实际非零退出码；没有退出码时，填写 `blocked` 或 `skipped`、`exitCode:null` 和具体原因。将执行方结果与本次观察分别写明。失败须解释对交付的影响，漏项或无法复核的检查使结论为 `incomplete`。相关命令由负责该阶段的会话执行，runner 只校验配置和记录。
 
+## 独立 CLI 传输
+
+`CODEX_KIT_TRANSPORT` 优先于 `.codex/kit.json` 的 `transport`，默认 `app-server`。`doctor` 的传输诊断可用于选择 `exec`。已经派发的运行沿用启动时的传输。`exec` 采用非交互 `never` 审批，子阶段使用专属新线程，从子线程本机记录核对实际模型、推理强度、目录和沙箱。需要额外审批或工具交互时使用 App Server。若进程已退出但回执未核实，保留运行记录和已有写入供复查。
+
 ## 恢复
 
 在同一项目目录，`codex resume --approve-for-me --enable default_mode_request_user_input` 打开原生选择器；加 `--last` 恢复最近的交互会话，或传 Codex 主会话 ID 精确恢复。Codex 内的 `/resume` 也可选回原会话。Kit 按恢复后的 `CODEX_THREAD_ID` 读取已保存的绑定。新会话或 fork 用 `list`、`use {"id":"Kit任务ID"}` 明确接手。缺少主会话标识时显示情况，在真实终端重新建立绑定。
 
 - 已有主会话草稿时，`resume` 显示原阶段、版本、关注点和未答问题。读 `context`，接续该草稿。若尚未完成的是模型或评审选择，按原阶段继续处理已答选择。
-- 子进程仍存活时，沿用当前运行；新终端先绑定同一任务，回答 pending 中的问题，再轮询 `status`。多个终端不会各自执行一遍写入。
-- 实现或修复中断时运行 `resume`。确定未派发且文件未变时自动接续原操作；可能已派发时核对子线程和工作区。返回 `next:"inspect"` 时保留运行，检查回执、子线程及文件变化。确已核实子线程停止并决定把现状交给成果评审时，才传 `reconcile {"confirmedStopped":true}`。旧运行按可能已派发处理。只读评审可用返回的 `resumeReviewRunId` 再调用 `review-plan` 续用专属线程。旧线程已删除时，新建只读评审，沿用任务内已存资料。
+- 用 `poll {"runId":"运行ID"}` 查看同一次运行的存活状态、最新进度、管道诊断和待答问题。新会话先 `use` 绑定，再 `resume {"runId":"运行ID"}` 接管问答。原会话可继续观察，新的回答由接管会话提交。子进程仍存活时继续等待。
+- 实现或修复中断时运行 `resume`。确定未派发且文件未变时自动接续原操作；可能已派发时核对子线程和工作区。返回 `next:"inspect"` 时保留运行，检查回执、子线程及文件变化。确已核实子线程停止并决定把现状交给成果评审时，才传 `reconcile {"runId":"刚检查的运行ID","confirmedStopped":true}`。旧运行按可能已派发处理。
+- 只读计划评审用 `resume` 核对原运行回执。线程正在运行、被占用或历史读取失败时，按 `inspect` 提示等待或检查。返回 `next:"rebuild-review"` 表示原线程已明确丢失；用交互卡片让用户选择继续等待或重建，只有选中重建才提交 `resume {"runId":"原运行ID","rebuildThread":true}`。
 - 状态文件锁若因进程异常退出留存，核实锁持有者已经退出，再运行 `recover-lock`。跟踪终端进程的退出、阶段报告的有效性、主会话的最终验收三个结果。
