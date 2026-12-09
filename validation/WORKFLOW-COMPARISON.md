@@ -1,53 +1,150 @@
 # Codex Kit 与参考工作流的差异
 
-核对日期为 2026-12-09。两段参考项目的开发记录覆盖了从首次评审到工程维度 PR 的过程，包括用户选择、现场反馈、实现后的修正和中途停止的讨论。下表用提交、PR、当前源码和测试判断实际能力。讨论中的设想单列，现场案例仅保留可复验的行为。
+本清单以 2026-12-09 的两端主线为基线。参考库 `69f4470` 已合并 PR #23 的逐文件评审、#24 的十一项工程维度和 #25 的十三项工程维度。Codex 库 `05fee98` 已合并 PR #4 的逐文件评审和接续。下表把基线证据与六个批次各自需要补验的行为分开记录。[参考主线][ref-main] · [十三项变更][ref-13] · [Codex 基线][kit-main] · [Codex PR #4][kit-pr4]
 
-| 对照版本 | 核对结果 |
-| --- | --- |
-| 本仓库的起点与本轮基线 | README 引用的参考版本截至参考 PR #22。本轮修改前的 Codex 主线为 `5d79fca`。阶段职责、模型和审批方式以 Codex 版自己的约定为准。[原参考版本](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/tree/8cbd986c1688053bf4363002f72b998818430e97) · [Codex 基线](https://github.com/AlexKuai/codex-workflow-kit/tree/5d79fcac7a73ea698f78cd9eea8a3d8311876e8c) |
-| 参考主线 | `cb58216` 已合并 PR #23，明确全部改动代码必须读完，后续评审要补上次未读文件。[参考主线快照](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/tree/cb58216511a012e8b127cf39c3bc7ccea37ec14c) · [逐文件评审 PR](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/23) |
-| 参考工程维度分支 | 核对时工作区干净。浏览器规则拆分与十一项工程维度已提交并推送，PR #24 当时仍打开，尚未进入上述主线。先前有关字节余量的讨论，最终落实为按任务读取浏览器规则。[分支快照](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/tree/1e5b851957945de5f458a9389c4e502dc39c115f) · [工程维度 PR](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/24) |
+## 入口与宿主分工
 
-## 从新建到交付
+参考版的 18 个入口在 Codex 中映射为 14 个不同入口。两条路线的新建、规划、计划评审、计划修订分别合并，另加 `$kit-list` 和 `$kit-model`，共 16 个入口。尖括号表示必填，方括号表示选填。每个 `$kit-阶段` 也可写成 `$kit 阶段`。已有的 `$kit review` 是成果评审别名。[参考命令表][ref-commands] · [Codex 命令定义][commands] · [入口实测][cli-tests]
 
-“已有”表示当前源码或验收记录可以定位。“部分”后面列出还缺什么。“本轮”专指成果评审的代码覆盖记录。其余差异可独立决定是否移植。
+| 参考入口 | Codex 入口 | 输入示例 | 谁处理，产生什么结果 |
+| --- | --- | --- | --- |
+| `/chatgpt` | `$kit` | `$kit` | 主会话显示命令、绑定和下一步。 |
+| `/chatgpt-new <需求>` | `$kit-new <需求>` | `$kit-new 调查重复导出原因` | 主会话创建任务、保留原文、绑定并开始规划。 |
+| `/claude-new <需求>` | `$kit-new <需求>` | `$kit-new 修复重复导出` | 同上，独立需求得到单独的任务 ID。 |
+| `/chatgpt-plan [补充]` | `$kit-plan [补充]` | `$kit-plan 加入离线导出` | 主会话为当前任务续写计划，保留补充与决策。 |
+| `/claude-plan [补充]` | `$kit-plan [补充]` | `$kit-plan` | 主会话继续当前规划。 |
+| `/claude-review-plan [关注点]` | `$kit-review-plan [关注点]` | `$kit-review-plan 重点看旧格式` | 独立 CLI 只读评审，保存意见和待决问题。 |
+| `/chatgpt-review-plan [关注点]` | `$kit-review-plan [关注点]` | `$kit-review-plan` | 同上，由计划作者之外的 CLI 评审。 |
+| `/chatgpt-revise-plan [修改重点]` | `$kit-revise-plan [修改重点]` | `$kit-revise-plan 保留兼容性承诺` | 主会话按评审意见及实际决定修订计划。 |
+| `/claude-revise-plan [修改重点]` | `$kit-revise-plan [修改重点]` | `$kit-revise-plan` | 同上，保存新版本和意见处理结果。 |
+| `/chatgpt-implement` | `$kit-implement` | `$kit-implement` | 独立 CLI 按授权执行当前计划，输出逐项交付和检查记录。 |
+| `/claude-review-result [关注点或验证要求]` | `$kit-review-result [关注点或验证要求]` | `$kit-review-result 我自测发现重复导出` | 主会话核实交付、未读项和新反馈。网页交互由主会话用 Playwright MCP 验收。 |
+| `/chatgpt-fix [问题编号或修改重点]` | `$kit-fix [问题编号或修改重点]` | `$kit-fix R1` | 独立 CLI 修当前报告中的已确认项。省略参数时处理全部已确认的范围内缺陷。 |
+| `/chatgpt-status` | `$kit-status` | `$kit-status` | 显示绑定、阶段、实际模型、报告、待答或待恢复事项。 |
+| `/chatgpt-use <任务ID>` | `$kit-use <任务ID>` | `$kit-use 29d7f865-b80c-4b06-b0e5-0188f46467dc` | 主会话选择已有任务。示例 ID 须换成 `$kit-list` 返回的完整 ID。 |
+| `/chatgpt-resume` | `$kit-resume` | `$kit-resume` | 主会话接续草稿、问题或子运行，核对已开始的写入。 |
+| `/chatgpt-doctor` | `$kit-doctor` | `$kit-doctor` | 报告安装、CLI、模型、MCP、快照及可选 Git 状态。 |
+| `/chatgpt-unlock` | `$kit-unlock` | `$kit-unlock` | 核实原持锁者已经退出后处理遗留锁。 |
+| `/claude-review` | `$kit-review-help` | `$kit-review-help` | 展示两类评审的参数、适用时机与分工。 |
+| Codex 专有 | `$kit-list` | `$kit-list` | 列出完整任务 ID、当前绑定和下一步，供 `use` 选择。 |
+| Codex 专有 | `$kit-model` | `$kit-model` | 查看主会话实际模型和推理强度，需要时确认候选值供独立 CLI 使用。 |
 
-| 阶段与现场问题 | 参考项目的决定或实现 | Codex Kit 的现状和缺口 |
+## 分批验收清单
+
+“基线”列记录 `05fee98` 已发布的行为。第一批验收列链接本批回归，其余五批列出已有证据和待补场景。参考库的测试和压力运行结果仅用于定位对应行为。
+
+### 第一批 · 交付目标与阶段分流
+
+| 核对项与参考依据 | Codex 基线及对应实现 | 批次验收 |
 | --- | --- | --- |
-| 谁来规划、评审、写入 | 起初由 Codex 规划、Claude 评计划。后来保留原流程，增加 Claude 规划、Codex 评计划、Claude 修订的另一条路线；实现和修复始终由 Codex 执行。两条可混用，提示按作者推荐评审和修订。[参考 PR #2](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/2) | 有意合并为一条路线。主会话规划、修订、评成果，独立 CLI 只读评计划、随后按授权实现和修复。新版本将主会话实际模型和推理强度传给子阶段，取不到实际值时确认候选。早期设想过分档和不同模型，目前没有同任务对照实验可证明某种组合效果更好。[命令与模型约定](../README.md) · [子阶段与模型回归](runner.test.mjs) |
-| 新需求、会话切换、关闭终端 | 同一任务补充或换方案用 plan；独立需求可在同一聊天 new，旧任务可切回。恢复原聊天会读原绑定，中断的工作才需要工作流 resume。[参考 PR #16](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/16) | 已有。原生恢复聊天、用 list/use 选择任务、用 resume 接续运行分别有入口。新会话和 fork 需明确绑定。新建请求可重放且不会覆盖后来选中的任务。[终端实测](V2-TERMINAL-SMOKE.md) · [任务状态测试](store.test.mjs) |
-| 规划、问答与交付约定 | 计划保存任务类型、交付项、允许修改范围和验收。现场曾把“读取资料”填进可修改文件，参考版补充了只调查时允许修改列表应为空，并对只调查却产生文件变化发出提示。[参考 PR #1](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/1) · [现场修正 PR #11](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/11) | 部分。新建时保存需求原文、补充、问答和版本化计划，必填交付项、范围、验收；问题按 ID 保存，支持部分回答和文字补答。当前 scope 为非空文本列表，尚无调查、修改、调查后修改对应的结构化文件约束和越界提示。[协议](../.agents/skills/kit/references/protocol.md) · [状态校验](../.agents/skills/kit/scripts/store.mjs) |
-| 计划评审、可选重点、是否跳过 | 独立评审检查依据、约束和验收。关注点是增加检查内容，只有明确要求局部检查才限定范围并披露覆盖。已评审的文件未变、仅新增输入材料时，参考版在规划前的选择卡推荐继续规划；用户仍决定。[参考 PR #11](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/11) · [参考 PR #17](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/17) | 部分。只读子线程接收 focus、完整计划、决策、需求和补充。实施前允许明确跳过缺失或已过期的评审，阻塞发现和未答问题仍阻止写入。基线没有统一说明两个评审入口如何处理追加重点、明确局部检查及局部结论，也没有规划前按“只新增输入”推荐的分支。[子线程提示](../.agents/skills/kit/scripts/runner.mjs) · [实施门禁](../.agents/skills/kit/scripts/store.mjs) |
-| 修订计划与长计划迭代 | 只改与已采纳意见、用户决定有关的段落；沿用前轮已接受内容。预填草稿供局部编辑，累计一张来源、编号、采纳与理由表。参考版按交付目标是否改变决定能否沿用计划评审。[参考 PR #2](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/2) · [交接 PR #13](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/13) · [草稿 PR #15](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/15) | 部分。Codex 有草稿版本、防止并发覆盖、问答和正式 Markdown 历史，要求逐项交代采纳或拒绝。保存接口仍收整份正文；缺预填的可局部编辑正文和固定累计表。保存新版会使旧评审失效；如考虑移植“沿用”，须先能判断评审实际覆盖的设计和验收是否改变。[协议](../.agents/skills/kit/references/protocol.md) · [计划保存](../.agents/skills/kit/scripts/store.mjs) |
-| 实现或修复受阻、一个文件也没改 | 执行报告可作为修订依据，下一步优先修订。只调查任务的报告本身可作交付；有部分改动仍应先核对实际成果。[参考 PR #14](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/14) · [提示修正 PR #22](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/22) | 部分。当前可打开修订并读取执行记录，交付保有 outcome 和前后指纹。状态仍可能统一提示“交付已就绪，待评审”；缺“受阻且无修改”的明确依据、条件提示和调查任务例外。验收应分别覆盖零改动受阻、部分写入、纯报告交付。[阶段判断](../.agents/skills/kit/scripts/store.mjs) · [命令入口](../.agents/skills/kit/scripts/kit.mjs) |
-| 实现、修复和项目检查 | 行为有变更时补测，遵循项目结构，不削弱已有断言。项目可选配命名检查命令，执行方与评审方都按同一套命令核实，配置有误在写入前报告。[参考 PR #12](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/12) | 部分。当前会按交付项收集状态、实际检查和未完成原因，验证结果与完成声明矛盾时拒收。缺项目共享检查配置、实际命令与退出码的逐项核对；“执行者报告通过”仍需评审者复核。[报告校验](../.agents/skills/kit/scripts/runner.mjs) · [完整流程实测](V2-WORKFLOW-SMOKE.md) |
-| 成果评审和未读文件 | 先评代码、脚本、配置，再按需用浏览器。曾发生首轮仅抽查，修复只动少数文件，其他未读文件随后消失。参考规则要求分批读完，抽查不计为已读；有具体障碍的文件记录原因并在后续补查。[参考 PR #3](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/3) · [参考 PR #23](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/23) | 本轮补成果评审覆盖记录与连续评审。验收重点是首次有未读文件时不能报全面通过，后续修复只动一处也能找回之前的未读项。结构化记录可以核对文件清单、版本及结论；“已读”仍来自评审者实际取证。[成果评审协议](../.agents/skills/kit/references/protocol.md) · [逐文件覆盖回归](coverage.test.mjs) |
-| 文档、二进制及混合成果 | 参考规则区分文档事实与来源、结构与术语、配置环境假设、代码与示例一致性。Word、PDF、图片看实际内容和渲染；无法读取时标明受限页面或布局。[参考评审规则](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/blob/cb58216511a012e8b127cf39c3bc7ccea37ec14c/.claude/skills/chatgpt/references/review.md) | 部分。主会话有通用交付项、证据和不完整结论，网页有专门场景。文档事实、链接、渲染及混合交付一致性还缺按类型的检查说明。代码逐文件规则只解决代码覆盖。[成果协议](../.agents/skills/kit/references/protocol.md) |
-| Playwright 验收和修复复测 | 浏览器检查适用于网页交互或用户指定场景。测试服务生成日志、数据库、截图时会改变快照；参考版提供可选具体文件排除并要求交代未覆盖范围。[参考 PR #1](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/1) | 已有独立的条件读取说明。主会话记录工具、URL、步骤、预期、实测和证据；受阻与产品缺陷分开。修复后重开页面，复测原场景及邻近回归。当前扫描有固定排除目录，无法按项目声明个别临时文件；取证期间变化须重新签票。[浏览器规则](../.agents/skills/kit/references/browser.md) · [实测](BROWSER-SMOKE.md) · [快照](../.agents/skills/kit/scripts/snapshot.mjs) |
-| 自测发现、验收通过后想改、放弃方案 | 实现或修复之后、成果评审之后都可能收到人工自测反馈。先带新观察重新评成果，再按编号修；涉及范围或换方案时回原任务规划，写清怎样处理旧实现。评审通过后的范围内修改也有入口，独立新需求才建新任务。[参考 PR #17](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/17) · [PR #20](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/20) · [PR #21](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/21) · [PR #22](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/22) | 部分。可带自测现象重开 review-result；fix 的文字重点须对应当前报告、票据和已确认缺陷。无法匹配时先补评，扩大范围走 plan。通过后的 help 主要提示 new，阶段结束提示尚未完整展示“补自测、修指定项、同任务换方案”。[命令分流](../.agents/skills/kit/scripts/kit.mjs) · [定向修复协议](../.agents/skills/kit/references/protocol.md) |
+| 三类目标。调查、修改、调查后修改都记录交付项、允许修改范围和验收。[交付约定][ref-goal] | 已保存交付项、文字范围和验收；调查时读取的资料与获准修改的路径尚未分开。[状态][store] | 本批校验三种目标及旧计划。调查可交报告，CLI 以只读沙箱执行；发现文件变化须在成果评审说明。修改范围的语义由评审者结合实际文件核对。[目标回归][contract-tests] · [评审协议][protocol] |
+| 帮助和状态同时显示任务目标、范围、自报完成与待核验项。[执行规则][ref-execution] | 执行记录与验收结论分存，报告自相矛盾时拒收。[执行器][runner] · [实测][coverage-smoke] | 本批覆盖旧计划先补目标、修改任务零改动受阻时按同次报告修订、部分写入后先评成果，以及调查任务只交报告。[目标回归][contract-tests] · [阶段分流回归][routing-tests] |
+| 实现前的计划评审与重新规划前的成果评审均可显式选择。仅新材料、未读完、报告失效、扫描失败各有提示。[评审选择规则][ref-choice] | 实现前已有跳过记录、阻塞发现和待答问题门禁。[状态回归][store-tests] | 本批核对两处选择。缺少决定时保留现场，重新规划时绑定本次建议与交付；列出只新增的材料，区分修改已评文件与扫描受阻。[阶段分流回归][routing-tests] · [公开入口回归][cli-tests] |
+| 关注点、局部结论、额外标准。追加重点仍检查其余验收，明确局部才限定范围。[计划评审][ref-plan-review] · [成果评审][ref-result] | 可传自由文本重点，修复选择绑定当前报告。[执行器][runner] · [协议][protocol] | 本批核对追加重点保留完整文件清单，局部取证留下未验项。自选额外工具的可用性和实际使用仍需现场取证。[公开入口回归][cli-tests] · [逐文件回归][coverage-tests] · [评审协议][protocol] |
+| 自测发现、范围内修改、换方案、独立需求分流。[公开操作说明][ref-guide] | 已能重开成果评审、按编号修复、继续原任务或新建，进入修复需要当前报告、证据及范围。[命令入口][cli] · [闭环回归][runner-tests] | 本批核对状态和公开入口给出的自测、修指定项、原任务换方案和独立新建指引。用户自测先评审编号，重新规划保留原话。[阶段分流回归][routing-tests] · [公开入口回归][cli-tests] |
 
-## 跨阶段的问题
+### 第二批 · 草稿、问答与跨阶段交接
 
-| 使用反馈 | 已落地的参考做法 | Codex 版可验证的差异 |
+| 核对项与参考依据 | Codex 基线及对应实现 | 批次验收 |
 | --- | --- | --- |
-| 长任务压缩后，评审者还要重问决定 | 将用户的决定原文写进下一阶段，保存的命令统计含总数、失败和已配置检查的最后退出码，长命令清单按需查。小动作少返回重复字段；长计划仅改相关段落。观察到的输出缩短只针对样本。[参考 PR #11](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/11) · [PR #13](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/13) · [PR #15](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/15) | 现有提示传需求、补充、已答决定、当前计划和可选重点，fix 还传上次交付与选中发现。已有 status 摘要；context 会返回整个状态，保存计划与报告也会返回完整对象。可用多轮长计划测量各阶段输入输出量、检查旧决定是否保留，再决定哪些内容按需读取。[子阶段载荷](../.agents/skills/kit/scripts/runner.mjs) · [输出入口](../.agents/skills/kit/scripts/kit.mjs) |
-| 用户想按已安装技能或某种标准额外评审 | 参考版保留宿主自主选工具；额外标准可写在评审关注点或计划验收中。示例改为通用表述，避免绑定某个插件。[参考 PR #17](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/17) · [PR #18](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/18) | 已有自由文本和持久化。明确要求执行方采用某标准时，应随计划、决定或修复重点传给执行方。评审者当前有某个工具，不能据此认定独立 CLI 已安装或使用；须以对应阶段实际证据为准。[协议](../.agents/skills/kit/references/protocol.md) |
-| 软件工程与架构设计贯穿四阶段 | 已合并的 #12 含五项设计要点。#24 分支扩展为十一项：模块与接口、方案与取舍（含设计模式）、架构一致性、可维护性、可扩展性、兼容与迁移、安全、稳定性、性能、测试计划、风险与回滚。规划写适用性与取舍；计划评审读源码核对及识别过度设计；实现和修复说明偏离、处理错误及资源、有指标则测量；成果评审逐项给结论。纯文档任务保持通用流程。[五项的 PR](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/12) · [十一项明细](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/blob/1e5b851957945de5f458a9389c4e502dc39c115f/.claude/skills/chatgpt/references/engineering.md) | 当前共用一套代码与文档命令，已有通用范围、验收和证据。尚缺四阶段共用的设计要点和逐项处理。新增逐文件覆盖只回答“读了哪些文件”，设计评估仍需对照真实调用方、数据及项目约束。[主流程](../.agents/skills/kit/SKILL.md) · [子阶段提示](../.agents/skills/kit/scripts/runner.mjs) |
-| 权限请求、长运行与中断 | 参考宿主处理产品问答和权限，阶段区分只读与写入，持续等待同一次运行；曾修正精确授权规则和部分回答恢复。实际模型信息按阶段报告。[参考 PR #1](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/1) · [PR #10](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/10) | Codex 用宿主原生审批，写入继承授权边界，子进程中断与结果有效性分别处理。独立只读评审可续原线程；写入丢失回执则查调度日志、线程和文件指纹，确认未发送才允许自动重试。子进程已退出、待审交付已生成、用户验收通过是三个可分别核实的状态。[传输回归](transport.test.mjs) · [恢复回归](runner.test.mjs) |
-| 安装混杂、别名路径、中文与规则体积 | 参考 doctor 校验清单，按阶段拆分规则并设入口字节预算；修正符号链接启动、UTF-8 分块解码、中文进度及名称统一，分发使用 LF、MIT 和中文首页。[参考 PR #5](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/5) · [PR #6](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/6) · [PR #9](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/9) · [PR #10](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/10) | 已有安装清单、中文入口、真实路径回归、按需浏览器说明和终端实测。参考版的字节上限约束测试时的读取量，运行时没有截断规则。Codex 版没有同口径的逐入口预算，也缺大型任务实际读取量的对比。[清单校验](manifest.mjs) · [真实路径回归](transport.test.mjs) · [终端记录](V2-TERMINAL-SMOKE.md) |
-| 只跑一次 CI 无法复核偶发故障 | 参考版按进程存活状态处理遗留短锁，按截止时间等待占用文件，夹具忽略写到一半的记录，用同步信号确定文件确实被占用。独立压力工作流可选平台、用例和次数，默认每组 20 次；签名篡改夹具也改成必定改变原值。常规 PR 只触发一组矩阵。[参考 PR #7](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/7) · [PR #8](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/8) · [PR #19](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/19) | 已有三平台 × Node 20/22 常规 CI 和并发争用、持锁进程退出、旧线程、丢回执、快照漂移测试。尚无独立压力重复工作流；参考版各组的成功次数不能计为本仓库压力结果。优先选当前 Kit 的并发与恢复用例。[常规 CI](../.github/workflows/test.yml) · [并发](store.test.mjs) · [启动前快照](launch-snapshot.test.mjs) · [恢复](runner.test.mjs) |
+| 自动命名、创建重放、独立会话、旧 ID 与明确绑定。[创建规则][ref-planning] · [恢复规则][ref-resume] | 重放创建保留后续选择，分会话绑定，可列出旧任务。主会话恢复聊天后取原绑定。[状态回归][store-tests] · [终端实测][terminal] | 保留已有回归，覆盖同名不同请求、创建后中断、fork 未绑定、切回旧任务以及无 Git 项目。 |
+| 规划和修订的草稿预填、局部更新、版本冲突、累计采纳表。[草稿规则][ref-draft] | 已有草稿版本、票据、Markdown 历史和完整正文保存。[状态][store] · [状态回归][store-tests] | 待验长计划多轮仅改已采纳段落，保留其余正文；累计记录来源、编号、决定及理由，拒绝过期草稿。 |
+| 修订后评审有效性与历史证据。[命令说明][ref-commands] | 基线将票据和评审绑定计划正文与快照。参考版按交付目标判断是否沿用。[状态回归][store-tests] | 待验编辑措辞、修改验收、改设计或改范围各自的票据结论；把是否沿用以及依据写入状态。 |
+| 规划、评审和运行中提问。选择卡、文本回退、更正、按题保存、只追问缺答。[问答规则][ref-planning] · [运行问答][ref-runtime] | 主会话和子 CLI 以问题 ID 保存实际答案。已有进程读取持久答案的回归。[协议][protocol] · [运行回归][runner-tests] | 待验多轮多选或自由文字、部分回答后退出、重复提交、更正、换票后旧答案的归属。恢复时显示已存项，撤回、空白和超时保持待决。 |
+| 压缩后交接用户原话、补充、决定、有效报告及未完事项。[修订规则][ref-draft] · [运行输出][ref-output] | 子阶段接收需求、计划、已答决定与关注点，修复接收选中的发现。[执行器][runner] | 待验规划→评审→修订→实现→修复，跨会话恢复后仍可核实同一决定、来源及未完项；字节统计由第六批复核。 |
 
-## 已讨论的回退与诊断
+### 第三批 · 工程、检查与交付物
 
-- **回退方向已选，产品功能尚无。** 参考讨论选定两点：以工作流快照为主，Git 仅作补充读取；同时支持撤销最近一次写入和撤销整轮实现。最初提出“只备份即将改动的二进制”，但执行前无法可靠得知文件清单。改为“仅列出不可恢复项并尽量取 Git 原文”或“在容量上限内提前备份”的再选择没有定案。参考主线对部分文本保存原文，当前 Codex 快照只存指纹等元数据。两者均无交互式回退入口，现有换方案流程须在计划中写清处置旧改动，并依靠项目自己的 Git 或备份恢复。[参考版快照](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/blob/cb58216511a012e8b127cf39c3bc7ccea37ec14c/.claude/scripts/file-snapshot.mjs) · [既有换方案说明](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/20) · [Codex 快照](../.agents/skills/kit/scripts/snapshot.mjs)
-- **回退的保护细节仍是提案。** 曾提出用执行前后差集列出新增、删除、修改，遇执行后人工编辑则先列冲突，Git 补取原文时核对哈希；恢复前展示范围、确认、加写锁、留当前快照；恢复后更新评审有效性和交付记录，并报告不可恢复项、排除目录及依赖重装。这些细节尚无两端实现和端到端验收。要实现可逆操作，首先需为非 Git 项目、未提交文件、超限和二进制内容确定原文保存策略。
-- **残留子进程的诊断只完成了部分。** 参考版已能在下一轮核对执行后文件是否又变；另外一次排查区分了已完成的任务与仍占管道的外部后台进程。进一步识别具体进程、改变提示、结束进程或清理宿主环境的选项没有获选。当前 Kit 的退出与回执恢复已有回归，不能据此断定它已能归因或清理外部插件进程。[参考 PR #14](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/14) · [Codex 传输](../.agents/skills/kit/scripts/transport.mjs)
-- **另外几项停在建议阶段。** 自动生成 Release 安装包、对比单模型与交叉流程的同任务实验、强制所有设计正文移出计划均未成为这两段讨论的交付要求。参考包升级可能使成果评审失效，讨论过“从快照排除 Kit 自身文件”；Codex 基线仍记录技能升级引起的指纹变化并要求重新评审。[参考验证记录](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/blob/cb58216511a012e8b127cf39c3bc7ccea37ec14c/VALIDATION.md) · [Codex 升级说明](../README.md)
+| 核对项与参考依据 | Codex 基线及对应实现 | 批次验收 |
+| --- | --- | --- |
+| 代码计划和两种评审共用十三项工程维度，实现与修复按计划验证和解释偏离。[十三项工程规则][ref-engineering] | 基线已有通用验收及逐文件覆盖，尚无十三项的完整交接。[协议][protocol] · [执行器][runner] | 待验代码、纯文档和混合交付三种任务。代码逐项写取舍或不适用原因，计划评审核对真实调用方，执行记录偏离及检查，成果评审逐项核证。 |
+| 项目命名检查。命令用参数数组，规划、实现、修复、成果评审读取同一配置，配置无效在写入前报告。[配置规则][ref-internals] | 执行报告已有验证项、失败原因和完成状态校验。[执行器][runner] · [流程实测][workflow] | 待验命令与退出码、部分未执行原因、失败却自报完成、配置无效时 `doctor/status` 说明原因。成果评审者独立复核，保留原有断言。 |
+| 逐文件审查、修复接续、删除或类型变更和局部覆盖。[参考逐文件要求][ref-result] | PR #4 已合并。首次 37 项中 1 项只读一部分、1 项未读；仅修 1 个文件后仍保留两项，最后补读取证才通过。[覆盖回归][coverage-tests] · [三轮实测][coverage-smoke] | 保留旧报告无证据、文件再改、损坏快照、修复只动一处、分批补读的回归。后续工程和文档结论应与覆盖记录同时成立。 |
+| 文档、配置、PDF、Word、图片和混合成果应使用适合的读取方式。[按交付物评审][ref-review] | 通用交付记录已有证据及受限结论。基线缺按类型核对事实、示例、来源及版面的说明。[协议][protocol] | 待验链接和来源、代码与示例不一致、二进制可渲染与不可读取两条路径。记录实际页码或范围及工具限制。 |
+| 网页交互由主会话用 Playwright MCP 验收并在修复后复测。[浏览器规则][ref-browser] | 已记录工具、URL、步骤、预期、实测和证据，含原场景与邻近回归。[Codex 浏览器规则][browser] · [已验场景][browser-smoke] | 在混合交付中保留代码未读状态；用真实页面复测原缺陷，区分环境受阻与产品缺陷。快照排除规则另归第四批。 |
 
-## 后续事项与验收顺序
+十三项依次为模块与接口、方案与取舍、架构一致性、数据与状态、可维护性、可扩展性、兼容与迁移、安全、稳定性、可观测性、性能与容量、测试计划、发布／风险与回滚。参考 PR #12 的五项和 #24 的十一项是历史版本。[工程规则][ref-engineering] · [变更记录][ref-changes]
 
-1. **本轮核实代码覆盖闭环。** 用未读文件、部分读取、后续只改一处、文件删除或不可读，以及无代码的交付验证覆盖与结论。浏览器通过时，仍应能独立看出代码评审是否完整。
-2. **优先补齐能改变下一步决定的差异。** 用“执行受阻且文件未变”“只交调查报告”“自测发现新问题”“同一任务换方案”分别检查状态、帮助、评审和修复入口；对带额外重点的计划及成果评审，验证其余验收项仍有结论。
-3. **把工程检查与证据交接一并验证。** 先以已合并的五项设计与项目检查为基线，再单独评估 #24 的十一项。选一个同时涉及接口迁移、失败恢复和文档的任务，从计划到成果报告核对同一份验收要求、命令、退出码及偏离理由。
-4. **用重复运行和长任务分别衡量稳定性与上下文。** 并发写入、丢回执、锁占用可统计每组失败次数；长计划多轮修订可统计输出量、旧决定保留情况与补读成本。常规矩阵、压力运行与终端实测各自留存结果。
-5. **回退另行定案。** 决定原文保留范围、容量、冲突处理和恢复后状态，再用有 Git 和无 Git 的独立夹具验收。此前继续沿用项目备份及同任务重新规划。
+### 第四批 · 快照、项目配置与升级
+
+| 核对项与参考依据 | Codex 基线及对应实现 | 批次验收 |
+| --- | --- | --- |
+| Git 可选，快照记录增加、删除、类型、可执行位和工作区漂移。[文件快照][ref-snapshot] | 已按文件指纹核对交付、评审和执行前基线，包括未跟踪文件和符号链接。[快照][snapshot] · [覆盖回归][coverage-tests] · [启动前漂移][launch-tests] | 用 Git 和普通文件夹的同一夹具检查改名、增删、类型变化、执行位；保留启动前最后一次核对。 |
+| 文件与目录排除、按项目类型识别生成目录、规则哈希及升级后重新评审。[配置规则][ref-internals] | Codex 使用固定排除，技能升级改变工作区指纹，可使旧评审失效。[快照][snapshot] · [安装说明][kit-guide] | 待验规则替换、无效路径、路径匹配范围、排除生成的测试数据库、规则变动旧票失效。状态和报告披露实际排除项。 |
+| 受限的文本原文备份。参考版单文件 1 MiB、每快照新增 32 MiB、按哈希去重，并记录跳过原因。[参考实现][ref-snapshot] | Codex 基线只记录指纹，缺可取回的原文。[快照][snapshot] | 待验 UTF-8、二进制、预算外、重复内容及未提交的文本，记录可恢复范围。交互式回退属于单独提案。 |
+| 配置发现、旧任务与升级，系统别名及本机 CLI 路径。[内部约定][ref-internals] | Codex 使用项目内 `.agents/skills` 和 `.codex-workflow`，能打开旧任务、检查混装，识别物理根路径。[命令入口][cli] · [旧任务回归][store-tests] · [路径回归][transport-tests] | 待验缺省与损坏配置、旧计划／报告、升级后仍可选择任务，以及过期票据显示的补验路径。Claude 专有的历史目录和机器路径由原宿主管理。 |
+
+### 第五批 · 长运行、传输与恢复
+
+| 核对项与参考依据 | Codex 基线及对应实现 | 批次验收 |
+| --- | --- | --- |
+| 长任务等待、进度和子进程退出，识别残留管道。[运行约定][ref-runtime] | 有 App Server 运行事件和中断后恢复交付。子进程退出、已交付、自测或评审通过分别留证。[传输][transport] · [恢复回归][runner-tests] | 待验轮询同一运行、运行结束仍有管道、最后输出和后续文件变化、取消前后是否已发送。保留部分写入，状态明确下一步。 |
+| 丢回执、明确未发送、线程丢失、占用和跨会话接管。[恢复规则][ref-resume] | 写入前调度日志、历史读取、已保存响应和文件指纹参与判断；只有已证实未发送才可自动重试。[运行回归][runner-tests] · [传输回归][transport-tests] | 待验接管保留原 run，旧会话不能回答新问题；明确丢失与暂时占用分流，重建须明确选择。核查启动前失败、已发未确认、完成未落盘三条路径。 |
+| 只读沙箱、写入审批、实际模型和可选传输。参考版默认 App Server，可配置 `codex exec` 回退，回退遇到需额外审批的操作即失败。[参考传输与权限][ref-internals] | Codex 基线要求支持 App Server 的 CLI。计划评审只读，写入受宿主审批约束，子阶段校验启动设置并记录实际模型和推理强度。[传输][transport] · [模型回归][runner-tests] | 保留启动设置不符、批准与拒绝、提问时子进程退出的回归。补验当前宿主的审批路径，记录 App Server 不可用时的诊断与实际可用的回退方式。Claude 权限钩子由 Codex 宿主审批替代。 |
+| 锁和占用、并发写入及恢复所有权。[运行约定][ref-runtime] | 同一工作区只允许一个写入者，已测试并发占用、短锁持有者退出、原子保存和失败回滚。[状态回归][store-tests] | 待验短期占用重试到截止、活进程不可解锁、死进程恢复和锁内快照重验。第六批在多个平台重复最易抖动的场景。 |
+
+### 第六批 · 压力、文档、上下文预算与发布
+
+| 核对项与参考依据 | Codex 基线及对应实现 | 批次验收 |
+| --- | --- | --- |
+| 离线矩阵与可选压力工作流。参考压力可选平台、用例和次数，默认每组 20 次。[参考压力工作流][ref-stress] | 已有三平台 × Node 20/22 六项常规 CI，以及并发、丢回执、启动漂移用例。[常规 CI][ci] · [并发][store-tests] · [漂移][launch-tests] | 待验独立手动压力入口、平台与用例选择、重复计数和失败定位。分别记录本仓常规 CI 与重复运行次数。 |
+| 按阶段读取、入口字节预算、小输出及长计划局部编辑。[分发完整性测试][ref-manifest-tests] · [输出测试][ref-output-tests] | 已有按需浏览器规则、命令目录与安装哈希；保存和上下文读取仍可返回完整对象。[总入口][skill] · [分发校验][manifest] | 待验逐入口实际读取链和字节上限，含浏览器／工程规则的条件加载；记录同一份长计划迭代的输入输出量、可按需查看的详情及保留的决定。 |
+| 安装、升级、使用示例、中文、真实路径与实际终端复验。[参考安装与手测][ref-manual] | README、清单、UTF-8 中文入口、终端和浏览器实测可查。`doctor` 检查混装和宿主能力。[安装说明][kit-guide] · [终端实测][terminal] · [清单][manifest] | 安装到干净的 Git／非 Git 项目；复验中文路径、既有项目技能、历史任务、诊断及六项 CI。发布说明记录升级影响、实际运行环境和未验证面。 |
+
+## 已确认的宿主差异与历史提案
+
+- **角色、模型和身份。** Codex 主会话负责规划、修订、成果评审及产品问答，独立 CLI 负责计划评审、实现和修复。模型、推理强度和审批方按当前 Codex 会话及运行实况记录。保留阶段分工，同时使用 Codex 自身的技能发现、任务根目录、原生审批和会话恢复方式。[命令与模型][kit-guide] · [传输实现][transport]
+- **回退。** 参考讨论涉及撤销最近写入或整轮实现、冲突提示与人工确认。两端发布入口均没有交互式回退。第四批处理快照及可取回原文的范围；同一任务改方案时需在计划里说明旧改动的处置方式。[参考主线命令][ref-commands] · [历史对照][previous]
+- **历史范围。** 自动生成 Release 安装包、单模型与交叉模型效果对比、自动归因或清理外部插件进程、要求所有设计正文移出计划，均只出现在此前讨论或建议中。公开历史保留原先的 PR 线索、五项到十一项的演进，以及逐文件回归的起点。[历史对照][previous] · [参考变更记录][ref-changes]
+
+[ref-main]: https://github.com/AlexKuai/chatgpt-claude-workflow-kit/tree/69f4470cb0ee1d2e10f23dd9a133187524ab1c7e
+[ref-13]: https://github.com/AlexKuai/chatgpt-claude-workflow-kit/pull/25
+[ref-commands]: https://github.com/AlexKuai/chatgpt-claude-workflow-kit/blob/69f4470cb0ee1d2e10f23dd9a133187524ab1c7e/.claude/skills/chatgpt/references/commands.md
+[ref-goal]: https://github.com/AlexKuai/chatgpt-claude-workflow-kit/blob/69f4470cb0ee1d2e10f23dd9a133187524ab1c7e/.claude/scripts/goal-contract.mjs
+[ref-execution]: https://github.com/AlexKuai/chatgpt-claude-workflow-kit/blob/69f4470cb0ee1d2e10f23dd9a133187524ab1c7e/.claude/skills/chatgpt/references/execution.md
+[ref-choice]: https://github.com/AlexKuai/chatgpt-claude-workflow-kit/blob/69f4470cb0ee1d2e10f23dd9a133187524ab1c7e/.claude/skills/chatgpt/references/review-choice.md
+[ref-plan-review]: https://github.com/AlexKuai/chatgpt-claude-workflow-kit/blob/69f4470cb0ee1d2e10f23dd9a133187524ab1c7e/.claude/skills/chatgpt/references/review-plan.md
+[ref-result]: https://github.com/AlexKuai/chatgpt-claude-workflow-kit/blob/69f4470cb0ee1d2e10f23dd9a133187524ab1c7e/.claude/skills/chatgpt/references/review-result.md
+[ref-guide]: https://github.com/AlexKuai/chatgpt-claude-workflow-kit/blob/69f4470cb0ee1d2e10f23dd9a133187524ab1c7e/README.zh-CN.md
+[ref-planning]: https://github.com/AlexKuai/chatgpt-claude-workflow-kit/blob/69f4470cb0ee1d2e10f23dd9a133187524ab1c7e/.claude/skills/chatgpt/references/planning.md
+[ref-resume]: https://github.com/AlexKuai/chatgpt-claude-workflow-kit/blob/69f4470cb0ee1d2e10f23dd9a133187524ab1c7e/.claude/skills/chatgpt/references/resume.md
+[ref-draft]: https://github.com/AlexKuai/chatgpt-claude-workflow-kit/blob/69f4470cb0ee1d2e10f23dd9a133187524ab1c7e/.claude/skills/chatgpt/references/claude-planning.md
+[ref-runtime]: https://github.com/AlexKuai/chatgpt-claude-workflow-kit/blob/69f4470cb0ee1d2e10f23dd9a133187524ab1c7e/.claude/skills/chatgpt/references/codex-run.md
+[ref-output]: https://github.com/AlexKuai/chatgpt-claude-workflow-kit/blob/69f4470cb0ee1d2e10f23dd9a133187524ab1c7e/.claude/scripts/output-view.mjs
+[ref-engineering]: https://github.com/AlexKuai/chatgpt-claude-workflow-kit/blob/69f4470cb0ee1d2e10f23dd9a133187524ab1c7e/.claude/skills/chatgpt/references/engineering.md
+[ref-internals]: https://github.com/AlexKuai/chatgpt-claude-workflow-kit/blob/69f4470cb0ee1d2e10f23dd9a133187524ab1c7e/.claude/skills/chatgpt/references/internals.md
+[ref-review]: https://github.com/AlexKuai/chatgpt-claude-workflow-kit/blob/69f4470cb0ee1d2e10f23dd9a133187524ab1c7e/.claude/skills/chatgpt/references/review.md
+[ref-browser]: https://github.com/AlexKuai/chatgpt-claude-workflow-kit/blob/69f4470cb0ee1d2e10f23dd9a133187524ab1c7e/.claude/skills/chatgpt/references/review-browser.md
+[ref-changes]: https://github.com/AlexKuai/chatgpt-claude-workflow-kit/blob/69f4470cb0ee1d2e10f23dd9a133187524ab1c7e/CHANGELOG.md
+[ref-snapshot]: https://github.com/AlexKuai/chatgpt-claude-workflow-kit/blob/69f4470cb0ee1d2e10f23dd9a133187524ab1c7e/.claude/scripts/file-snapshot.mjs
+[ref-stress]: https://github.com/AlexKuai/chatgpt-claude-workflow-kit/blob/69f4470cb0ee1d2e10f23dd9a133187524ab1c7e/.github/workflows/stress.yml
+[ref-manifest-tests]: https://github.com/AlexKuai/chatgpt-claude-workflow-kit/blob/69f4470cb0ee1d2e10f23dd9a133187524ab1c7e/validation/kit-manifest.test.mjs
+[ref-output-tests]: https://github.com/AlexKuai/chatgpt-claude-workflow-kit/blob/69f4470cb0ee1d2e10f23dd9a133187524ab1c7e/validation/output-view.test.mjs
+[ref-manual]: https://github.com/AlexKuai/chatgpt-claude-workflow-kit/blob/69f4470cb0ee1d2e10f23dd9a133187524ab1c7e/MANUAL-TEST.md
+[kit-main]: https://github.com/AlexKuai/codex-workflow-kit/tree/05fee98b18c8c878bc8ab5d218671c03eefd35a9
+[kit-pr4]: https://github.com/AlexKuai/codex-workflow-kit/pull/4
+[previous]: https://github.com/AlexKuai/codex-workflow-kit/blob/05fee98b18c8c878bc8ab5d218671c03eefd35a9/validation/WORKFLOW-COMPARISON.md
+[commands]: ../.agents/skills/kit/scripts/commands.mjs
+[cli-tests]: cli.test.mjs
+[contract-tests]: contracts.test.mjs
+[routing-tests]: routing.test.mjs
+[store]: ../.agents/skills/kit/scripts/store.mjs
+[runner]: ../.agents/skills/kit/scripts/runner.mjs
+[coverage-smoke]: REVIEW-COVERAGE-SMOKE.md
+[store-tests]: store.test.mjs
+[protocol]: ../.agents/skills/kit/references/protocol.md
+[cli]: ../.agents/skills/kit/scripts/kit.mjs
+[runner-tests]: runner.test.mjs
+[terminal]: V2-TERMINAL-SMOKE.md
+[workflow]: V2-WORKFLOW-SMOKE.md
+[coverage-tests]: coverage.test.mjs
+[browser]: ../.agents/skills/kit/references/browser.md
+[browser-smoke]: BROWSER-SMOKE.md
+[snapshot]: ../.agents/skills/kit/scripts/snapshot.mjs
+[launch-tests]: launch-snapshot.test.mjs
+[kit-guide]: ../README.md
+[transport-tests]: transport.test.mjs
+[transport]: ../.agents/skills/kit/scripts/transport.mjs
+[ci]: ../.github/workflows/test.yml
+[skill]: ../.agents/skills/kit/SKILL.md
+[manifest]: manifest.mjs

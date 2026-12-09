@@ -205,32 +205,27 @@ async function main() {
     }
     fail('当前主会话未绑定任务，请使用 $kit-new <需求描述> 或 $kit-use <任务ID>');
   }
-  if (action === 'plan') return store.continuePlan(root, id, p.focus ?? p.requirement ?? '');
+  if (action === 'plan') return store.continuePlan(root, id, p.focus ?? p.requirement ?? '', p);
   let state = store.readTask(root, id);
   const update = (fn) => store.updateTask(root, id, fn);
   if (action === 'recover-lock') return store.recoverStateLock(root, id);
   const unanswered = state.questions.filter((q) => !q.answer && !q.closed);
   const summary = () => {
     const lastRun = state.runs?.at(-1);
-    const { implementation, repair, currentHash } = store.statusGates(root, id, state);
+    const { implementation, repair, currentHash, advice } = store.statusGates(root, id, state);
     const previous = state.resultReview;
     const lastCoverage = previous?.coverageVersion === 1 && Array.isArray(previous.coverage?.files) ? previous.coverage : null;
-    const verdict = (review) => {
+    const planVerdict = () => {
+      const review = state.planReview;
       if (!review) return 'none';
-      if (
-        review.version !== state.plan?.version ||
-        (review.kind === 'result' && review.deliveryId !== state.delivery?.id)
-      )
-        return 'stale';
+      if (review.version !== state.plan?.version) return 'stale';
       if (!currentHash) return 'unverified';
-      if (currentHash !== review.hash) return 'stale';
-      if (review.kind === 'result' && !lastCoverage) return 'unverified';
-      return review.status;
+      return currentHash === review.hash ? review.status : 'stale';
     };
-    const planReview = verdict(state.planReview);
-    const resultReview = verdict(state.resultReview);
+    const planReview = planVerdict();
+    const resultReview = ['current', 'incomplete'].includes(advice.status) ? state.resultReview.status : advice.status;
     return {
-      ...store.taskSummary(state, id, { planReview, resultReview, implementation, repair, live: runner.runIsLive(state.run) }),
+      ...store.taskSummary(state, id, { planReview, resultReview, implementation, repair, advice, live: runner.runIsLive(state.run) }),
       taskId: id,
       hostSessionId: store.sessionId(),
       childThreadId: state.run ? (state.run.threadId ?? null) : (lastRun?.threadId ?? null),
@@ -239,6 +234,9 @@ async function main() {
       taskDir: store.taskDir(root, id),
       planVersion: state.plan?.version ?? null,
       planArtifact: state.plan?.artifact,
+      contract: state.plan?.contract ?? null,
+      planningAdvice: advice,
+      contractWarnings: state.delivery?.contractWarnings ?? [],
       model: state.model
         ? {
             model: state.model.model,
@@ -277,17 +275,7 @@ async function main() {
   };
   if (action === 'help') {
     const task = summary();
-    let next;
-    if (task.draft || task.run || task.pending.length) next = '$kit-resume';
-    else if (!state.plan) next = '$kit-plan';
-    else if (state.delivery?.planVersion === state.plan.version) {
-      if (task.repair.ok) next = '$kit-fix';
-      else if (task.resultReview === 'passed') next = '验收已通过，可用 $kit-new 开始另一项任务';
-      else next = '$kit-review-result';
-    } else if (task.implementation.ok) next = '$kit-implement';
-    else
-      next = ['blocked', 'changes-requested'].includes(task.planReview) ? '$kit-revise-plan' : '$kit-review-plan';
-    return { commands, task, next };
+    return { commands, task, next: task.nextCommand };
   }
   if (action === 'resume' && ['implement', 'fix'].includes(state.run?.action) && !runner.runIsLive(state.run)) {
     const recovery = await withRunEvents(deps => runner.resumeWrite(root, id, deps));
@@ -351,10 +339,7 @@ async function main() {
     if (action === 'review') {
       return store.beginReview(root, id, 'result', { draft: true, returnDraft: true, focus: p.focus ?? '' });
     }
-    return update((s) => {
-      if (s.run || s.draft || s.plan.version !== state.plan.version) fail('任务已变化');
-      return (s.draft = { phase: action, taskId: id, draftRevision: s.revision + 1, baseVersion: s.plan.version, focus: p.focus ?? '' });
-    });
+    return store.beginRevision(root, id, p.focus ?? '');
   }
   if (action === 'save-plan' || action === 'save-review') {
     const draft = state.draft;

@@ -29,9 +29,10 @@ function configuredTask(t) {
   savePlan(root, id, {
     baseVersion: 0,
     markdown: 'Write note',
-    scope: ['note.txt'],
-    acceptance: ['text present'],
-    deliverables: [{ id: 'D1', description: 'note' }],
+    contract: {
+      kind: 'modify', deliverables: [{ id: 'D1', description: 'note' }],
+      allowedChanges: ['note.txt'], excludedChanges: [], acceptanceCriteria: ['text present'],
+    },
   });
   updateTask(root, id, (s) => {
     s.model = { model: 'm', effort: 'low', source: 'confirmed', hostThreadId };
@@ -244,9 +245,10 @@ test('child review, implementation, result review and targeted fix form a manual
   const id = createTask(root, 'Create the greeting', hostThreadId);
   savePlan(root, id, {
     markdown: 'Create a greeting',
-    deliverables: [{ id: 'D1', description: 'Greeting' }],
-    scope: ['hello.txt'],
-    acceptance: ['The file says hello'],
+    contract: {
+      kind: 'modify', deliverables: [{ id: 'D1', description: 'Greeting' }],
+      allowedChanges: ['hello.txt'], excludedChanges: [], acceptanceCriteria: ['The file says hello'],
+    },
     baseVersion: 0,
   });
   updateTask(root, id, (s) => {
