@@ -1,6 +1,5 @@
 import { spawn } from 'node:child_process';
-import { createReadStream } from 'node:fs';
-import { mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -8,9 +7,8 @@ import { nativeCommand } from './transport.mjs';
 import { commandObservation } from './command-evidence.mjs';
 import { childGroup, watchChild } from './child-lifecycle.mjs';
 
-const uuid7 = /^[\da-f]{8}-[\da-f]{4}-7[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i;
+import { checkHostScope, hostRecord, journal, uuid7 } from './session-record.mjs';
 const samePath = (a, b) => typeof a === 'string' && typeof b === 'string' && path.isAbsolute(a) && path.relative(a, b) === '';
-const home = () => process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
 const featureArgs = ['apps', 'plugins', 'browser_use', 'computer_use', 'hooks', 'skill_mcp_dependency_install',
   'multi_agent', 'multi_agent_v2'].flatMap(name => ['--disable', name]);
 
@@ -20,51 +18,6 @@ export function requireExecSettings(model, effort) {
     throw Error('请核实当前主会话的模型 ID 和思考强度。');
   }
   return effort;
-}
-
-// Inspect only the native record for this UUID. A UUIDv7 gives its creation
-// date; probe adjacent dates for timezone differences. Never open other threads.
-async function journal(id, active) {
-  if (!uuid7.test(id ?? '')) return null;
-  const created = Number.parseInt(id.replaceAll('-', '').slice(0, 12), 16);
-  const files = [];
-  for (const offset of [-1, 0, 1]) {
-    const day = new Date(created + offset * 86400000).toISOString().slice(0, 10).split('-');
-    const dir = path.join(home(), 'sessions', ...day);
-    const entries = await readdir(dir, { withFileTypes: true }).catch(error => {
-      if (error.code === 'ENOENT') return [];
-      throw error;
-    });
-    for (const entry of entries) {
-      if (entry.isFile() && entry.name.startsWith('rollout-') && entry.name.endsWith('-' + id + '.jsonl')) {
-        files.push(path.join(dir, entry.name));
-      }
-    }
-  }
-  if (files.length !== 1) return null;
-  const input = createReadStream(files[0], { encoding: 'utf8' });
-  const lines = createInterface({ input, crlfDelay: Infinity });
-  let meta, context, contexts = 0, current;
-  try {
-    for await (const line of lines) {
-      if (!/"type"\s*:\s*"(?:session_meta|turn_context|event_msg)"/u.test(line)) continue;
-      const { type, payload } = JSON.parse(line);
-      if (type === 'session_meta') meta = payload;
-      if (type === 'turn_context') { context = payload; contexts++; }
-      if (type === 'event_msg') {
-        if (payload.type === 'task_started') current = payload.turn_id;
-        if (['task_complete', 'turn_aborted'].includes(payload.type) && current === payload.turn_id) current = null;
-      }
-    }
-  } finally { lines.close(); input.destroy(); }
-  if (meta?.id !== id || !context?.turn_id || !samePath(meta.cwd, context.cwd)) return null;
-  if (active ? current !== context.turn_id : contexts !== 1 || meta.source !== 'exec') return null;
-  return { meta, context };
-}
-
-async function hostRecord() {
-  if (process.env.CODEX_KIT_CHILD === '1') return null;
-  return journal(process.env.CODEX_THREAD_ID, true).catch(() => null);
 }
 
 // Probes never run a model turn. MCP inventory can contain secrets. Discard
@@ -105,26 +58,6 @@ export async function inspectExec({ cwd, command = nativeCommand(), signal }) {
   return { cli: version, cliVersion: match[1], cliPath: command[0] === process.execPath && command[1] ? command[1] : command[0],
     hostSettings, model: null, effort: null, models: [], catalogAvailable: false,
     requiresOpenaiAuth: null, accountType: null, playwrightConfigured: null };
-}
-
-function checkHostScope(host, cwd, writing) {
-  if (!host) {
-    throw Error('无法核实当前主会话的文件读写权限，已停止 exec 派发。');
-  }
-  const { context } = host;
-  const mode = context.sandbox_policy?.type;
-  if (mode === 'danger-full-access' && context.file_system_sandbox_policy?.kind !== 'restricted') return;
-  const entries = context.file_system_sandbox_policy?.entries;
-  if (!['workspace-write', 'read-only'].includes(mode) || !Array.isArray(entries) ||
-      !entries.some(e => e.path?.type === 'special' && e.path.value?.kind === 'root' && e.access === 'read') ||
-      entries.some(e => !['read', 'write'].includes(e.access))) throw Error('exec 无法复现当前主会话的文件读取限制。');
-  if (!writing) return;
-  const protectedPaths = ['.git', '.agents', '.codex', '.aws'].map(name => path.join(cwd, name));
-  if (mode !== 'workspace-write' || !samePath(context.cwd, cwd) ||
-      !entries.some(e => e.access === 'write' && samePath(e.path?.path, cwd)) ||
-      entries.some(e => e.access === 'read' && e.path?.type === 'path' && !protectedPaths.some(p => samePath(p, e.path.path)))) {
-    throw Error('当前主会话未授予可由 exec 复现的项目写入权限。');
-  }
 }
 
 async function isolatedMcpArgs(command, cwd, signal) {

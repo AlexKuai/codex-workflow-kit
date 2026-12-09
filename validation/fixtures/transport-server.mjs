@@ -3,9 +3,13 @@ import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { daemonFixture } from './daemon-channel.mjs';
 
 const [scenario, log] = process.argv.slice(2);
-const send = value => console.log(JSON.stringify(value));
+const proxy = process.argv.at(-1) === 'proxy';
+if (proxy && !scenario.startsWith('native-')) process.exit(1);
+const endpoint = proxy ? daemonFixture() : { input: process.stdin, send: value => console.log(JSON.stringify(value)) };
+const send = endpoint.send;
 const threadId = 'kit-thread';
 const turnId = 'kit-turn';
 const notify = (method, body) => send({ method, params: { threadId, turnId, ...body } });
@@ -23,7 +27,7 @@ if (scenario === 'send-tail') {
   setTimeout(() => clearInterval(holder), 30_000).unref();
 }
 
-for await (const line of createInterface({ input: process.stdin })) {
+for await (const line of createInterface({ input: endpoint.input })) {
   const message = JSON.parse(line);
   appendFileSync(log, line + '\n');
   const { id, method, params } = message;
@@ -44,6 +48,12 @@ for await (const line of createInterface({ input: process.stdin })) {
     }
     case 'account/read': reply({ account: { type: 'chatgpt', email: 'private@invalid.local' }, requiresOpenaiAuth: true }); break;
     case 'thread/read':
+      if (scenario === 'host-read-error') { send({ id, error: { message: 'access denied' } }); break; }
+      if (params.threadId === process.env.CODEX_THREAD_ID && !['live-host', 'unloaded-host'].includes(scenario)) {
+        reply({ thread: { id: params.threadId, cwd: process.cwd(), originator: 'codex-tui', path: process.env.KIT_FIXTURE_HOST_PATH,
+          status: { type: 'notLoaded' } } });
+        break;
+      }
       if (scenario.startsWith('missing-') && scenario !== 'missing-resume') {
         const target = scenario === 'missing-other' ? params.threadId + '-other' : params.threadId;
         send({ id, error: { message: 'no rollout found for thread id ' + target } });
@@ -68,18 +78,20 @@ for await (const line of createInterface({ input: process.stdin })) {
         {type: 'agentMessage', phase: 'final_answer', text: '{"ok":true}'},
       ]}] } : {}),
       status: {type: scenario === 'unloaded-host' ? 'notLoaded' : 'active'},
-      originator: ['live-host','unloaded-host','foreign'].includes(scenario) ? 'codex-tui' : 'codex-workflow-kit' } }); break;
+      threadSource: proxy && scenario !== 'native-untagged' ? 'codex-workflow-kit' : null,
+      originator: proxy || ['live-host','unloaded-host','foreign'].includes(scenario) ? 'codex-tui' : 'codex-workflow-kit' } }); break;
     case 'thread/start':
     case 'thread/resume':
       if (scenario === 'missing-resume') {
         send({ id, error: { message: 'no rollout found for thread id ' + params.threadId } });
         break;
       }
-      reply({ thread: { id: threadId }, cwd: process.cwd(), model: 'second', reasoningEffort: scenario === 'wrong-effort' ? 'low' : 'high',
+      reply({ thread: { id: threadId, threadSource: scenario === 'native-untagged' ? null : params.threadSource }, cwd: process.cwd(), model: 'second', reasoningEffort: scenario === 'wrong-effort' ? 'low' : 'high',
         runtimeWorkspaceRoots: scenario === 'wider-runtime' ? [process.cwd(), path.dirname(process.cwd())] : [process.cwd()],
         sandbox: { type: scenario === 'wider' ? 'dangerFullAccess' : params.sandbox === 'workspace-write' ? 'workspaceWrite' : 'readOnly',
           writableRoots: scenario === 'wider-write' ? [path.dirname(process.cwd())] : [] },
-        approvalsReviewer: 'auto_review', approvalPolicy: params.approvalPolicy || 'on-request' });
+        approvalsReviewer: scenario === 'wrong-reviewer' ? 'user' : params.approvalsReviewer ?? 'user',
+        approvalPolicy: scenario === 'wrong-policy' ? 'never' : params.approvalPolicy ?? 'on-request' });
       break;
     case 'mcpServerStatus/list':
       reply({ data: [{ name: 'external', runtimeStatus: scenario === 'leaky' ? 'ready' : 'disabled',
@@ -88,6 +100,30 @@ for await (const line of createInterface({ input: process.stdin })) {
     case 'turn/start':
       if (scenario === 'lost-ack') process.exit(7);
       reply({ turn: { id: turnId } });
+      if (scenario.startsWith('native-')) {
+        const file = scenario === 'native-file';
+        const itemId = 'native-item';
+        const id = 13;
+        const req = { id, method: file ? 'item/fileChange/requestApproval' : 'item/commandExecution/requestApproval',
+          params: { threadId, turnId, itemId, ...(file ? {} : { command: 'secret-command', cwd: process.cwd() }) } };
+        if (file) notify('item/started', { item: { id: itemId, type: 'fileChange', changes: [{path:'secret-file'}] } });
+        if (scenario === 'native-wide') req.params.networkApprovalContext = {host:'secret-host'};
+        if (scenario === 'native-permissions') req.method = 'item/permissions/requestApproval';
+        if (scenario === 'native-wrong-turn') req.params.turnId = 'stale';
+        if (scenario === 'native-foreign') send({ ...req, id:'foreign', params: { ...req.params, threadId:'other' } });
+        send(req);
+        if (scenario === 'native-replay') send(req);
+        if (scenario === 'native-conflict') send({ ...req, params: { ...req.params, command: 'other-command' } });
+        notify('serverRequest/resolved', { threadId:'foreign', requestId:id });
+        notify('serverRequest/resolved', { turnId:'foreign', requestId:id });
+        if (scenario !== 'native-cancel') setTimeout(() => {
+          notify('serverRequest/resolved', { requestId: id });
+          if (scenario !== 'native-withdraw') notify('item/completed', { item: { id:itemId,
+            type:file ? 'fileChange' : 'commandExecution', status:scenario === 'native-deny' ? 'declined' : 'completed' } });
+          finish();
+        }, 85);
+        break;
+      }
       if (scenario === 'early-exit') process.exit(7);
       if (scenario === 'quiet-exit') process.exit(0);
       if (scenario === 'no-receipt') {
@@ -161,7 +197,13 @@ for await (const line of createInterface({ input: process.stdin })) {
       }
       else if (scenario !== 'hang') finish();
       break;
-    case 'turn/interrupt': reply({}); break;
+    case 'turn/interrupt':
+      if (scenario === 'native-cancel') setTimeout(() => {
+        appendFileSync(log, '{"fixture":"interrupt-answered"}\n');
+        reply({});
+      }, 65);
+      else reply({});
+      break;
     case undefined:
       if (id === 'ask' || id === 'approve') finish();
       if (scenario === 'withdraw' && id === '7') setTimeout(finish, 100);

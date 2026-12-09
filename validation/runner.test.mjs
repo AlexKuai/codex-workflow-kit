@@ -60,6 +60,9 @@ test('a write records Kit changes even outside project snapshot scope; recap sel
       verification: [], deliverables: [{ id: 'D1', status: 'blocked', evidence: 'no note' }], unfinished: ['note'] }) };
   };
   const report = await execute(root, id, 'implement', { skipReview: true }, { inspect, transport });
+  assert.equal(report.childExecution.status, 'blocked');
+  assert.equal(report.childExecution.receiptSource, 'child-response');
+  assert.equal(readTask(root, id).runs.at(-1).status, 'blocked');
   assert.equal(report.changesDetected, false);
   assert.deepEqual(report.kitFilesChanged, ['kit-new/SKILL.md']);
   assert.ok(report.contractWarnings.some(w => w.includes('kitFilesChanged')));
@@ -169,6 +172,8 @@ test('only the selected, confirmed failed and unchanged implementation can be re
     }) };
   } });
   assert.equal(completed.outcome, 'completed');
+  assert.deepEqual(completed.childExecution, { status: 'completed', receiptSource: 'child-response',
+    executor: 'independent-cli', threadId: 'second-writer', runId: completed.id });
   assert.equal(readTask(root, id).delivery.id, completed.id);
   assert.notEqual(completed.id, delivery.id);
   assert.equal(gate(root, id, 'implement', retry).ok, false);
@@ -443,6 +448,9 @@ test('resume recovers a completed report from history after a lost acknowledgeme
   assert.equal(result.delivery.status, 'needs-review');
   assert.equal(result.delivery.markdown, noteReport.markdown);
   assert.equal(result.delivery.changesDetected, false);
+  assert.equal(result.delivery.childExecution.status, 'completed');
+  assert.equal(result.delivery.childExecution.receiptSource, 'child-history');
+  assert.equal(readTask(root, id).runs.at(-1).error, 'disconnected');
   assert.equal(readTask(root, id).runs.at(-1).recovery.turnId, 'actual-turn');
 });
 
