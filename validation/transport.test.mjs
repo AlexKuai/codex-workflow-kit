@@ -253,7 +253,8 @@ test('browser review inherits native approvals, isolates Playwright and verifies
   const { host, options, messages } = await setup(t, 'native-browser');
   host.write({ settings: { ...host.context, sandbox_policy: { type: 'read-only' } } });
   const approvals = [], observed = [], checkpoints = [];
-  await runCodex({ ...options, browserReview: true, resultReview: true, threadId: 'kit-thread',
+  const browserOutputDir = path.join(options.cwd, '.codex-workflow', 'tasks', 'evidence');
+  await runCodex({ ...options, browserOutputDir, browserReview: true, resultReview: true, threadId: 'kit-thread',
     onApproval: e => approvals.push(e), onObservation: e => observed.push(e),
     onProgress: e => { if (e.kind === 'review-checkpoint') checkpoints.push(e.text); } });
   const wire = await messages();
@@ -264,7 +265,7 @@ test('browser review inherits native approvals, isolates Playwright and verifies
   assert.equal(started.sandbox, 'read-only');
   assert.equal(started.config['mcp_servers.external.enabled'], false);
   assert.equal(started.config['mcp_servers.playwright.enabled'], undefined);
-  assert.deepEqual(started.config['mcp_servers.playwright.args'], ['-y', '@playwright/mcp@latest', '--isolated']);
+  assert.deepEqual(started.config['mcp_servers.playwright.args'], ['-y', '@playwright/mcp@latest', '--isolated', '--output-dir', browserOutputDir]);
   assert.deepEqual(checkpoints, ['Inspecting review page.']);
   assert.deepEqual(approvals.map(e => e.status), ['pending', 'resolved', 'approved']);
   assert.ok(!wire.some(m => m.id === 44 && ('result' in m || 'error' in m)));

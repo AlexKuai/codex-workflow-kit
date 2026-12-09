@@ -25,6 +25,21 @@ export function projectChecksView(root) {
   catch (error) { return { error: error.message }; }
 }
 
+export function compareCheckEvidence(delivery, review) {
+  const recorded = delivery.commandSummary;
+  const declared = review.namedChecks ?? [];
+  const unavailable = { verification: 'unverified', ran: 0, lastExitCode: null };
+  const result = row => row ? { status: row.status, exitCode: row.exitCode, evidence: row.evidence } : null;
+  return [...declared, ...review.projectCheckReview.missing].map(({ name, command }) => {
+    const same = row => row.name === name && JSON.stringify(row.command) === JSON.stringify(command);
+    const author = delivery.namedChecks?.find(same);
+    const observed = recorded?.source === 'host-journal' && recorded.checks.find(same);
+    return { name, command, author: result(author), observed: observed ?
+      { verification: observed.verification, ran: observed.ran, lastExitCode: observed.lastExitCode } : unavailable,
+      reviewer: result(declared.find(same)), reviewerObserved: review.reviewerCommandChecks?.find(same) ?? unavailable };
+  });
+}
+
 export function namedCheckStatus(checks, rows = []) {
   if (!Array.isArray(rows)) throw Error('namedChecks 需要逐项检查记录。');
   const pending = new Map(checks.map(check => [check.name, check.command]));

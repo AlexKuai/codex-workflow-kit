@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { reviewText } from './fixtures/review-input.mjs';
 import { test } from 'node:test';
 import { askHost, answerQuestions } from '../.agents/skills/kit/scripts/questions.mjs';
 import { compactOutput } from '../.agents/skills/kit/scripts/output-view.mjs';
@@ -119,7 +120,7 @@ test('suggestions require current, explicit scope approval and stage attribution
   } });
   assert.equal(delivery.stageModel.source, 'child');
   const review = beginReview(root, id, 'result');
-  const finding = { id: 'R1', kind: 'suggestion', blocking: false, description: 'Clarify note', evidence: 'note.txt' };
+  const finding = { id: 'R1', kind: 'suggestion', severity: 'low', blocking: false, description: 'Clarify note', evidence: 'note.txt' };
   const approval = { inScope: true, userRequest: 'Please clarify this note', scopeEvidence: 'Text of note.txt', deliverableId: 'D1' };
   const report = { markdown: 'Checked note', findings: [finding], coverage: [{ path: 'note.txt', status: 'reviewed', evidence: 'Text' }] };
   for (const invalid of [{ ...approval, inScope: false }, { ...approval, deliverableId: 'D2' }, { ...approval, userRequest: '' }]) {
@@ -520,7 +521,7 @@ test('child review, implementation, result review and targeted fix form a manual
   assert.equal(calls[0].writing, false);
   assert.equal(calls[0].effort, 'high');
   assert.match(calls[0].prompt, /Check the greeting acceptance/);
-  assert.match(calls[0].prompt, /Use plain greeting text/);
+  assert.match(reviewText(calls[0].prompt, 'supplements'), /Use plain greeting text/);
   useTask(root, id, 'resumed-host');
   const resumedId = activeTask(root, 'resumed-host');
   const revision = beginRevision(root, resumedId);
@@ -564,7 +565,9 @@ test('child review, implementation, result review and targeted fix form a manual
   assert.equal(calls.length, 3);
   assert.match(calls[2].prompt, /R1/);
   assert.match(calls[2].prompt, /Only repair wrong greeting/);
-  for (const call of calls) {
+  assert.match(reviewText(calls[0].prompt, 'decisions'), /Use UTF-8 without BOM\./);
+  assert.ok(reviewText(calls[0].prompt, 'decisions').includes(q.id));
+  for (const call of calls.slice(1)) {
     assert.ok(call.prompt.includes('Use UTF-8 without BOM.'));
     assert.ok(call.prompt.includes(q.id));
   }

@@ -97,7 +97,7 @@ $kit-review-result 复测上一轮的键盘导航问题
 
 成果通过后，如果你明确批准范围内的小调整，评审会保留你的原话、对应交付项和编号。输入 `$kit-fix R1` 只执行该编号；不带参数时仍只修已确认缺陷。交付记录保留写入前后快照、主会话提供的验证结果和实际交付项，供独立评审复核。
 
-代码计划在“设计要点”中记录十三项工程维度。计划评审核对真实调用方，实现和修复说明实际偏差，成果评审再用代码和测试核实。纯文档任务按文档目标验收。混合交付还需核对说明、示例、配置和页面行为是否一致。PDF、Word 和图片分别记录已读范围和实际查看的页、图或帧。[工程维度](.agents/skills/kit/references/engineering.md) · [交付物取证示例](.agents/skills/kit/references/deliverables.md)
+代码计划在“设计要点”中记录十三项工程维度。独立计划评审核对源码和真实调用方，当前会话实现和修复时说明设计偏差，独立成果评审读取完整取证协议后复核代码和测试。重要设计缺项或过度设计至少记为中等严重度，另行说明是否阻塞。纯文档任务按文档目标验收。混合交付还需核对说明、示例、配置和页面行为是否一致。PDF、Word 和图片分别记录已读范围和实际查看的页、图或帧。[工程维度](.agents/skills/kit/references/engineering.md) · [交付物取证示例](.agents/skills/kit/references/deliverables.md)
 
 项目可以在 `.codex/kit.json` 声明命名检查。例如：
 
@@ -105,7 +105,7 @@ $kit-review-result 复测上一轮的键盘导航问题
 {"checks":[{"name":"单元测试","command":["npm","test"]}]}
 ```
 
-规划时会列入这些命令，实现和修复后由当前会话运行，成果评审时由独立 CLI 复跑。评审记录保留命令参数、退出码、输出或未执行的原因；即使实现方报告通过，评审方漏跑一项仍会得到 `incomplete`。配置有误时可用 `$kit-doctor` 或 `$kit-status` 查看原因。
+规划时会列入这些命令，实现和修复后由当前会话运行，成果评审时由独立 CLI 复跑。评审可对照作者报告、本轮能核实的命令记录及独立复跑结果。缺少可信记录时，作者的执行情况标为未证实。评审方漏跑一项时，整体验收为 `incomplete`。配置有误时可用 `$kit-doctor` 或 `$kit-status` 查看原因。
 
 ## 关闭终端后继续
 
@@ -142,7 +142,7 @@ codex resume <Codex主会话ID> --approve-for-me --enable default_mode_request_u
 
 独立浏览器评审的实测记录包括正式报告、等待审批时断开连接后的恢复，以及真实测试与离线测试分别覆盖的场景。[独立评审验收记录](validation/INDEPENDENT-REVIEW-SMOKE.md)
 
-日常技能调用按阶段读取说明并使用紧凑回执。修订长计划时，可读出指定行、局部替换并用原草稿凭据保存；需要核对时仍可取得完整计划、评审和决定原文。[入口读取预算](validation/READING-BUDGET.md) · [同一份长计划的两轮修订](validation/LONG-PLAN-SMOKE.md)
+实现和修复的紧凑回执保留本轮授权及待办，长计划、评审意见和文件清单可按回执凭据取回。独立评审按当前票据读取完整材料，代码、网页和文档分别加载适用的规则。修订长计划时，可读出指定行、局部替换并用原草稿凭据保存；需要核对时仍可取得完整计划、评审和决定原文。[入口读取预算](validation/READING-BUDGET.md) · [同一份长计划的两轮修订](validation/LONG-PLAN-SMOKE.md)
 
 每个 PR 在 Windows、Ubuntu、macOS 上分别运行 Node.js 20 和 22 的离线回归。需要反复检查锁等待、并发写入或派发前漂移时，在仓库根目录运行 `node validation/stress.mjs`，默认每例 20 次，也可从 GitHub Actions 选择平台、用例和次数。[压力测试用法](validation/STRESS.md) · [新装、升级和终端验收](validation/RELEASE-SMOKE.md)
 

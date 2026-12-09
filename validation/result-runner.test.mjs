@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { reviewIndex, reviewText } from './fixtures/review-input.mjs';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -36,7 +37,7 @@ test('result reviewer is read-only, separate from author and host, and owns its 
   const { root, id } = await delivered(t);
   const run = (threadId, extra = {}) => execute(root, id, 'review-result', {}, { inspect, transport: async o => {
     assert.equal(o.writing, false);
-    assert.match(o.prompt, /A note/);
+    assert.match(reviewText(o.prompt, 'delivery.markdown'), /A note/);
     await o.onThread(threadId, settings);
     return { threadId, ...settings, text: JSON.stringify({ ...report, ...extra }) };
   } });
@@ -88,6 +89,33 @@ test('unobserved browser claims and attempts to drop a browser requirement canno
   assert.equal(next.browser.required, true);
 });
 
+test('recovery rejects a receipt from changed materials and an explicit restart issues a new source', async t => {
+  const { root, id } = await delivered(t);
+  let old;
+  await assert.rejects(execute(root, id, 'review-result', {}, { inspect, transport: async o => {
+    old = reviewIndex(o.prompt);
+    await o.onThread('lost-reviewer', settings);
+    o.onTurnSending();
+    o.onTurnAcknowledged('completed-turn');
+    throw Error('disconnected');
+  } }), /disconnected/);
+  writeFileSync(old.materials.file, '{"sections":{}}');
+  const readTurn = async () => ({ status: 'completed', turnId: 'completed-turn', text: JSON.stringify(report) });
+  const recovery = await recoverReview(root, id, { readTurn });
+  assert.equal(recovery.next, 'inspect');
+  assert.match(recovery.evidence.receiptError, /指纹/);
+  assert.equal(readTask(root, id).resultReview, null);
+  const restarted = await execute(root, id, 'review-result', { restart: true }, { inspect, readTurn, transport: async o => {
+    const current = reviewIndex(o.prompt);
+    assert.notEqual(current.materials.file, old.materials.file);
+    assert.notEqual(current.binding.ticket, old.binding.ticket);
+    assert.match(reviewText(o.prompt, 'delivery.markdown'), /A note/);
+    await o.onThread('fresh-reviewer', settings);
+    return { threadId: 'fresh-reviewer', ...settings, text: JSON.stringify(report) };
+  } });
+  assert.equal(restarted.status, 'passed');
+});
+
 test('restart after workspace drift replaces the ticket and rechecks the new file', async t => {
   const { root, id } = await delivered(t);
   let original;
@@ -104,7 +132,7 @@ test('restart after workspace drift replaces the ticket and rechecks the new fil
   const saved = await execute(root, id, 'review-result', { restart: true }, { inspect,
     readTurn: async () => ({ status: 'completed', turnId: 'old-turn', text: JSON.stringify(report) }),
     transport: async o => {
-      assert.match(o.prompt, /late\.txt/);
+      assert.match(reviewText(o.prompt, 'coverage.files'), /late\.txt/);
       assert.equal(o.threadId, undefined);
       await o.onThread('new-reviewer', settings);
       return { threadId: 'new-reviewer', ...settings, text: JSON.stringify({ ...report, coverage: [
@@ -133,7 +161,7 @@ test('a continued reviewer receives its own checkpoint and immutable ticket', as
     transport: async o => {
       assert.equal(o.threadId, 'checkpoint-reviewer');
       assert.deepEqual(readTask(root, id).run.resultReviewTicket, ticket);
-      assert.match(o.prompt, /Checked the opening paragraph/);
+      assert.match(reviewText(o.prompt, 'checkpoints'), /Checked the opening paragraph/);
       await o.onThread(o.threadId, settings);
       return { threadId: o.threadId, ...settings, text: JSON.stringify(report) };
     } });

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { reviewText } from './fixtures/review-input.mjs';
 import { mkdirSync, mkdtempSync, rmdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -90,7 +91,7 @@ test('invalid named checks in a readable configuration block writing and are ava
     inspect: () => assert.fail('preflight should precede model inspection') }), /kit\.json/);
   assert.equal(readTask(root, id).run, null);
   await execute(root, id, 'review-plan', {}, { inspect, transport: async options => {
-    assert.match(options.prompt, /kit\.json/);
+    assert.match(reviewText(options.prompt, 'projectChecks.error'), /kit\.json/);
     await options.onThread('child', { model: 'm', effort: 'low' });
     return { model: 'm', effort: 'low', threadId: 'child', text: JSON.stringify({ status: 'blocked', markdown: 'config invalid', findings: [] }) };
   } });
@@ -116,8 +117,7 @@ test('plan review receives the check configuration covered by its ticket after m
       return inspect();
     },
     transport: async options => {
-      assert.ok(options.prompt.includes(JSON.stringify(replacement.command)));
-      assert.ok(!options.prompt.includes(JSON.stringify(check.command)));
+      assert.deepEqual(JSON.parse(reviewText(options.prompt, 'projectChecks.checks')), [replacement]);
       await options.onThread('child', { model: 'm', effort: 'low' });
       return { model: 'm', effort: 'low', threadId: 'child', text: JSON.stringify({ status: 'passed', markdown: 'Checked new configuration', findings: [] }) };
     },

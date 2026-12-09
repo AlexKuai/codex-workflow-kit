@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { reviewText } from './fixtures/review-input.mjs';
 import test from 'node:test';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -135,9 +136,9 @@ test('child receives complete exact choices once per request, uses corrected ans
   await execute(root, id, 'review-plan', {}, { inspect, transport, notify });
   const source = state().questions[0].scope;
   await execute(root, id, 'review-plan', {}, { inspect, transport: async options => {
-    assert.ok(!options.prompt.includes('obsolete'));
-    const data = JSON.parse(options.prompt.split('\n\n').at(-1));
-    assert.deepEqual(data.decisions[0].scope, source);
+    const decisions = reviewText(options.prompt, 'decisions');
+    assert.ok(!decisions.includes('obsolete'));
+    assert.deepEqual(JSON.parse(decisions)[0].scope, source);
     assert.equal(source.baseVersion, 1);
     assert.ok(source.reviewToken && source.runId);
     return reply;
@@ -160,7 +161,7 @@ test('interrupted child preserves partial answers without submitting them or lea
   assert.ok(readFileSync(history, 'utf8').includes('partial confidential choice'));
   await reconcile(root, id);
   await execute(root, id, 'review-plan', {}, { inspect, transport: async options => {
-    assert.ok(!options.prompt.includes('partial confidential choice'));
+    assert.ok(!reviewText(options.prompt, 'decisions').includes('partial confidential choice'));
     return reply;
   } });
 });

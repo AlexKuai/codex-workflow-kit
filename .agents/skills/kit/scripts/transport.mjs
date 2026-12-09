@@ -334,7 +334,13 @@ function stageConfig(config, options) {
     if (typeof command === 'string' && /^npx(?:\.cmd)?$/iu.test(path.basename(command)) &&
         Array.isArray(args) && args.length > 0 && args.slice(0, -1).every(a => ['-y', '--yes'].includes(a)) &&
         /^@playwright\/mcp(?:@[\w.-]+)?$/u.test(args.at(-1))) {
-      isolated['mcp_servers.playwright.args'] = [...args, '--isolated'];
+      const overrides = [...args, '--isolated'];
+      const launcher = config.mcp_servers.playwright;
+      if (options.browserOutputDir && !launcher.env?.PLAYWRIGHT_MCP_OUTPUT_DIR &&
+          !launcher.env_vars?.includes('PLAYWRIGHT_MCP_OUTPUT_DIR') && !process.env.PLAYWRIGHT_MCP_OUTPUT_DIR) {
+        overrides.push('--output-dir', options.browserOutputDir);
+      }
+      isolated['mcp_servers.playwright.args'] = overrides;
     }
   }
   return isolated;

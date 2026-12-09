@@ -10,7 +10,7 @@ function preview(text, limit = 180) {
 }
 
 function contractSummary(contract) {
-  if (!contract || JSON.stringify(contract).length <= 1200) return contract;
+  if (!contract || Buffer.byteLength(JSON.stringify(contract)) <= 1200) return contract;
   return { kind: contract.kind, deliverableCount: contract.deliverables?.length,
     allowedChangeCount: contract.allowedChanges?.length, excludedChangeCount: contract.excludedChanges?.length,
     acceptanceCount: contract.acceptanceCriteria?.length, detail: { section: 'contract' } };
@@ -58,8 +58,25 @@ function runReceipt(run) {
     pendingApprovalCount: run.pendingApprovals?.length, latestDiagnostic: run.diagnostics?.at(-1) };
 }
 
+function hostWriteReceipt(value) {
+  const detail = { section: 'host-write', taskId: value.taskId, runId: value.runId };
+  const contract = contractSummary(value.plan.contract);
+  return { ...fields(value, ['taskId', 'runId', 'action', 'status', 'hostExecution', 'skipReview', 'ids', 'reviewToken',
+      'beforeHash', 'beforeFile']), focus: preview(value.focus), planVersion: value.plan.version,
+    planArtifact: value.plan.artifact, planArtifactHash: value.plan.artifactHash,
+    contract: contract?.detail ? { ...contract, detail: { ...detail, part: 'contract' } } : contract,
+    planReview: value.planReview && fields(value.planReview, ['version', 'status', 'artifact', 'token']),
+    decisionCount: value.decisions?.length, dispositionCount: value.plan.dispositions?.length ?? 0,
+    approvedSuggestionIds: value.selectedFindings?.filter(f => f.approval?.inScope).map(f => f.id),
+    projectCheckCount: value.projectChecks?.length,
+    changedFiles: value.changedFiles?.slice(0, 10), changedFileCount: value.changedFiles?.length,
+    kitFilesChanged: value.kitFilesChanged?.slice(0, 10) ?? value.kitFilesChanged,
+    kitFilesChangedCount: value.kitFilesChanged?.length, detail };
+}
+
 function recoveryReceipt(recovery) {
   if (!recovery) return recovery;
+  if (recovery.plan && recovery.hostExecution) return hostWriteReceipt(recovery);
   return { ...recovery, delivery: reportReceipt(recovery.delivery), review: reportReceipt(recovery.review) };
 }
 
@@ -92,7 +109,7 @@ export function compactOutput(action, value) {
     case 'restart-review':
     case 'finish-write': return reportReceipt(value);
     case 'implement':
-    case 'fix': return value;
+    case 'fix': return hostWriteReceipt(value);
     case 'review-notes': return fields(value, ['revision', 'ticket']);
     case 'poll': return { ...value, run: runReceipt(value.run) };
     case 'reconcile': return recoveryReceipt(value);
@@ -107,9 +124,52 @@ export function compactError(error) {
 }
 
 const sections = ['requirement', 'contract', 'decisions', 'draft', 'draft-lines', 'planReview', 'delivery',
-  'resultReview', 'questions', 'reviewNotes', 'run'];
+  'resultReview', 'result-findings', 'host-write', 'questions', 'reviewNotes', 'run'];
 
-export function contextView(state, taskDir, input) {
+function windowOf(items, { start = 1, count = 20 }) {
+  if (!Number.isSafeInteger(start) || start < 1 || !Number.isSafeInteger(count) || count < 1 || count > 80) {
+    throw Error('start 必须是正整数，count 须为 1 至 80');
+  }
+  return { start, total: items.length, items: items.slice(start - 1, start - 1 + count) };
+}
+
+function rowsById(rows, input) {
+  if (input.id === undefined) return windowOf(rows, input);
+  const row = rows.find(row => row.id === input.id);
+  if (!row) throw Error('当前范围内没有该编号。');
+  return row;
+}
+
+function hostWriteDetail(state, input, readChanges) {
+  const run = state.run, plan = state.plan;
+  if (input.taskId !== state.id || run?.executor !== 'host' || input.runId !== run.id ||
+      !plan || plan.version !== run.planVersion ||
+      (run.action === 'fix' && (!run.reviewToken || run.reviewToken !== state.resultReview?.token))) {
+    throw Error('写入任务、运行或批准范围已变化，请重新核对回执。');
+  }
+  switch (input.part) {
+    case undefined:
+    case 'contract': return plan.contract;
+    case 'plan-lines': return windowOf((plan.body ?? plan.markdown).split(/\r?\n/), input);
+    case 'requirement': return { requirement: state.requirement, supplements: state.supplements ?? [], focus: run.focus };
+    case 'decisions': return rowsById(promptDecisions(state), input);
+    case 'dispositions': return rowsById(plan.dispositions ?? [], input);
+    case 'findings': {
+      const ids = new Set(run.ids);
+      return rowsById((state.resultReview?.findings ?? []).filter(row => ids.has(row.id)), input);
+    }
+    case 'coverage': return windowOf(run.action === 'fix' ? state.resultReview.coverage?.files ?? [] : [], input);
+    case 'plan-review': return state.planReview;
+    case 'checks': return windowOf(run.projectChecks ?? [], input);
+    case 'changes': {
+      const { changedFiles, kitFilesChanged } = readChanges(run);
+      return { changedFiles: windowOf(changedFiles, input), kitFilesChanged: kitFilesChanged && windowOf(kitFilesChanged, input) };
+    }
+    default: throw Error('未知的写入详情 part。');
+  }
+}
+
+export function contextView(state, taskDir, input, readChanges) {
   const deliveryView = () => state.delivery?.hostExecution ? state.delivery : state.delivery && { ...state.delivery,
     childExecution: childExecution(state.runs?.findLast(r => r.id === state.delivery.id), state.delivery) };
   switch (input.section) {
@@ -120,6 +180,14 @@ export function contextView(state, taskDir, input) {
     case 'requirement': return { requirement: state.requirement, supplements: state.supplements ?? [] };
     case 'contract': return state.plan?.contract ?? null;
     case 'decisions': return { answers: promptDecisions(state), dispositions: state.plan?.dispositions ?? [] };
+    case 'host-write': return hostWriteDetail(state, input, readChanges);
+    case 'result-findings': {
+      const review = state.resultReview;
+      if (!review || (input.token !== undefined && input.token !== review.token)) throw Error('请核对当前成果评审票据。');
+      const findings = input.id === undefined ? review.findings.map(row => ({ ...fields(row, ['id', 'kind', 'severity', 'blocking']),
+        description: preview(row.description), approved: review.approvedSuggestionIds?.includes(row.id) === true })) : review.findings;
+      return { reviewToken: review.token, findings: rowsById(findings, input) };
+    }
     case 'delivery': return deliveryView();
     case 'draft':
     case 'planReview':
@@ -137,13 +205,8 @@ export function contextView(state, taskDir, input) {
     case 'draft-lines': {
       const draft = state.draft;
       if (!draft?.draftFile || !['plan', 'revise-plan'].includes(draft.phase)) throw Error('请先打开计划草稿');
-      const { start = 1, count = 20 } = input;
-      if (!Number.isSafeInteger(start) || start < 1 || !Number.isSafeInteger(count) || count < 1 || count > 80) {
-        throw Error('start 必须是正整数，count 须为 1 到 80');
-      }
-      const text = readDraftBody(taskDir, draft);
-      const lines = text.split(/\r?\n/);
-      return { ...draftReceipt(draft), start, totalLines: lines.length, lines: lines.slice(start - 1, start - 1 + count) };
+      const window = windowOf(readDraftBody(taskDir, draft).split(/\r?\n/), input);
+      return { ...draftReceipt(draft), start: window.start, totalLines: window.total, lines: window.items };
     }
     default: throw Error('未知上下文 section，可用 ' + sections.join('、'));
   }
