@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { execute } from '../.agents/skills/kit/scripts/runner.mjs';
-import { beginReview, createTask, savePlan, saveReview } from '../.agents/skills/kit/scripts/store.mjs';
+import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { reviewerFixture, textReview } from './fixtures/reviewer.mjs';
 
 const referencePath = fileURLToPath(new URL('../.agents/skills/kit/references/engineering.md', import.meta.url));
 const reference = readFileSync(referencePath, 'utf8');
@@ -24,62 +25,61 @@ test('the shared engineering reference covers the thirteen dimensions and scopes
   assert.match(reference, /各自给出理由/);
 });
 
-test('plan review, implementation and fixes receive the saved design and a readable conditional reference', async t => {
+test('a copied Kit carries code design from plan review through host implementation, fix and independent re-review', t => {
   const root = mkdtempSync(join(tmpdir(), 'kit-engineering-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const id = createTask(root, 'Change the formatter and its usage guide', 'engineering-host');
-  const plan = '## 设计要点\n\nKeep the existing format(value) interface for the CLI caller.';
-  savePlan(root, id, {
-    baseVersion: 0, markdown: plan,
-    contract: {
-      kind: 'modify', deliverables: [{ id: 'D1', description: 'Formatter and guide' }],
-      allowedChanges: ['format.mjs', 'guide.md'], excludedChanges: [],
-      acceptanceCriteria: ['The guide demonstrates the supported format(value) interface.'],
-    },
-  });
-  const prompts = [];
-  const delivery = {
-    outcome: 'completed', markdown: 'Updated the formatter and guide.',
-    deliverables: [{ id: 'D1', status: 'completed', evidence: 'format.mjs and guide.md' }],
-    verification: [{ description: 'Check exported interface', status: 'passed', evidence: 'format(value)' }],
-    unfinished: [],
-  };
-  const deps = {
-    inspect: async () => ({ models: [{ id: 'model', efforts: ['high'] }],
-      hostSettings: { model: 'model', effort: 'high' } }),
-    transport: async options => {
-      prompts.push(options.prompt);
-      await options.onThread('engineering-child', { model: options.model, effort: options.effort });
-      if (options.writing) {
-        writeFileSync(join(root, 'format.mjs'), 'export const format = value => String(value);');
-        writeFileSync(join(root, 'guide.md'), prompts.length === 2 ? 'See format().' : 'See format(value).');
-      }
-      const report = options.writing ? delivery : { status: 'passed', markdown: 'Reviewed design.', findings: [] };
-      return { model: options.model, effort: options.effort, threadId: 'engineering-child', text: JSON.stringify(report) };
-    },
-  };
-  await execute(root, id, 'review-plan', {}, deps);
-  await execute(root, id, 'implement', {}, deps);
-  const ticket = beginReview(root, id, 'result');
-  saveReview(root, id, 'result', ticket, {
-    status: 'changes-requested', markdown: 'The guide omits the value argument.',
-    findings: [{ id: 'R1', kind: 'defect', blocking: true, description: 'Document the argument.',
-      evidence: 'guide.md shows format() while format.mjs exports format(value).' }],
-  });
-  await execute(root, id, 'fix', { ids: ['R1'] }, deps);
-  assert.equal(prompts.length, 3);
-  for (const prompt of prompts) {
-    assert.ok(!prompt.includes(reference), 'the engineering table is not sent with every prompt');
-    const path = prompt.match(/工程规则文件：([^\r\n]+)/)?.[1];
-    assert.equal(path, referencePath);
-    assert.equal(readFileSync(path, 'utf8'), reference, 'reachable even outside the installed Kit directory');
-    assert.match(prompt, /涉及代码调查、设计、修改或修复时，先读取/);
-    assert.match(prompt, /纯文档任务按文档目标验收/);
-    const payload = JSON.parse(prompt.slice(prompt.lastIndexOf('\n\n') + 2));
-    assert.equal(payload.plan.body, plan);
+  const skills = join(root, '.agents', 'skills');
+  cpSync(fileURLToPath(new URL('../.agents/skills/', import.meta.url)), skills, { recursive: true });
+  const reviewer = reviewerFixture(t, root);
+  function cli(action, input = {}) {
+    const child = spawnSync(process.execPath, [join(skills, 'kit', 'scripts', 'kit.mjs'), action, '--stdin'], {
+      cwd: root, encoding: 'utf8', input: JSON.stringify(input), env: { ...process.env, ...reviewer.env },
+    });
+    assert.equal(child.status, 0, child.stderr || child.stdout);
+    return JSON.parse(child.stdout);
   }
-  assert.match(reference, /真实调用方及接口契约/);
-  assert.match(reference, /解释偏差及影响/);
-  assert.match(reference, /实际运行的检查命令及结果/);
-  assert.equal(readFileSync(join(root, 'guide.md'), 'utf8'), 'See format(value).');
+
+  const requirement = 'Preserve format(value) and show its use in the guide.';
+  const { draft } = cli('$kit-new', { requirement, title: 'Formatter', requestId: randomUUID() });
+  const plan = '## 设计要点\n\nKeep format(value) for the CLI and show the call in guide.md.';
+  const contract = { kind: 'modify', deliverables: [{ id: 'D1', description: requirement }],
+    allowedChanges: ['format.mjs', 'guide.md'], excludedChanges: [], acceptanceCriteria: ['Guide demonstrates format(value).'] };
+  cli('save-plan', { taskId: draft.taskId, draftId: draft.draftId, draftRevision: draft.draftRevision,
+    baseVersion: draft.baseVersion, markdown: plan, contract });
+  reviewer.reply({ status: 'passed', markdown: 'Checked format(value) and the guide.',
+    findings: [{ id: 'F1', kind: 'suggestion', severity: 'low', blocking: false, description: 'Add a second example.',
+      evidence: 'The planned example already demonstrates the required use.' }] });
+  assert.match(cli('$kit-review-plan').markdown, /F1 · low · 不阻塞/);
+
+  const start = cli('$kit-implement');
+  assert.equal(start.hostExecution.executor, 'host');
+  assert.equal(start.plan.body, plan);
+  writeFileSync(join(root, 'format.mjs'), 'export const format = value => String(value);');
+  writeFileSync(join(root, 'guide.md'), 'See format().');
+  const report = { outcome: 'completed', markdown: 'Updated the formatter and guide.',
+    deliverables: [{ id: 'D1', status: 'completed', evidence: 'format.mjs and guide.md' }],
+    verification: [{ description: 'Inspect the interface', status: 'passed', evidence: 'format(value)' }], unfinished: [] };
+  cli('finish-write', { runId: start.runId, report });
+
+  const finding = { id: 'R1', kind: 'defect', severity: 'medium', blocking: true,
+    description: 'The example omits the value.', evidence: 'guide.md shows format().' };
+  const covered = textReview(['format.mjs', 'guide.md'].map(path => ({
+    path, status: 'reviewed', evidence: path === 'guide.md' ? 'Read the example.' : 'Checked the exported signature.',
+  })));
+  reviewer.reply({ ...covered, status: 'changes-requested', findings: [finding] });
+  const review = cli('$kit-review-result');
+  assert.equal(review.receiptSource, 'child-response');
+  assert.match(review.markdown, /R1 · medium · 阻塞/);
+  assert.equal(cli('context', { section: 'result-findings' }).findings.items[0].severity, 'medium');
+  const fix = cli('$kit-fix', { ids: ['R1'], reviewToken: review.token });
+  assert.equal(fix.hostExecution.executor, 'host');
+  assert.equal(fix.plan.body, plan);
+  assert.equal(fix.selectedFindings[0].id, 'R1');
+  writeFileSync(join(root, 'guide.md'), 'See format(value).');
+  cli('finish-write', { runId: fix.runId, report: { ...report, markdown: 'Corrected the example for R1.' } });
+  reviewer.reply(covered);
+  const final = cli('$kit-review-result');
+  assert.equal(final.status, 'passed');
+  assert.equal(final.coverage.complete, true);
+  assert.notEqual(final.reviewerThreadId, reviewer.id);
 });

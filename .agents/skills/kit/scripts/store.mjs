@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { installationChanges } from './package-files.mjs';
-import { namedCheckStatus, projectChecksView } from './named-checks.mjs';
+import { closeCommandWindow, startCommandWindow } from './host-commands.mjs';
+import { compareCheckEvidence, namedCheckStatus, projectChecksView } from './named-checks.mjs';
 import { hostname } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import { rulesDigest, snapshot, snapshotFingerprint, snapshotPolicy } from './snapshot.mjs';
@@ -273,6 +274,8 @@ export function claimRunSession(root, id, runId, session) {
       if (!runId || state.run?.id !== runId) throw Error('运行已变化，请重新查看状态');
       if ((state.run.answerHostSessionId ?? state.run.hostThreadId) === host) return new Unchanged(state.run);
       if (state.run.executor === 'host') {
+        closeCommandWindow(root, state.run);
+        state.run.commandWindow = startCommandWindow(host);
         state.run.authorHostIds = [...new Set([...(state.run.authorHostIds ?? [state.run.hostThreadId]), host])];
       }
       state.run.answerHostSessionId = host;
@@ -1342,7 +1345,8 @@ function reviewProjectChecks(root, input) {
   const { projectCheckReview: _storedSummary, ...report } = input;
   const project = projectChecksView(root);
   if (project.error) return { ...report, status: 'incomplete', projectCheckReview: { error: project.error } };
-  const status = namedCheckStatus(project.checks, report.namedChecks);
+  let status = namedCheckStatus(project.checks, report.namedChecks);
+  if (status === 'passed' && report.reviewerCommandChecks?.some(check => check.lastExitCode !== null && check.lastExitCode !== 0)) status = 'failed';
   if (!project.checks.length) return report;
   const reported = new Set((report.namedChecks ?? []).map(row => row.name));
   report.projectCheckReview = { status, missing: project.checks.filter(row => !reported.has(row.name)) };
@@ -1493,10 +1497,16 @@ export function saveReview(root, id, kind, ticket, report, { hostReceipt, recove
         checkLines.push('## 成果评审复核项目检查');
         if (report.projectCheckReview.error) checkLines.push(report.projectCheckReview.error);
         else {
-          for (const row of report.namedChecks ?? []) {
-            checkLines.push('    ' + [row.name, JSON.stringify(row.command), row.status, row.exitCode ?? '—', JSON.stringify(row.evidence)].join('  '));
+          const evidence = compareCheckEvidence(state.delivery, report);
+          review.projectCheckReview = { ...report.projectCheckReview, source: hostReceipt ? 'host-review' : 'independent-review', evidence };
+          const describe = row => row ? [row.status, row.exitCode ?? '无退出码', JSON.stringify(row.evidence)].join('  ') : '缺少记录';
+          for (const { name, command, author, observed, reviewer, reviewerObserved } of evidence) {
+            checkLines.push('    ' + name + '  ' + JSON.stringify(command),
+              '    作者报告  ' + describe(author),
+              '    本轮命令记录  ' + observed.verification + '  ' + (observed.lastExitCode ?? '无退出码'),
+              '    评审复跑  ' + describe(reviewer),
+              '    复跑命令记录  ' + reviewerObserved.verification + '  ' + (reviewerObserved.lastExitCode ?? '无退出码'));
           }
-          for (const row of report.projectCheckReview.missing) checkLines.push('    缺少复核记录  ' + row.name + '  ' + JSON.stringify(row.command));
         }
       }
       const notes = [report.markdown, scopeNotes, checkLines.join('\n')].filter(Boolean).join('\n\n');
@@ -1509,6 +1519,11 @@ export function saveReview(root, id, kind, ticket, report, { hostReceipt, recove
         review.stageModel = staged.stageModel ?? null;
         if (!isDeepStrictEqual(staged.report, report)) throw Error('正式报告已暂存，请使用原票据重试或重新开始评审');
       } else writeJson(hostReceipt, { ticket: issued, report, stageModel });
+    }
+    const ratings = review.findings.filter(finding => finding.severity);
+    if (ratings.length) {
+      review.markdown += '\n\n## 发现严重度与是否阻塞\n\n' + ratings.map(finding =>
+        [finding.id, finding.severity, finding.blocking ? '阻塞' : '不阻塞'].join(' · ')).join('\n\n');
     }
     review.artifactHash = digest(review.markdown);
     atomicWrite(path.join(taskDir(root, id), artifact), review.markdown);

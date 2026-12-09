@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { reviewText } from './fixtures/review-input.mjs';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -85,10 +86,12 @@ test('plan review receives requirements, supplements and decisions for mapping t
   savePlan(root, id, { markdown: 'Investigate', contract: goal() });
   await execute(root, id, 'review-plan', {}, { inspect, transport: async options => {
     assert.equal(options.writing, false);
-    assert.ok(!options.prompt.includes('Superseded decision'));
-    for (const term of ['Investigate the failure', 'Include the trace', 'First trace', 'D1', '对应关系']) {
-      assert.ok(options.prompt.includes(term));
-    }
+    assert.match(options.prompt, /对应关系/);
+    assert.match(reviewText(options.prompt, 'requirement'), /Investigate the failure/);
+    assert.match(reviewText(options.prompt, 'supplements'), /Include the trace/);
+    assert.match(reviewText(options.prompt, 'decisions'), /First trace/);
+    assert.doesNotMatch(reviewText(options.prompt, 'decisions'), /Superseded decision/);
+    assert.match(reviewText(options.prompt, 'plan.contract.deliverables'), /D1/);
     return { model: 'm', effort: 'low', threadId: 'reviewer',
       text: JSON.stringify({ status: 'passed', findings: [], markdown: 'All requirements map to D1' }) };
   } });

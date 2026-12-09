@@ -1,3 +1,5 @@
+import { commandEvidence, sameCommandWorkspace, verifyCheckObservations } from './command-evidence.mjs';
+
 // Structured output uses nullable fields for optional evidence.
 const text = { type: 'string' };
 const choice = (...values) => ({ type: 'string', enum: values });
@@ -10,7 +12,7 @@ const inspection = record({ status: choice('reviewed', 'partial', 'unread', 'not
 export const resultReviewSchema = record({
   status: choice('passed', 'changes-requested', 'incomplete'), markdown: text,
   findings: list(record({ id: text, kind: choice('defect', 'test', 'environment', 'suggestion'), blocking: { type: 'boolean' },
-    description: text, evidence: text, reassesses: nullable(text), approval: nullable(record({ inScope: { type: 'boolean' },
+    severity: choice('low', 'medium', 'high', 'critical'), description: text, evidence: text, reassesses: nullable(text), approval: nullable(record({ inScope: { type: 'boolean' },
       userRequest: text, deliverableId: text, scopeEvidence: text })) })),
   coverage: list(record({ path: text, status: choice('reviewed', 'partial', 'unread', 'excluded'), evidence: text,
     inspection: nullable(record({ content: inspection, rendering: inspection })) })),
@@ -44,8 +46,18 @@ export function interruptedResultReport(run, observations) {
   return resultReviewReport(report, run, observations);
 }
 
-export function resultReviewReport(input, run, observations = []) {
-  const report = validateReport(input);
+export function resultReviewReport(input, run, observations = [], root) {
+  const report = validateReport(input, !!run.reviewMaterials);
+  delete report.reviewerCommandChecks;
+  if (run.projectChecks?.length) {
+    const scoped = observations.filter(item => item.type === 'command' && sameCommandWorkspace(item.cwd, root) &&
+      ['completed', 'failed'].includes(item.status));
+    const { summary } = commandEvidence(scoped, run.projectChecks);
+    report.reviewerCommandChecks = verifyCheckObservations(summary, report.namedChecks)
+      .map((check, index) => ({ ...check, command: run.projectChecks[index].command }));
+    if (report.status === 'passed' && report.reviewerCommandChecks.some(check =>
+      check.lastExitCode !== null && check.lastExitCode !== 0)) report.status = 'changes-requested';
+  }
   if (!Array.isArray(report.coverage)) throw Error('成果评审缺少逐文件记录。');
   for (const row of report.coverage) if (row.inspection === null) delete row.inspection;
   for (const item of report.findings) {
@@ -74,7 +86,7 @@ export function resultReviewReport(input, run, observations = []) {
   return report;
 }
 
-function validateReport(report) {
+function validateReport(report, requireSeverity) {
   const nonempty = (s) => typeof s === 'string' && !!s.trim();
   if (
     !['passed', 'changes-requested', 'incomplete'].includes(report.status) ||
@@ -88,11 +100,12 @@ function validateReport(report) {
     if (
       !/^R[1-9]\d*$/.test(f.id) ||
       !['defect', 'environment', 'test', 'suggestion'].includes(f.kind) ||
+      ((requireSeverity || f.severity !== undefined) && !['low', 'medium', 'high', 'critical'].includes(f.severity)) ||
       !nonempty(f.description) ||
       !nonempty(f.evidence) ||
       typeof f.blocking !== 'boolean'
     )
-      throw Error('每个发现需要 R 编号、类型、描述、证据和阻塞标记');
+      throw Error('每个发现需要 R 编号、类型、严重度、描述、证据和阻塞标记');
   const states = ['passed', 'failed', 'blocked', 'not-applicable'];
   for (const c of report.checks)
     if (!nonempty(c.description) || !states.includes(c.status) || !nonempty(c.evidence))

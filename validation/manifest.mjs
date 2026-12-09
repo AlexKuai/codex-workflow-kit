@@ -44,7 +44,7 @@ const instructions = {
   'review-plan': '按[独立 CLI](../kit/references/child.md)运行 `review-plan`，用 `focus` 传用户原话。按用户意图传 `reviewScope:"full"`（完整评审，可加重点）或 `"partial"`（明确只查子集）。局部报告在 `unreviewed` 列出未审范围，完整实施前重审。报告只读评审的结论、阻塞项和待处理问题。',
   implement: "运行 `implement` 建立写入前快照。仅缺有效计划评审时，用[问题卡片](../kit/references/questions.md \"questions\")选择先评审或本次跳过；用户明确跳过才传 `skipReview:true`。取得回执后，按[主会话写入](../kit/references/host-write.md)实施和归档。有阻塞意见先修订。",
   'review-result': "由独立线程按[成果评审](../kit/references/review-result.md)取证。主会话将关注点原文传给 `review-result`；涉及网页或明确要求浏览器时，传 `browserRequired:true`。需要启动项目服务时先启动并提供实际 URL。等待原生审批时继续轮询原运行，使用 resume 恢复评审，再展示回执。",
-  fix: "按编号传 `ids`；已批准的范围内建议还须传当前报告的 `reviewToken`。有文字重点时从 `context` 的 resultReview 核对编号，传 `focus` 原文和报告 token。范围不清时用[问题卡片](../kit/references/questions.md \"questions\")澄清。省略参数时修复已确认缺陷。运行 `fix` 打开写入记录，再按[主会话写入](../kit/references/host-write.md)修改，完成后提示 $kit-review-result 复核。",
+  fix: "按编号传 `ids`；已批准的范围内建议还须传当前报告的 `reviewToken`。有文字重点时从 `context --compact` 的 `result-findings` 分页核对编号，传 `focus` 原文和报告 token。范围不清时用[问题卡片](../kit/references/questions.md \"questions\")澄清。省略参数时修复已确认缺陷。运行 `fix` 打开写入记录，再按[主会话写入](../kit/references/host-write.md)修改，完成后提示 $kit-review-result 复核。",
   status: '运行 `status`，展示绑定、任务阶段、上次实际模型与强度、执行报告和下一步。若需解释扫描范围或升级影响，再读[快照与原文](../kit/references/snapshots.md "snapshot")。',
   list: '运行 `list`，按返回顺序展示完整任务 ID、当前绑定和下一步。由用户用 `$kit-use <任务ID>` 选择。',
   use: '用 `use` 传 `{"id":"Kit 任务 ID"}`。缺少 ID 时运行 `list` 展示现有任务，请用户明确选择。新会话和 fork 由用户决定接手哪个任务。',

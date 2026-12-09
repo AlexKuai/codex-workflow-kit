@@ -6,6 +6,7 @@ import { gate, hostExecution, hostStageModel, readHostDeliveryReceipt, readSnaps
   taskDir, Unchanged, updateBoundTask } from './store.mjs';
 import { observedPaths, scanScope } from './coverage.mjs';
 import { completeReport, deliveryWithChecks } from './delivery-report.mjs';
+import { hostCommandEvidence, startCommandWindow } from './host-commands.mjs';
 import { projectChecks } from './named-checks.mjs';
 import { installedFiles, installationChanges } from './package-files.mjs';
 import { promptDecisions } from './questions.mjs';
@@ -63,6 +64,7 @@ export function startHostWrite(root, id, action, options = {}) {
     state.run = {
       id: runId, executor: 'host', action, status: 'running', startedAt, hostThreadId: host,
       stageModel: hostStageModel(state), planVersion: state.plan.version, projectChecks: checks,
+      commandWindow: startCommandWindow(host),
       focus: options.focus ?? '', skipReview: options.skipReview === true, ids: check.ids ?? [],
       reviewToken: action === 'fix' ? state.resultReview.token : null,
       beforeHash: before.hash, beforeFile: writeArtifact(root, id, runId + '.before.json', before),
@@ -70,6 +72,11 @@ export function startHostWrite(root, id, action, options = {}) {
     };
     return context(state, state.run, [], []);
   });
+}
+
+export function hostWriteChanges(root, id, run) {
+  return { changedFiles: observedPaths(baseline(root, id, run), snapshot(root)),
+    kitFilesChanged: installationChanges(root, run.kitFilesBefore) };
 }
 
 export function resumeHostWrite(root, id) {
@@ -81,8 +88,8 @@ export function resumeHostWrite(root, id) {
       const delivery = archiveDelivery(state, run, receipt);
       return { runId: run.id, action: run.action, status: delivery.outcome, hostExecution: delivery.hostExecution, delivery };
     }
-    const files = observedPaths(baseline(root, id, run), snapshot(root));
-    return new Unchanged(context(state, run, files, installationChanges(root, run.kitFilesBefore)));
+    const { changedFiles, kitFilesChanged } = hostWriteChanges(root, id, run);
+    return new Unchanged(context(state, run, changedFiles, kitFilesChanged));
   });
 }
 
@@ -92,7 +99,8 @@ function archiveDelivery(state, run, { delivery, submissionHash, finishedAt }) {
     if (question.answer != null) question.submittedAt ??= finishedAt;
     else if (delivery.cancelled) Object.assign(question, { closed: true, closedReason: 'host-write-stopped' });
   }
-  (state.runs ??= []).push({ ...run, status: delivery.outcome, finishedAt, submissionHash, delivery });
+  const { commandWindow, commandWindows, ...archived } = run;
+  (state.runs ??= []).push({ ...archived, status: delivery.outcome, finishedAt, submissionHash, delivery });
   state.delivery = delivery;
   state.run = null;
   return delivery;
@@ -135,6 +143,14 @@ export function finishHostWrite(root, id, { runId, report } = {}, { cancel = fal
       verification: [{ description: '交付验收', status: 'blocked', evidence: stopReason }],
     } : structuredClone(report);
     completeReport(parsed, state);
+    const observed = hostCommandEvidence(root, run, parsed.namedChecks);
+    const conflicts = observed.summary.checks.filter(check => check.verification === 'conflict');
+    if (conflicts.length) {
+      const reason = '作者报告与本轮命令记录不一致，请独立复核：' + conflicts.map(check => check.name).join('、');
+      if (parsed.outcome === 'completed') parsed.outcome = 'partial';
+      parsed.unfinished.push(reason);
+      parsed.markdown += '\n\n' + reason;
+    }
     const investigationDrift = state.plan.contract.kind === 'investigate' && changesDetected;
     const contractWarnings = [];
     if (kitFilesChanged.length) contractWarnings.push('写入期间 Kit 安装文件发生变化，请核对 kitFilesChanged 中的文件。');
@@ -148,6 +164,8 @@ export function finishHostWrite(root, id, { runId, report } = {}, { cancel = fal
       beforeHash: before.hash, afterHash: after.hash, beforeFile: run.beforeFile,
       afterFile: writeArtifact(root, id, runId + '-' + randomUUID() + '.after.json', after),
       artifact: writeArtifact(root, id, runId + '-' + randomUUID() + '.md', parsed.markdown),
+      commandSummary: observed.summary,
+      ...(observed.summary.total && { commandLog: writeArtifact(root, id, runId + '-' + randomUUID() + '.commands.json', observed.log) }),
       changesDetected, changedFiles, kitFilesChanged, contractWarnings,
       status: scopeChanged || investigationDrift ? 'needs-inspection' : 'needs-review',
     };

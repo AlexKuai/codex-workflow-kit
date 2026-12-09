@@ -1,5 +1,4 @@
-import { createReadStream, realpathSync } from 'node:fs';
-import { readdir, realpath } from 'node:fs/promises';
+import { createReadStream, readdirSync, realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -13,10 +12,10 @@ export function sameWorkspace(a, b) {
   catch { return false; }
 }
 
-const list = dir => readdir(dir, { withFileTypes: true }).catch(error => {
-  if (error.code === 'ENOENT') return [];
-  throw error;
-});
+function list(dir) {
+  try { return readdirSync(dir, { withFileTypes: true }); }
+  catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+}
 
 function matchesThread(filename, id) {
   if (!filename.startsWith('rollout-') || !filename.endsWith('.jsonl')) return false;
@@ -28,43 +27,47 @@ function matchesThread(filename, id) {
 
 // The server's path identifies the current segment, including after a resume.
 // Only open a native file under this CODEX_HOME, and verify its payload below.
-async function checkedPath(file, id) {
+function checkedPath(file, id) {
   if (!path.isAbsolute(file)) return null;
-  const root = await realpath(sessions());
-  const resolved = await realpath(file);
+  const root = realpathSync.native(sessions());
+  const resolved = realpathSync.native(file);
   const parts = path.relative(root, resolved).split(path.sep);
   if (parts.length !== 4 || !/^\d{4}$/.test(parts[0]) || !/^\d{2}$/.test(parts[1]) ||
       !/^\d{2}$/.test(parts[2]) || !matchesThread(parts[3], id)) return null;
   return resolved;
 }
 
-async function recordFile(id, active) {
+function recordFile(id, active) {
   const root = sessions(), found = [];
   const created = Number.parseInt(id.replaceAll('-', '').slice(0, 12), 16);
   const first = new Date(created - 86400000).toISOString().slice(0, 10);
   const last = new Date((active ? Math.max(Date.now(), created) : created) + 86400000).toISOString().slice(0, 10);
   // Without a server-selected path, inspect directory entries only. A host can
   // resume on a later date. Multiple candidate segments require a native path.
-  async function search(dir, prefix, depth) {
-    for (const entry of await list(dir)) {
+  function search(dir, prefix, depth) {
+    for (const entry of list(dir)) {
       if (depth === 3) {
         if (entry.isFile() && matchesThread(entry.name, id)) found.push(path.join(dir, entry.name));
       } else if (entry.isDirectory() && (depth === 0 ? /^\d{4}$/ : /^\d{2}$/).test(entry.name)) {
         const date = prefix ? prefix + '-' + entry.name : entry.name;
         if (date >= first.slice(0, date.length) && date <= last.slice(0, date.length)) {
-          await search(path.join(dir, entry.name), date, depth + 1);
+          search(path.join(dir, entry.name), date, depth + 1);
         }
       }
       if (found.length > 1) return;
     }
   }
-  await search(root, '', 0);
+  search(root, '', 0);
   return found.length === 1 ? checkedPath(found[0], id) : null;
 }
 
-export async function journal(id, active, nativePath) {
+export function sessionFile(id, active, nativePath) {
   if (!uuid7.test(id ?? '')) return null;
-  const file = nativePath == null ? await recordFile(id, active) : await checkedPath(nativePath, id);
+  return nativePath == null ? recordFile(id, active) : checkedPath(nativePath, id);
+}
+
+export async function journal(id, active, nativePath) {
+  const file = sessionFile(id, active, nativePath);
   if (!file) return null;
   const input = createReadStream(file, { encoding: 'utf8' });
   const lines = createInterface({ input, crlfDelay: Infinity });

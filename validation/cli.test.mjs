@@ -164,7 +164,7 @@ for (const git of [false, true])
 
     const planningCommand = '$kit-plan 按新的方向调整\n保留备注';
     const { advice } = cli('$kit-plan', { focus: '按新的方向调整\n保留备注' });
-    const defect = { id: 'R1', kind: 'defect', blocking: true, description: 'Expected a Chinese greeting', evidence: 'hello.txt contains hello.' };
+    const defect = { id: 'R1', kind: 'defect', severity: 'medium', blocking: true, description: 'Expected a Chinese greeting', evidence: 'hello.txt contains hello.' };
     reviewer.reply({ ...textReview([]), status: 'incomplete', findings: [defect] });
     const partial = cli('$kit-review-result', { fromPlan: { choiceKey: advice.choiceKey, command: planningCommand } });
     assert.equal(partial.nextCommand, '$kit-review-result');
@@ -257,4 +257,8 @@ test('copied independent reviewer verifies named checks and exposes configuratio
   assert.equal(passed.status, 'passed');
   assert.equal(passed.nextCommand, '$kit-plan');
   assert.equal(passed.namedChecks[0].evidence, 'verified example');
+  assert.equal(passed.projectCheckReview.source, 'independent-review');
+  assert.equal(passed.projectCheckReview.evidence[0].author.exitCode, 0);
+  assert.equal(passed.projectCheckReview.evidence[0].observed.verification, 'unverified');
+  assert.equal(passed.projectCheckReview.evidence[0].reviewer.exitCode, 0);
 });

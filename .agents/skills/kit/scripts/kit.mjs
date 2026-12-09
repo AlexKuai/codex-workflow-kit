@@ -350,7 +350,8 @@ async function main(action, args, views) {
   if (action === 'status') return summary();
   if (action === 'context') {
     const taskDir = store.taskDir(root, id);
-    return views ? views.contextView(state, taskDir, p) : { id, taskDir, state };
+    const reader = views ?? (['host-write', 'result-findings'].includes(p.section) ? await import('./output-view.mjs') : null);
+    return reader ? reader.contextView(state, taskDir, p, run => host.hostWriteChanges(root, id, run)) : { id, taskDir, state };
   }
   if (action === 'read-backup') {
     const { readSnapshotBackup } = await import('./snapshot-backup.mjs');

@@ -13,6 +13,7 @@ import { projectTransport } from './project-config.mjs';
 import { commandEvidence } from './command-evidence.mjs';
 import { completeReport, deliverySchema, deliveryWithChecks, validateShape } from './delivery-report.mjs';
 import { interruptedResultReport, resultReviewReport, resultReviewSchema } from './result-review.mjs';
+import { materialBinding, publishReviewMaterials, verifyReviewMaterials } from './review-materials.mjs';
 import { projectChecksView } from './named-checks.mjs';
 import { addQuestions, promptDecisions, submittedAnswers } from './questions.mjs';
 export { addQuestions } from './questions.mjs';
@@ -33,13 +34,16 @@ const finding = record({
   description: text,
   evidence: text,
 });
-const reviewSchema = record({
-  status: choice('passed', 'changes-requested', 'blocked'),
-  markdown: text,
-  findings: list(finding),
-});
-const partialReviewSchema = record({ ...reviewSchema.properties,
-  status: choice('passed', 'changes-requested', 'blocked', 'incomplete'), unreviewed: list(text) });
+function planReviewSchema(ticket, run) {
+  const item = run.reviewMaterials ? record({ ...finding.properties, severity: choice('low', 'medium', 'high', 'critical') }) : finding;
+  const reviewSchema = record({
+    status: choice('passed', 'changes-requested', 'blocked'),
+    markdown: text,
+    findings: list(item),
+  });
+  return ticket?.reviewScope === 'partial' ? record({ ...reviewSchema.properties,
+    status: choice('passed', 'changes-requested', 'blocked', 'incomplete'), unreviewed: list(text) }) : reviewSchema;
+}
 export function requireSupportedEffort(effort, supported) {
   if (typeof effort !== 'string' || !effort || !supported?.includes(effort)) {
     throw Error('模型目录未列出该思考强度，请通过 $kit model 核对。');
@@ -56,15 +60,7 @@ function assertReviewerThread(state, threadId) {
   }
 }
 
-function promptFor(action, state, options) {
-  const instructions = {
-    'review-plan':
-      '在只读沙箱中独立评审计划。对照源码、原始需求、范围、验收项及已答决策。逐条提供证据，标出阻塞问题。不要修改项目。',
-    'review-result': '独立评审当前交付。对照交付项、验收条件、授权范围、已答决策和实际文件，逐文件取证。保持项目只读。请读取交付物取证规则 ' +
-      fileURLToPath(new URL('../references/deliverables.md', import.meta.url)),
-    implement: '执行获准的当前计划，只修改约定范围内的交付物，实际运行适当测试，并逐项报告证据。',
-    fix: '先在当前成果中核实指定问题，只修复本轮选中的范围内问题，重跑相关检查。对所有计划交付项报告当前状态。',
-  };
+function stagePayload(action, state, options) {
   const payload = {
     projectChecks: options.projectChecks,
     requirement: state.requirement,
@@ -85,12 +81,35 @@ function promptFor(action, state, options) {
   }
   if (action === 'review-result') {
     const { abandonedReview, ...delivery } = state.delivery;
-    Object.assign(payload, { delivery, ticket: state.draft.ticket, coverage: state.draft.coverage,
+    Object.assign(payload, { delivery, ticket: options.ticket, coverage: state.draft.coverage,
       previousFindings: state.resultReview?.findings, taskDirectory: options.taskDirectory,
       backupReader: { module: new URL('./snapshot-backup.mjs', import.meta.url).href,
         method: 'readSnapshotBackup(process.cwd(), ticket.taskId, file.beforeBackup 或 file.afterBackup)' },
       checkpoints: options.checkpoints });
   }
+  return payload;
+}
+
+function reviewInput(dir, run, ticket, sections) {
+  const { plan, focus, requirement, coverage } = sections;
+  const preview = value => value?.length > 160 ? value.slice(0, 160) + '…' : value;
+  return { binding: materialBinding(run, ticket), requirement: preview(requirement), focus: preview(focus),
+    reviewScope: ticket.reviewScope, taskKind: plan.contract?.kind, coverageFiles: coverage?.files.length,
+    sections: Object.keys(sections).filter(key => sections[key] !== undefined),
+    materials: { ...run.reviewMaterials, file: join(dir, run.reviewMaterials.file),
+      reader: fileURLToPath(new URL('./review-materials.mjs', import.meta.url)) } };
+}
+
+function promptFor(action, state, options) {
+  const instructions = {
+    'review-plan':
+      '在只读沙箱中独立评审计划。对照源码、原始需求、范围、验收项及已答决策。逐条提供证据，标出阻塞问题。不要修改项目。',
+    'review-result': '独立评审当前交付。对照交付项、验收条件、授权范围、已答决策和实际文件，逐文件取证。保持项目只读。先完整读取成果评审协议：' +
+      fileURLToPath(new URL('../references/review-result.md', import.meta.url)),
+    implement: '执行获准的当前计划，只修改约定范围内的交付物，实际运行适当测试，并逐项报告证据。',
+    fix: '先在当前成果中核实指定问题，只修复本轮选中的范围内问题，重跑相关检查。对所有计划交付项报告当前状态。',
+  };
+  const payload = options.reviewInput ?? stagePayload(action, state, options);
   let scopeInstruction;
   if (action === 'review-plan') {
     scopeInstruction = '逐条将原始需求、补充要求、已回答决策对应到交付项 ID 和验收要求。在评审正文记录对应关系；遗漏、相互矛盾或越权的条目必须指出。';
@@ -106,15 +125,20 @@ function promptFor(action, state, options) {
   }
   return [
     instructions[action],
+    isReview(action) && '按本轮 binding 使用材料索引，sections 列出可读字段。用 node "<reader>" "<file>" "<sha256>" 字段 [offset] [limit] 只读分页，参数取自 materials。字段支持 plan.body、plan.contract、coverage.files 及数组下标。沿 nextOffset 读至 null。取证前读完本轮范围内的需求、补充、决策、关注点、计划正文和契约，核对命名检查及前次评审依据。成果评审还要读完交付报告、既有发现、检查点和覆盖清单，按成果协议核对实际文件。材料缺失或指纹不符时报告未完成。',
     scopeInstruction,
     options.projectChecks && (action === 'review-plan'
       ? '核对计划是否覆盖配置的命名检查。配置错误时记录其影响。'
       : '在项目根目录按配置的 command 参数独立运行每项检查，遵守当前沙箱、权限和只读约定。namedChecks 逐项原样记录 name、command、实际退出码 exitCode、状态与证据。无法安全运行或没有退出码时用 skipped 或 blocked、null 和具体原因。'),
     '根据实际需求、当前计划和交付物判断范围。涉及代码调查、设计、修改或修复时，先读取以下 UTF-8 文件，按十三项工程维度核对代码部分。纯文档任务按文档目标验收。工程规则文件：' +
       fileURLToPath(new URL('../references/engineering.md', import.meta.url)),
+    action === 'review-result' && '涉及文档、示例、配置、二进制或混合交付时，读取交付物取证规则：' +
+      fileURLToPath(new URL('../references/deliverables.md', import.meta.url)),
+    action === 'review-result' && '涉及网页场景或票据要求浏览器验收时，读取浏览器协议：' +
+      fileURLToPath(new URL('../references/browser.md', import.meta.url)),
     '你是独立执行者。使用当前工作目录；工作流元数据由主终端保存。不要调用 $kit、修改技能或写 .codex-workflow。按输出 schema 用中文回复。若需用户做决定，优先调用 request_user_input；不可用则报告 blocked 并写出具体问题。',
     isReview(action)
-      ? '每个发现写明依据和具体影响。'
+      ? '每个发现写明依据、具体影响和严重度 severity。范围内重要的设计遗漏或过度设计至少为 medium。单独判断 blocking，说明它是否阻碍当前验收。'
       : 'unfinished 仅记录本次子 CLI 尚未完成的职责。后续主会话独立评审和 MCP 验收不属于本轮未完成项。completed 时 unfinished 必须为空，并至少报告一项有证据的检查；partial 或 blocked 需列明原因。',
     JSON.stringify(payload),
   ].filter(Boolean).join('\n\n');
@@ -368,15 +392,16 @@ export async function recoverReview(root, id, deps = {}) {
   if (receipt && verifiedChild(run) && !['failed', 'interrupted'].includes(run.turnCompleted?.status) &&
       !(['failed', 'interrupted'].includes(history.status) && matches) && !(history.status === 'completed' && !matches)) {
     try {
+      verifyReviewMaterials(taskDir(root, id), run, issued);
       const parsed = JSON.parse(receipt);
       let report;
       if (resultReview) {
         assertReviewerThread(state, run.threadId);
-        const checked = resultReviewReport(parsed, run, observations);
+        const checked = resultReviewReport(parsed, run, observations, root);
         report = saveReview(root, id, 'result', issued, checked, {
           recoveredRunId: run.id, receiptSource: response === null ? 'child-history' : 'saved-response' });
       } else {
-        validateShape(parsed, issued?.reviewScope === 'partial' ? partialReviewSchema : reviewSchema);
+        validateShape(parsed, planReviewSchema(issued, run));
         report = saveReview(root, id, 'plan', issued, parsed, { recoveredRunId: run.id });
       }
       return finishReview(root, id, run, report, evidence);
@@ -586,6 +611,7 @@ async function launchStage(root, id, action, options, deps, retry) {
   const launch = readTask(root, id);
   const runId = randomUUID(),
     startedAt = new Date().toISOString();
+  let reviewPromptInput;
   const run = updateTask(root, id, (s) => {
     if ((writing || retry) && s.revision !== initial.revision) {
       throw Error('执行前任务或审查已变化，请刷新当前审查并重新确认目标。');
@@ -651,6 +677,14 @@ async function launchStage(root, id, action, options, deps, retry) {
       dispatch: 'unsent',
       retryOf: retry?.run.id,
     };
+    if (!writing) {
+      const dir = taskDir(root, id);
+      const sections = stagePayload(action, s, { ticket, taskDirectory: dir, focus: s.run.focus,
+        reviewScope: ticket.reviewScope, reviewRunId: sourceRun?.id, checkpoints: s.run.reviewCheckpoints,
+        projectChecks: hasChecks || configured.error ? configured : undefined });
+      s.run.reviewMaterials = publishReviewMaterials(dir, s.run, ticket, sections);
+      reviewPromptInput = reviewInput(dir, s.run, ticket, sections);
+    }
     return s.run;
   });
   const notify = deps.notify ?? (() => {});
@@ -698,12 +732,11 @@ async function launchStage(root, id, action, options, deps, retry) {
       threadId: resumeThread,
       resultReview,
       browserReview: run.browserReview,
-      prompt: promptFor(action, launch, { ...options, focus: run.focus, taskDirectory: taskDir(root, id),
-        checkpoints: run.reviewCheckpoints, reviewScope: ticket?.reviewScope, ids: run.ids,
-        reviewRunId: !writing ? sourceRun?.id : undefined,
+      browserOutputDir: run.browserReview ? join(taskDir(root, id), run.id + '.browser') : undefined,
+      prompt: promptFor(action, launch, { ...options, reviewInput: reviewPromptInput, focus: run.focus, reviewScope: ticket?.reviewScope, ids: run.ids,
         projectChecks: hasChecks || configured.error ? configured : undefined }),
       approvalMode: run.approvalMode,
-      schema: resultReview ? resultReviewSchema : writing ? (hasChecks ? deliveryWithChecks : deliverySchema) : (ticket.reviewScope === 'partial' ? partialReviewSchema : reviewSchema),
+      schema: resultReview ? resultReviewSchema : writing ? (hasChecks ? deliveryWithChecks : deliverySchema) : planReviewSchema(ticket, run),
       signal: deps.signal,
       onThread: async (threadId, details) => {
         if (resultReview) assertReviewerThread(readTask(root, id), threadId);
@@ -771,16 +804,17 @@ async function launchStage(root, id, action, options, deps, retry) {
     }
     const current = readTask(root, id),
       parsed = JSON.parse(result.text);
+    if (!writing) verifyReviewMaterials(taskDir(root, id), run, ticket);
     let report;
     if (writing) {
       completeReport(parsed, current);
       report = deliveryRecord(root, id, current.run, current.plan.contract, parsed, null, 'child-response');
       report.artifact = saveFile(root, id, runId + '.md', parsed.markdown);
     } else if (resultReview) {
-      const checked = resultReviewReport(parsed, current.run, current.run.observedItems);
+      const checked = resultReviewReport(parsed, current.run, current.run.observedItems, root);
       report = saveReview(root, id, 'result', ticket, checked, { receiptSource: 'child-response' });
     } else {
-      validateShape(parsed, ticket.reviewScope === 'partial' ? partialReviewSchema : reviewSchema);
+      validateShape(parsed, planReviewSchema(ticket, run));
       report = saveReview(root, id, 'plan', ticket, parsed);
     }
     owned(root, id, runId, (s) => {
