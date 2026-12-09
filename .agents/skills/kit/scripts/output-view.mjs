@@ -38,7 +38,7 @@ function draftReceipt(draft) {
 
 function planReceipt(plan) {
   if (!plan) return plan;
-  return { ...fields(plan, ['taskId', 'version', 'artifact', 'reviewCarriedOver', 'reviewCarryReason', 'reviewSource', 'stageModel']),
+  return { ...fields(plan, ['taskId', 'version', 'artifact', 'reviewCarriedOver', 'reviewCarryReason', 'reviewSource', 'stageModel', 'nextStep', 'nextCommand']),
     dispositionCount: plan.dispositions?.length ?? 0 };
 }
 

@@ -136,6 +136,9 @@ test('incomplete, changed artifacts and failed scans retain distinct planning ro
   const finding = { id: 'R1', kind: 'defect', blocking: true, description: 'Wrong greeting', evidence: 'app.txt:1' };
   const report = p.review({ status: 'incomplete', coverage: [], findings: [finding] });
   assert.equal(p.advice().status, 'incomplete');
+  const summary = store.taskSummaries(p.root)[0];
+  assert.equal(summary.nextCommand, '$kit-review-result');
+  assert.match(summary.nextStep, /1 个文件待补读.*\$kit-fix R1/u);
   assert.equal(p.advice(() => { throw Error('scan failed'); }).status, 'unknown');
   assert.equal(store.gate(p.root, p.id, 'fix').ok, true);
   const snapshotFile = path.join(p.dir, report.snapshotFile);
@@ -147,6 +150,30 @@ test('incomplete, changed artifacts and failed scans retain distinct planning ro
   fs.writeFileSync(path.join(p.dir, report.artifact), 'Altered');
   assert.equal(p.advice().status, 'invalid');
   assert.equal(store.gate(p.root, p.id, 'fix').ok, false);
+});
+
+test('a planning choice keeps the original command through review recovery and receipt replay', t => {
+  const p = fixture(t);
+  p.deliver({ edit: () => p.write('app.txt', 'Hello') });
+  const command = '$kit plan  按新方案调整\n保留图例和备注';
+  const choice = () => ({ command, choiceKey: p.plan().advice.choiceKey });
+  const open = options => store.beginReview(p.root, p.id, 'result', { draft: true, returnDraft: true, ...options });
+  assert.throws(() => open({ fromPlan: { command, choiceKey: 'expired' } }), /选择已变化/);
+  const original = open({ fromPlan: choice() });
+  assert.equal(open({ fromPlan: choice() }).ticket.token, original.ticket.token);
+  const { ticket } = open({ refresh: true });
+  const report = { status: 'changes-requested', markdown: 'Checked greeting',
+    coverage: [{ path: 'app.txt', status: 'reviewed', evidence: 'Read greeting' }],
+    findings: [{ id: 'R1', kind: 'defect', blocking: true, description: 'Wrong greeting', evidence: 'app.txt' }] };
+  store.saveReview(p.root, p.id, 'result', ticket, report);
+  const before = p.state();
+  const hint = store.taskSummaries(p.root)[0];
+  assert.equal(hint.nextCommand, '$kit-fix');
+  assert.match(hint.nextStep, /先修旧成果.*重发.*旧成果不能再单独修复/u);
+  assert.ok(hint.nextStep.endsWith(command));
+  assert.deepEqual(p.state(), before);
+  const standalone = open({});
+  assert.equal(standalone.returnToPlan, undefined);
 });
 
 test('an environment finding routes back to result review after the environment recovers', t => {

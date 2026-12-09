@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { execute, pollRun, reconcile, recoverReview, resumeWrite } from '../.agents/skills/kit/scripts/runner.mjs';
 import { answerQuestions } from '../.agents/skills/kit/scripts/questions.mjs';
-import { beginReview, claimRunSession, createTask, gate, readTask, savePlan, saveReview, taskDir, taskSummary, useTask } from '../.agents/skills/kit/scripts/store.mjs';
+import { beginReview, claimRunSession, createTask, gate, readTask, savePlan, saveReview, taskDir, taskSummaries, taskSummary, useTask } from '../.agents/skills/kit/scripts/store.mjs';
 import { compactOutput } from '../.agents/skills/kit/scripts/output-view.mjs';
 
 const original = 'first-host', successor = 'second-host';
@@ -220,9 +220,15 @@ test('a permissions failure before dispatch retains the refusal instead of launc
   assert.equal(result.delivery.childExecution.status, 'blocked');
   assert.equal(result.delivery.childExecution.executor, 'unknown');
   assert.equal(result.delivery.error, denied.message);
+  assert.equal(result.next, 'inspect');
+  const hint = taskSummaries(root)[0];
+  assert.equal(hint.nextCommand, '$kit-status');
+  assert.match(hint.nextStep, /失败.*未检测到文件改动.*\$kit-implement/u);
   assert.equal(pollRun(root, id).run.lastApprovalBlock.reason, denied.message);
   assert.equal(gate(root, id, 'implement', { skipReview: true }).ok, false);
   assert.equal(gate(root, id, 'implement', { skipReview: true, retryDeliveryId: result.delivery.id }).ok, true);
+  writeFileSync(join(root, 'later.txt'), 'New workspace state');
+  assert.doesNotMatch(taskSummaries(root)[0].nextStep, /\$kit-implement/u);
 });
 
 test('review reconnect distinguishes busy, unavailable and confirmed missing, then rebuilds only the named run', async t => {
