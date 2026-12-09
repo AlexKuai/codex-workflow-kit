@@ -125,24 +125,31 @@ test('suggestions require current, explicit scope approval and stage attribution
   for (const invalid of [{ ...approval, inScope: false }, { ...approval, deliverableId: 'D2' }, { ...approval, userRequest: '' }]) {
     assert.throws(() => saveReview(root, id, 'result', review, { ...report, findings: [{ ...finding, approval: invalid }] }));
   }
-  const saved = saveReview(root, id, 'result', review, { ...report, findings: [{ ...finding, approval }, { ...finding, id: 'R2' }] });
+  const saved = await execute(root, id, 'review-result', {}, { inspect, transport: async options => {
+    await options.onThread('reviewer', { model: 'm', effort: 'low' });
+    return { threadId: 'reviewer', model: 'm', effort: 'low', text: JSON.stringify({ ...report, status: 'passed',
+      checks: [{ description: 'Read note', status: 'passed', evidence: 'Text' }],
+      browser: { required: false, status: 'not-applicable', reason: 'Text file only', scenarios: [] },
+      findings: [{ ...finding, approval }, { ...finding, id: 'R2' }] }) };
+  } });
   const compact = compactOutput('save-review', saved);
   assert.equal(compact.status, 'passed');
-  assert.equal(compact.token, review.token);
+  assert.equal(compact.token, saved.token);
   assert.deepEqual(compact.approvedSuggestionIds, ['R1']);
   assert.match(saved.markdown, /Please clarify this note/);
-  for (const options of [{}, { ids: ['R1'] }, { ids: ['R1'], reviewToken: 'old' }, { ids: ['R2'], reviewToken: review.token }]) {
+  for (const options of [{}, { ids: ['R1'] }, { ids: ['R1'], reviewToken: 'old' }, { ids: ['R2'], reviewToken: saved.token }]) {
     assert.equal(gate(root, id, 'fix', options).ok, false);
   }
-  assert.equal(gate(root, id, 'fix', { ids: ['R1'], reviewToken: review.token }).ok, true);
+  assert.equal(gate(root, id, 'fix', { ids: ['R1'], reviewToken: saved.token }).ok, true);
   updateTask(root, id, s => { s.model = { model: 'replacement', effort: 'high', source: 'confirmed', hostThreadId: 'other' }; });
   const next = beginReview(root, id, 'result');
   const current = saveReview(root, id, 'result', next, report);
   assert.equal(current.stageModel, null);
-  assert.equal(gate(root, id, 'fix', { ids: ['R1'], reviewToken: review.token }).ok, false);
+  assert.equal(gate(root, id, 'fix', { ids: ['R1'], reviewToken: saved.token }).ok, false);
   const history = readTask(root, id);
   assert.equal(history.plan.stageModel.model, 'm');
-  assert.equal(history.reviews.find(r => r.token === review.token).stageModel.model, 'm');
+  assert.deepEqual(history.reviews.find(r => r.token === saved.token).stageModel,
+    { model: 'm', effort: 'low', source: 'child', threadId: 'reviewer' });
 });
 
 test('only the selected, confirmed failed and unchanged implementation can be retried', async t => {

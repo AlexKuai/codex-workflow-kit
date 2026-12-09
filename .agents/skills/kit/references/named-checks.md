@@ -6,4 +6,4 @@
 
 ## 成果评审
 
-项目配置了命名检查时，主会话在自己的权限内按原参数从项目根目录逐项复跑，保留原有断言。将结果随 `save-review` 的 `namedChecks` 数组提交。例如 `{"name":"单元测试","command":["npm","test"],"status":"passed","exitCode":0,"evidence":"执行了 18 项测试，全部通过"}`。失败填写 `failed` 和实际非零退出码；没有退出码时，填写 `blocked` 或 `skipped`、`exitCode:null` 和具体原因。将执行方结果与本次观察分别写明。失败须解释对交付的影响，漏项或无法复核的检查使结论为 `incomplete`。相关命令由负责该阶段的会话执行，runner 只校验配置和记录。
+项目配置了命名检查时，独立评审线程在获准的环境中按原参数从项目根目录逐项复跑，保留原有断言。将结果随独立评审报告的 `namedChecks` 数组提交。例如 `{"name":"单元测试","command":["npm","test"],"status":"passed","exitCode":0,"evidence":"执行了 18 项测试，全部通过"}`。失败填写 `failed` 和实际非零退出码；没有退出码时，填写 `blocked` 或 `skipped`、`exitCode:null` 和具体原因。将执行方结果与本次观察分别写明。失败须解释对交付的影响，漏项或无法复核的检查使结论为 `incomplete`。相关命令由负责该阶段的会话执行，runner 只校验配置和记录。

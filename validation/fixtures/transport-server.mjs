@@ -12,6 +12,9 @@ const endpoint = proxy ? daemonFixture() : { input: process.stdin, send: value =
 const send = endpoint.send;
 const threadId = 'kit-thread';
 const turnId = 'kit-turn';
+const browser = scenario.startsWith('native-browser');
+const browserItem = { id: 'browser-item', type: 'mcpToolCall', tool: 'browser_snapshot',
+  server: 'playwright', status: 'completed', arguments: {}, result: { content: [{ text: 'private page data' }] } };
 const notify = (method, body) => send({ method, params: { threadId, turnId, ...body } });
 const finish = () => {
   notify('item/completed', { item: { type: 'agentMessage', phase: 'final_answer', text: '{"ok":true}' } });
@@ -38,7 +41,8 @@ for await (const line of createInterface({ input: endpoint.input })) {
     case 'config/read':
       reply({ config: { model: 'second', model_reasoning_effort: 'high', approval_policy: 'on-request',
         approvals_reviewer: 'auto_review', sandbox_mode: scenario === 'restricted' ? 'read-only' : 'workspace-write',
-        mcp_servers: { external: { command: 'external' } }, api_key: 'do-not-emit' } });
+        mcp_servers: { external: { command: 'external' }, ...(browser && { playwright: { enabled: scenario !== 'native-browser-disabled',
+          command: 'npx', args: ['-y', '@playwright/mcp@latest'] } }) }, api_key: 'do-not-emit' } });
       break;
     case 'model/list': {
       const name = params.cursor ? 'second' : 'first';
@@ -75,7 +79,7 @@ for await (const line of createInterface({ input: endpoint.input })) {
       }
       reply({ thread: { id: params.threadId, cwd: process.cwd(), model: 'host-model', reasoningEffort: 'xhigh',
       ...(params.includeTurns ? { turns: [{id: turnId, status: 'completed', items: [
-        {type: 'agentMessage', phase: 'final_answer', text: '{"ok":true}'},
+        {type: 'agentMessage', phase: 'final_answer', text: '{"ok":true}'}, ...(browser ? [browserItem] : []),
       ]}] } : {}),
       status: {type: scenario === 'unloaded-host' ? 'notLoaded' : 'active'},
       threadSource: proxy && scenario !== 'native-untagged' ? 'codex-workflow-kit' : null,
@@ -86,7 +90,7 @@ for await (const line of createInterface({ input: endpoint.input })) {
         send({ id, error: { message: 'no rollout found for thread id ' + params.threadId } });
         break;
       }
-      reply({ thread: { id: threadId, threadSource: scenario === 'native-untagged' ? null : params.threadSource }, cwd: process.cwd(), model: 'second', reasoningEffort: scenario === 'wrong-effort' ? 'low' : 'high',
+      reply({ thread: { id: threadId, threadSource: scenario === 'native-untagged' ? null : params.threadSource ?? (proxy ? 'codex-workflow-kit' : null) }, cwd: process.cwd(), model: 'second', reasoningEffort: scenario === 'wrong-effort' ? 'low' : 'high',
         runtimeWorkspaceRoots: scenario === 'wider-runtime' ? [process.cwd(), path.dirname(process.cwd())] : [process.cwd()],
         sandbox: { type: scenario === 'wider' ? 'dangerFullAccess' : params.sandbox === 'workspace-write' ? 'workspaceWrite' : 'readOnly',
           writableRoots: scenario === 'wider-write' ? [path.dirname(process.cwd())] : [] },
@@ -95,11 +99,41 @@ for await (const line of createInterface({ input: endpoint.input })) {
       break;
     case 'mcpServerStatus/list':
       reply({ data: [{ name: 'external', runtimeStatus: scenario === 'leaky' ? 'ready' : 'disabled',
-        tools: scenario === 'leaky' ? { send_mail: {} } : {} }], nextCursor: null });
+        tools: scenario === 'leaky' ? { send_mail: {} } : {} }, ...(browser ? [{ name: 'playwright',
+        runtimeStatus: scenario === 'native-browser-offline' ? 'failed' : 'notStarted', tools: { browser_snapshot: {} } }] : [])], nextCursor: null });
       break;
     case 'turn/start':
       if (scenario === 'lost-ack') process.exit(7);
       reply({ turn: { id: turnId } });
+      if (browser) {
+        notify('item/completed', { item: { type: 'agentMessage', phase: 'commentary', text: 'Inspecting review page.' } });
+        if (scenario === 'native-browser-guardian-denied') {
+          const review = { reviewId: 'guardian-review', targetItemId: browserItem.id };
+          notify('item/autoApprovalReview/started', { ...review, review: { status: 'inProgress' } });
+          notify('item/autoApprovalReview/completed', { ...review, review: { status: 'denied', rationale: 'outside scope' } });
+          finish();
+          break;
+        }
+        const id = 44;
+        notify('item/started', { item: { ...browserItem, status: 'inProgress' } });
+        if (['native-browser-standalone', 'native-browser-correlated'].includes(scenario)) {
+          send({ id, method: 'mcpServer/elicitation/request', params: { threadId, turnId, serverName: 'playwright',
+            mode: 'form', message: 'private approval', requestedSchema: { type: 'object' },
+            ...(scenario === 'native-browser-correlated' && { _meta: {
+              codex_approval_kind: 'mcp_tool_call', tool_name: 'browser_snapshot', tool_params: {} } }) } });
+        } else {
+          send({ id, method: 'item/tool/requestUserInput', params: { threadId, turnId, itemId: browserItem.id,
+            questions: [{ id: 'mcp_tool_call_approval_' + browserItem.id, question: 'private approval' }] } });
+        }
+        setTimeout(() => {
+          if (scenario === 'native-browser-disconnect') { process.exit(7); }
+          notify('serverRequest/resolved', { requestId: id });
+          notify('item/completed', { turnId: 'other', item: { ...browserItem, id: 'foreign' } });
+          notify('item/completed', { item: { ...browserItem, status: scenario === 'native-browser-failed' ? 'failed' : 'completed' } });
+          finish();
+        }, 150);
+        break;
+      }
       if (scenario.startsWith('native-')) {
         const file = scenario === 'native-file';
         const itemId = 'native-item';

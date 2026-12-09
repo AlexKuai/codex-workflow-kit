@@ -6,12 +6,12 @@ export const commands = [
   ['plan', '[补充需求或讨论内容]', '在当前任务补充需求或换方案。已有交付待核对时，可先评审或明确继续规划。'],
   ['review-plan', '[关注点]', '由独立 Codex CLI 只读评审当前计划，解答待决问题后保存意见。'],
   ['revise-plan', '[修改重点]', '由当前会话根据计划评审修订计划。修改任务受阻且文件无变化时，可依据执行报告修订。'],
-  ['implement', '', '授权独立 CLI 执行当前计划。缺少有效评审时可先评审或明确跳过本次评审。'],
-  ['review-result', '[关注点或验证要求]', '由当前会话逐文件评审交付并接续未读项，涉及网页时用 Playwright MCP 验证。'],
+  ['implement', '', '由当前会话执行当前计划。缺少有效评审时可先评审或明确跳过本次评审。'],
+  ['review-result', '[关注点或验证要求]', '由独立 Codex CLI 逐文件评审交付并接续未读项，涉及网页时用 Playwright MCP 验证。'],
   [
     'fix',
     '[问题编号或修改重点]',
-    '由独立 CLI 修复当前成果评审中指定的问题。省略参数时修复全部已确认的范围内缺陷。',
+    '由当前会话修复当前成果评审中指定的问题。省略参数时修复全部已确认的范围内缺陷。',
   ],
   ['status', '', '查看主会话与任务绑定、阶段、实际模型、执行报告和待处理事项。'],
   ['list', '', '按最近活动列出任务、完整 ID、当前会话绑定和下一步。'],
@@ -30,7 +30,7 @@ export const commands = [
 
 export function actionName(input = 'help') {
   const name = input === '$kit' ? 'help' : input.replace(/^\$?kit-/, '');
-  if (name === 'review-result') return 'review';
+  if (name === 'review') return 'review-result';
   if (name === 'unlock') return 'recover-lock';
   return name;
 }

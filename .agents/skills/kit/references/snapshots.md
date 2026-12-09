@@ -27,10 +27,10 @@ node .agents/skills/kit/scripts/kit.mjs read-backup --input <请求文件>
 
 请求含 `snapshotFile`、`path` 和 `hash`。也可用同一任务的项目相对路径和已知 SHA-256 查找对应历史版本。返回的 `content` 保留原文换行。命令会核对任务引用、快照指纹及对象内容，只读取选定版本。超出单文件上限为 `file-size-limit`，无法作为文本保存为 `binary`，本轮新增超出预算为 `snapshot-budget`。旧快照只有指纹时，结合已有 Git 历史或独立备份检查。
 
-## 复制升级与 CLI 发现
+## 复制安装与 CLI 发现
 
 写阶段单独比对 Kit 安装文件，在交付记录的 `kitFilesChanged` 中列出发生变化的路径。覆盖升级后，用 doctor 的 `packageExtras` 核对 Kit 自有技能目录中的遗留文件，`packageIssues` 列出清单内的缺失或变化。
 
-在原项目内合并复制完整的 `.agents/skills/`，保留 `.codex-workflow/`。原会话使用原绑定，新会话用 `$kit-list` 和 `$kit-use <任务 ID>` 接手。已保存的报告和工作区指纹可作历史证据；升级改变了评审对象或扫描范围时，用新的计划或成果评审取得当前票据。正在进行的成果评审根据提示重新开始，再提交当前范围的证据。
+在新项目中合并复制完整的 `.agents/skills/`，保留项目已有技能。使用本版创建任务后，原会话沿用绑定，新会话用 $kit-list 和 $kit-use 选择任务。审查范围发生变化时，在新的票据上核对当前文件。
 
 独立 CLI 默认通过系统 PATH 定位。若机器上装了多套 Codex，可在启动主持会话前设置环境变量 `CODEX_KIT_CLI`，值为本机 Codex 可执行文件或 npm 安装中 JS 入口的绝对路径。例如在 PowerShell 中运行 `$env:CODEX_KIT_CLI = 'D:\Tools\Codex\codex.exe'`。JS 入口由当前 Node.js 直接运行。`$kit-doctor` 返回实际 `cliPath`。安装在不同机器时，各自在宿主环境设置路径。

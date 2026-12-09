@@ -131,6 +131,12 @@ function recordChanges(files, ruleChanges, before, after, deliveryId, stage) {
   }
 }
 
+export function observedPaths(before, after) {
+  const files = new Map();
+  recordChanges(files, [], inventory(before, before.hash), inventory(after, after.hash));
+  return [...files.keys()].sort();
+}
+
 function coverageResult(files, issues, rules, ruleChanges) {
   return { files, issues, rules, ruleChanges, complete: !issues.length && files.every(file => file.status === 'reviewed') };
 }

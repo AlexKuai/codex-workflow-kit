@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { sessionId, Unchanged, updateTask } from './store.mjs';
+import { readHostDeliveryReceipt, sessionId, Unchanged, updateTask } from './store.mjs';
 export { exportQuestionHistory } from './store.mjs';
 
 const planning = phase => ['plan', 'revise-plan'].includes(phase);
@@ -12,10 +12,10 @@ function scopeFor(s, phase, runId) {
     runId, phase,
     draftId: planning(phase) ? s.draft?.draftId ?? null : null,
     baseVersion: s.draft?.baseVersion ?? s.plan?.version ?? 0,
-    reviewToken: (phase === 'review' ? s.reviewTickets?.result?.token :
+    reviewToken: (['review', 'review-result'].includes(phase) ? s.reviewTickets?.result?.token :
       phase === 'review-plan' && runId ? s.reviewTickets?.plan?.token :
       phase === 'fix' ? s.resultReview?.token : undefined) ?? null,
-    deliveryId: ['review', 'fix'].includes(phase) ? s.delivery?.id ?? null : null,
+    deliveryId: ['review', 'review-result', 'fix'].includes(phase) ? s.delivery?.id ?? null : null,
   };
 }
 
@@ -60,15 +60,21 @@ export function addQuestions(s, phase, questions, runId = null, requestId = null
 
 export function askHost(root, id, p) {
   return updateTask(root, id, s => {
-    if (s.run || (!s.draft && !['model', 'implement', 'review-plan', 'fix'].includes(p.phase)))
+    const run = s.run;
+    if (run && (run.executor !== 'host' || p.runId !== run.id || sessionId() !== (run.answerHostSessionId ?? run.hostThreadId))) {
+      throw Error('请核对当前主会话和写入运行 ID。');
+    }
+    if (run && readHostDeliveryReceipt(root, id, run)) throw Error('交付报告已暂存，请用 $kit-resume 恢复。');
+    if (!run && (p.runId || (!s.draft && !['model', 'implement', 'review-plan', 'fix'].includes(p.phase)))) {
       throw Error('请指定待确认决策的原始阶段');
-    const phase = s.draft?.phase ?? p.phase;
+    }
+    const phase = run?.action ?? s.draft?.phase ?? p.phase;
     if ((p.phase && p.phase !== phase) || (p.draftId !== undefined && p.draftId !== s.draft?.draftId) || (p.taskId !== undefined && p.taskId !== id) ||
         (p.reviewToken !== undefined && p.reviewToken !== scopeFor(s, phase, null).reviewToken)) {
       throw Error('问题来源已变更，请核对当前阶段和票据');
     }
     const count = s.questions.length;
-    const questions = addQuestions(s, phase, p.questions, null, p.requestId);
+    const questions = addQuestions(s, phase, p.questions, run?.id ?? null, p.requestId);
     return count === s.questions.length ? new Unchanged(questions) : questions;
   });
 }
@@ -76,7 +82,7 @@ export function askHost(root, id, p) {
 function editable(s, q) {
   if (q.closed || q.submittedAt) return false;
   if (q.runId) return q.runId === s.run?.id && ['running', 'waiting'].includes(s.run.status);
-  if (q.phase === 'review') return s.draft?.phase === 'review' &&
+  if (['review', 'review-result'].includes(q.phase)) return s.draft?.phase === 'review' &&
     (!q.reviewToken || q.reviewToken === s.reviewTickets?.result?.token);
   if (planning(q.phase)) return s.draft?.phase === q.phase &&
     (!q.scope || (q.scope.baseVersion === s.draft.baseVersion && (!q.scope.draftId || q.scope.draftId === s.draft.draftId)));
@@ -152,7 +158,7 @@ export function submittedAnswers(s, entries) {
 export function promptDecisions(s) {
   return s.questions.filter(q => {
     if (q.answer == null || q.closed) return false;
-    if (q.phase === 'review') return !!q.reviewToken && q.reviewToken === s.resultReview?.token;
+    if (['review', 'review-result'].includes(q.phase)) return !!q.reviewToken && q.reviewToken === s.resultReview?.token;
     if (q.runId && q.phase === 'review-plan') return !!q.reviewToken && q.reviewToken === s.planReview?.token;
     if (q.phase === 'fix' && q.reviewToken && q.reviewToken !== s.resultReview?.token) return false;
     if (q.scope && !planning(q.phase) && q.scope.baseVersion !== s.plan?.version) return false;

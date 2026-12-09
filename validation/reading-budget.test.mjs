@@ -36,13 +36,13 @@ function reading(start, conditions = new Set()) {
 }
 
 const conditions = ['code', 'web', 'artifacts', 'snapshot', 'checks', 'questions', 'model', 'transport', 'review-choice', 'prior-review'];
-const resumePhases = ['planning', 'result', 'child', 'model'];
+const resumePhases = ['planning', 'result', 'child', 'host', 'model'];
 const knownConditions = new Set([...conditions, ...commands.map(c => 'entry-' + c.name),
   ...resumePhases.map(phase => 'resume-' + phase)]);
 const baseCaps = { help: 3000, new: 6500, plan: 6500, 'revise-plan': 6500,
   'review-plan': 4500, implement: 4500, fix: 5000, 'review-result': 8500, resume: 5000 };
 const fullCaps = { help: 3000, new: 14000, plan: 33000, 'revise-plan': 14000,
-  'review-plan': 7000, implement: 7500, fix: 7500, 'review-result': 26000, resume: 30000,
+  'review-plan': 7000, implement: 9500, fix: 9500, 'review-result': 26000, resume: 30000,
   doctor: 6500, status: 6500, model: 6500 };
 
 test('each of the sixteen shipped entrypoints stays within its UTF-8 reading budgets', t => {

@@ -95,6 +95,7 @@ test('fail closed before dispatch for scope, MCP, auto-approval and resumption',
   const f = fixture(t, 'active-mcp');
   let sent = 0;
   const opts = { ...f.options, onTurnSending: () => sent++ };
+  await assert.rejects(runExec({ ...opts, browserReview: true }), /Playwright MCP/);
   f.host('workspace-write', true);
   await assert.rejects(runExec({ ...opts, writing:true }), /读写权限/);
   await assert.rejects(runExec(opts), /读写权限/);

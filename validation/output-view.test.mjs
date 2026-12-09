@@ -158,7 +158,7 @@ test('a large active review keeps its ticket, warnings, pending question and com
 test('completed stage and reconciliation receipts omit embedded reports and preserve outcomes and provenance', () => {
   const report = { id: 'run-1', markdown: 'x'.repeat(50000), artifact: 'result.md', unfinished: ['核对'],
     contractWarnings: ['需判断修改范围'], status: 'needs-review', outcome: 'partial', findings: [{ id: 'R1' }] };
-  for (const action of ['save-review', 'review-plan', 'implement', 'fix']) {
+  for (const action of ['review-result', 'review-plan', 'finish-write']) {
     const receipt = compactOutput(action, report);
     assert.equal(receipt.markdown, undefined);
     assert.equal(receipt.findingCount, 1);
@@ -166,5 +166,5 @@ test('completed stage and reconciliation receipts omit embedded reports and pres
     assert.equal(receipt.outcome, 'partial');
     assert.equal(receipt.artifact, 'result.md');
   }
-  assert.deepEqual(compactOutput('reconcile', { next: 'review', delivery: report }).delivery, compactOutput('implement', report));
+  assert.deepEqual(compactOutput('reconcile', { next: 'review', delivery: report }).delivery, compactOutput('finish-write', report));
 });
