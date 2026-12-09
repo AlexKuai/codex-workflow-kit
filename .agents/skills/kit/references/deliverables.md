@@ -11,7 +11,7 @@
 
 ## 逐文件记录
 
-通用行保留 `path`、`status`、`evidence`。例如手册的证据可写「D2 的“快速开始”从项目根执行 `node cli.mjs --config sample.json`，读到示例配置中的端口 4173，输出与文档一致；“配置项”链接指向本文件的 `#options` 标题」。实际核对时填本项目的输入、观察值和引用。
+通用行填写 `path`、`fileRole`、`status`、`evidence`。例如手册的证据可写「D2 的“快速开始”从项目根执行 `node cli.mjs --config sample.json`，读到示例配置中的端口 4173，输出与文档一致；“配置项”链接指向本文件的 `#options` 标题」。实际核对时填本项目的输入、观察值和引用。
 
 草稿将仍存在且扩展名可识别的 PDF、Word、图像文件标为 `requiresInspection:true`。为这些文件提交 `reviewed` 时，在该行补充 `inspection.content` 和 `inspection.rendering`。其他格式如需按内容和版式验收，也可使用相同字段。已删除的文件或已变为链接、目录的路径，按普通行说明删除或类型变化的实际影响。
 
@@ -22,6 +22,7 @@
 ```json
 {
   "path": "guide.pdf",
+  "fileRole": "non-code",
   "status": "partial",
   "evidence": "D2 安装步骤与 CLI 参数一致。第 1、2、4 页标题和表格均可读。",
   "inspection": {

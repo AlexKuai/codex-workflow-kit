@@ -23,3 +23,14 @@ export function textReview(coverage = []) {
     checks: [{ description: 'Read the delivery', status: 'passed', evidence: 'Inspected its contents.' }],
     browser: { required: false, status: 'not-applicable', reason: 'Plain text delivery', scenarios: [] } };
 }
+
+// Caller supplies evidence for the actual fixture and groups it by check status.
+export function engineeringChecks(groups) {
+  return Object.entries(groups).flatMap(([status, checks]) =>
+    Object.entries(checks).map(([description, evidence]) => ({ description, status, evidence })));
+}
+
+export function codeReview(coverage, checks) {
+  return { status: 'passed', markdown: 'Checked the changed files and their behavior.', findings: [], coverage, checks,
+    browser: { required: false, status: 'not-applicable', reason: 'No browser interface in this delivery.', scenarios: [] } };
+}

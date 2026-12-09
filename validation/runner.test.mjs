@@ -123,7 +123,7 @@ test('suggestions require current, explicit scope approval and stage attribution
   const review = beginReview(root, id, 'result');
   const finding = { id: 'R1', kind: 'suggestion', severity: 'low', blocking: false, description: 'Clarify note', evidence: 'note.txt' };
   const approval = { inScope: true, userRequest: 'Please clarify this note', scopeEvidence: 'Text of note.txt', deliverableId: 'D1' };
-  const report = { markdown: 'Checked note', findings: [finding], coverage: [{ path: 'note.txt', status: 'reviewed', evidence: 'Text' }] };
+  const report = { markdown: 'Checked note', findings: [finding], coverage: [{ path: 'note.txt', fileRole: 'non-code', status: 'reviewed', evidence: 'Text' }] };
   for (const invalid of [{ ...approval, inScope: false }, { ...approval, deliverableId: 'D2' }, { ...approval, userRequest: '' }]) {
     assert.throws(() => saveReview(root, id, 'result', review, { ...report, findings: [{ ...finding, approval: invalid }] }));
   }
@@ -190,7 +190,7 @@ test('only the selected, confirmed failed and unchanged implementation can be re
     assert.equal(JSON.parse(reviewText(options.prompt, 'skippedPlanReview')).runId, completed.id);
     await options.onThread('retry-reviewer', { model: 'm', effort: 'low' });
     return { threadId: 'retry-reviewer', model: 'm', effort: 'low', text: JSON.stringify(textReview([
-      { path: 'note.txt', status: 'reviewed', evidence: 'Retry delivered' },
+      { path: 'note.txt', fileRole: 'non-code', status: 'reviewed', evidence: 'Retry delivered' },
     ])) };
   } });
   assert.equal(review.status, 'incomplete');

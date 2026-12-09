@@ -33,7 +33,7 @@ function fixture(t, kind = 'modify') {
   }
   function review(report = {}) {
     const draft = store.beginReview(root, id, 'result', { draft: true, returnDraft: true });
-    const coverage = draft.coverage.files.map(file => ({ path: file.path, status: 'reviewed', evidence: 'Read the change' }));
+    const coverage = draft.coverage.files.map(file => ({ path: file.path, fileRole: 'non-code', status: 'reviewed', evidence: 'Read the change' }));
     return store.saveReview(root, id, 'result', draft.ticket, { status: 'passed', markdown: 'Report', findings: [], coverage, ...report });
   }
   const plan = (focus, options) => store.continuePlan(root, id, focus, options);
@@ -152,6 +152,21 @@ test('incomplete, changed artifacts and failed scans retain distinct planning ro
   assert.equal(store.gate(p.root, p.id, 'fix').ok, false);
 });
 
+test('read files awaiting classification or engineering checks resume review even with a confirmed defect', t => {
+  const p = fixture(t);
+  p.deliver({ edit: () => p.write('app.txt', 'Hello') });
+  const findings = [{ id: 'R1', kind: 'defect', blocking: true, description: 'Wrong greeting', evidence: 'app.txt:1' }];
+  for (const [fileRole, hint] of [['unknown', '1 个已读文件待确认用途'], ['code', '13 项工程维度待补评']]) {
+    p.review({ status: 'changes-requested', findings,
+      coverage: [{ path: 'app.txt', status: 'reviewed', evidence: 'Read the change', fileRole }] });
+    const summary = store.taskSummaries(p.root)[0];
+    assert.equal(summary.nextCommand, '$kit-review-result');
+    assert.ok(summary.nextStep.includes(hint));
+    assert.doesNotMatch(summary.nextStep, /待补读/u);
+    assert.match(summary.nextStep, /\$kit-fix R1/u);
+  }
+});
+
 test('a planning choice keeps the original command through review recovery and receipt replay', t => {
   const p = fixture(t);
   p.deliver({ edit: () => p.write('app.txt', 'Hello') });
@@ -163,7 +178,7 @@ test('a planning choice keeps the original command through review recovery and r
   assert.equal(open({ fromPlan: choice() }).ticket.token, original.ticket.token);
   const { ticket } = open({ refresh: true });
   const report = { status: 'changes-requested', markdown: 'Checked greeting',
-    coverage: [{ path: 'app.txt', status: 'reviewed', evidence: 'Read greeting' }],
+    coverage: [{ path: 'app.txt', fileRole: 'non-code', status: 'reviewed', evidence: 'Read greeting' }],
     findings: [{ id: 'R1', kind: 'defect', blocking: true, description: 'Wrong greeting', evidence: 'app.txt' }] };
   store.saveReview(p.root, p.id, 'result', ticket, report);
   const before = p.state();

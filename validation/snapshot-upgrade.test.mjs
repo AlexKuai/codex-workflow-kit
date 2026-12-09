@@ -1,3 +1,4 @@
+import { engineeringChecks } from './fixtures/reviewer.mjs';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
@@ -11,7 +12,9 @@ import { beginReview, createTask, gate, readTask, resultPlanningAdvice, savePlan
 const legacyDirs = ['/.codex-workflow', '.git', 'node_modules', '.venv', '__pycache__', '.playwright-mcp'];
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const clear = { markdown: 'Inspected the delivered files', findings: [], status: 'passed' };
-const reviewed = path => ({ path, status: 'reviewed', evidence: 'Inspected the current file and delivery records.' });
+const reviewed = path => ({ path, status: 'reviewed',
+  fileRole: ['Service.csproj', '.codex/kit.json'].includes(path) ? 'code' : 'non-code',
+  evidence: 'Inspected the current file and delivery records.' });
 
 function fixture(t, { legacy = false, backup = false } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-upgrade-'));
@@ -44,8 +47,30 @@ function fixture(t, { legacy = false, backup = false } = {}) {
     fs.writeFileSync(path.join(root, '.codex', 'kit.json'), JSON.stringify({ snapshot: { excludeFiles } }));
   }
   const draft = (refresh = false) => beginReview(root, id, 'result', { draft: true, returnDraft: true, refresh });
-  const save = current => saveReview(root, id, 'result', current.ticket,
-    { ...clear, coverage: current.coverage.files.map(row => reviewed(row.path)) });
+  const save = current => {
+    const coverage = current.coverage.files.map(row => reviewed(row.path));
+    // The mixed-project fixture adds an empty project marker and opens an existing snapshot exclusion.
+    const checks = coverage.some(row => row.fileRole === 'code') ? engineeringChecks({
+      passed: {
+        '模块与接口': 'The marker selects project outputs and kit.json configures snapshot exclusions.',
+        '方案与取舍': 'Uses the existing project marker and snapshot policy.',
+        '架构一致性': 'No snapshot reader or other production module was replaced.',
+        '数据与状态': 'The prior snapshot remains readable after changing the scan rules.',
+        '可维护性': 'The project file is empty and the exclusion list is explicit.',
+        '兼容与迁移': 'The new scope records newly visible files and preserves the old baseline.',
+        '稳定性': 'Leaving the scan scope does not turn generated.txt into a deletion.',
+        '可观测性': 'The current draft reports the newly included path and the output directory.',
+        '测试计划': 'Check the new path and the bin exclusion in the issued review inventory.',
+        '发布、风险与回滚': 'Restore the prior rule and remove the project marker to restore the original scope.',
+      },
+      'not-applicable': {
+        '可扩展性': 'No extension points change.',
+        '安全': 'This fixture contains public synthetic text and has no permission boundary.',
+        '性能与容量': 'No change to the scanner algorithm and no throughput target.',
+      },
+    }) : [];
+    return saveReview(root, id, 'result', current.ticket, { ...clear, coverage, checks });
+  };
   return { root, id, dir, deliver, policy, draft, save, advice: () => resultPlanningAdvice(root, readTask(root, id)) };
 }
 

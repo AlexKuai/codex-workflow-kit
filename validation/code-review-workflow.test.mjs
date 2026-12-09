@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { reviewerFixture, textReview } from './fixtures/reviewer.mjs';
+import { codeReview, engineeringChecks, reviewerFixture, textReview } from './fixtures/reviewer.mjs';
 import { reviewIndex, reviewText } from './fixtures/review-input.mjs';
 
 // The CLI and runner are loaded from the copied installation. Review text and
@@ -64,7 +64,30 @@ function project(t) {
   return { root, reviewer, cli, read, write, deliver, reviewWithEvents };
 }
 
-const reviewed = (path, evidence) => ({ path, status: 'reviewed', evidence });
+const reviewed = (path, fileRole, evidence) => ({ path, fileRole, status: 'reviewed', evidence });
+
+function formatterChecks(verification, { zero, missingExport } = {}) {
+  return engineeringChecks({
+    passed: {
+      '方案与取舍': 'The formatter uses the built-in String conversion.',
+      '架构一致性': 'The formatter is exported from the existing format.mjs module.',
+      '可维护性': 'The complete formatting logic fits in the export expression.',
+      '安全': 'No privileged operations or external dependencies in format.mjs.',
+      '性能与容量': 'Formatting a primitive makes a single conversion with no additional traversal.',
+      '发布、风险与回滚': 'The formatter has no stored data to migrate. Restore the previous module to roll back.',
+    },
+    'not-applicable': {
+      '数据与状态': 'The formatter has no mutable state.',
+      '可扩展性': 'The fixture requests one formatter without a plug-in contract.',
+      '可观测性': 'The synchronous conversion has no background service or logging path.',
+    },
+  }).concat([
+    { description: '模块与接口', status: missingExport ? 'failed' : 'passed', evidence: missingExport?.evidence ?? verification },
+    { description: '兼容与迁移', status: missingExport ? 'failed' : 'passed', evidence: missingExport?.evidence ?? verification },
+    { description: '稳定性', status: zero ? 'failed' : 'passed', evidence: zero?.evidence ?? verification },
+    { description: '测试计划', status: zero || missingExport ? 'failed' : 'passed', evidence: verification },
+  ]);
+}
 
 test('without named checks the installed reviewer receives native project check rules and can publish a blocked build', t => {
   const p = project(t);
@@ -76,14 +99,17 @@ test('without named checks the installed reviewer receives native project check 
   const source = 'export const format = value => String(value);';
   p.deliver('Format numeric input as text.', { 'format.mjs': source });
   const checks = [];
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
   for (const [label, args] of [['CI test', ['--test', 'format.test.mjs']], ['syntax', ['--check', 'format.mjs']]]) {
-    const run = spawnSync(process.execPath, args, { cwd: p.root, encoding: 'utf8' });
+    const run = spawnSync(process.execPath, args, { cwd: p.root, env, encoding: 'utf8' });
     assert.equal(run.status, 0, run.stderr);
     checks.push({ description: label, status: 'passed',
       evidence: `node ${args.join(' ')} in ${p.root}, exit ${run.status}. ${run.stdout.trim()}` });
   }
   checks.push({ description: 'Required build', status: 'blocked', evidence: 'build.mjs would overwrite format.mjs.' });
-  p.reviewer.reply({ ...textReview([reviewed('format.mjs', 'format(3) returns a string.')]), checks });
+  const dimensions = formatterChecks(checks[0].evidence);
+  p.reviewer.reply(codeReview([reviewed('format.mjs', 'code', 'format(3) returns a string.')], [...checks, ...dimensions]));
   const review = p.cli('review-result');
   const { prompt } = JSON.parse(readFileSync(join(p.reviewer.env.CODEX_HOME, 'invocation.json'), 'utf8'));
   const protocolPath = join(p.root, '.agents', 'skills', 'kit', 'references', 'review-result.md');
@@ -95,7 +121,8 @@ test('without named checks the installed reviewer receives native project check 
     /文件:行号/u, /影响.*修改建议/u, /旧位置.*符号.*复现步骤/u]) assert.match(protocol, rule);
   assert.equal(review.coverage.complete, true);
   assert.equal(review.status, 'incomplete');
-  assert.deepEqual(review.checks, checks);
+  assert.deepEqual(review.checks.slice(0, checks.length), checks);
+  assert.equal(review.checks.length, checks.length + dimensions.length);
   assert.equal(p.read('format.mjs'), source);
 });
 
@@ -124,8 +151,9 @@ assert.equal(process.argv.length, 2); assert.equal(format(42), '42'); console.lo
     assert.equal(run(join(p.root, 'nested'), command).status, 3);
     assert.equal(run(p.root, [...command, 'unrelated-argument']).status, 1);
     const evidence = `${JSON.stringify(command)} in ${p.root}, exit ${matching.status}: ${matching.stdout.trim()}`;
-    return { ...textReview([reviewed('format.mjs', 'format(42) returns "42".')]),
-      checks: [{ description: 'README verification', status: 'passed', evidence }],
+    const review = codeReview([reviewed('format.mjs', 'code', 'format(42) returns "42".')],
+      [{ description: 'README verification', status: 'passed', evidence }, ...formatterChecks(evidence)]);
+    return { ...review,
       namedChecks: [{ name, command, status: 'passed', exitCode: matching.status, evidence }] };
   });
   assert.equal(review.status, 'passed');
@@ -154,7 +182,8 @@ test('a witnessed browser pass preserves unread code and actionable findings acr
   }
   const first = await p.reviewWithEvents(id, { browserRequired: true }, session => {
     capture(session);
-    return { ...textReview([reviewed('index.html', 'Static output contains 0.')]), browser };
+    return { ...codeReview([reviewed('index.html', 'code', 'Static output contains 0.')],
+      [{ description: 'HTML output', status: 'passed', evidence: 'index.html contains <output>0</output>.' }]), browser };
   });
   assert.equal(first.browser.status, 'passed');
   assert.equal(first.browser.observations[0].id, 'snapshot-1');
@@ -171,7 +200,8 @@ test('a witnessed browser pass preserves unread code and actionable findings acr
     description: 'Existing consumers cannot load their module. Restore the public displayZero export.' };
   const second = await p.reviewWithEvents(id, { browserRequired: true }, session => {
     capture(session);
-    return { ...textReview([reviewed('format.mjs', finding.evidence)]), browser, status: 'changes-requested',
+    const checks = formatterChecks('R1 loses zero and R2 prevents the existing consumer from loading.', { zero: finding, missingExport });
+    return { ...codeReview([reviewed('format.mjs', 'code', finding.evidence)], checks), browser, status: 'changes-requested',
       findings: [finding, missingExport] };
   });
   assert.equal(second.status, 'changes-requested');
@@ -201,7 +231,7 @@ test('a skipped plan omission remains visible after fixes and clears for the nex
       verification: [{ description: 'Read result.txt', status: 'passed', evidence: content }] } });
   }
   const prompt = () => JSON.parse(readFileSync(join(p.reviewer.env.CODEX_HOME, 'invocation.json'), 'utf8')).prompt;
-  const base = textReview([reviewed('result.txt', 'Read the reported result.')]);
+  const base = textReview([reviewed('result.txt', 'non-code', 'Read the reported result.')]);
   save(draft, 'Write the numeric result.');
   const first = p.cli('implement', { skipReview: true });
   finish(first, '42');

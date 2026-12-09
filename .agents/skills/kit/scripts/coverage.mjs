@@ -5,6 +5,7 @@ const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/u;
 const hash = value => createHash('sha256').update(value).digest('hex');
 const hashPattern = /^[0-9a-f]{64}$/u;
 const statuses = ['reviewed', 'partial', 'unread', 'excluded'];
+const fileRoles = ['code', 'non-code', 'unknown'];
 const visualFormats = /\.(?:pdf|docx?|docm|dotx?|dotm|odt|png|apng|jpe?g|gif|svgz?|webp|bmp|tiff?|ico|avif|heic|heif)$/iu;
 const nonempty = text => typeof text === 'string' && Boolean(text.trim());
 
@@ -29,7 +30,9 @@ function checkedInspection(inspection) {
 }
 
 function evidenceFor(file, row) {
-  const result = { status: row.status, evidence: row.evidence };
+  const { fileRole = 'unknown' } = row;
+  if (!fileRoles.includes(fileRole)) throw Error('Invalid coverage fileRole: ' + fileRole);
+  const result = { status: row.status, evidence: row.evidence, fileRole };
   if (row.inspection !== undefined) result.inspection = checkedInspection(row.inspection);
   if (row.status !== 'reviewed' || (!file.requiresInspection && !result.inspection)) return result;
   const { content, rendering } = result.inspection ?? {};
@@ -138,7 +141,9 @@ export function observedPaths(before, after) {
 }
 
 function coverageResult(files, issues, rules, ruleChanges) {
-  return { files, issues, rules, ruleChanges, complete: !issues.length && files.every(file => file.status === 'reviewed') };
+  const complete = !issues.length && files.every(file =>
+    file.status === 'reviewed' && (file.fileRole === 'code' || file.fileRole === 'non-code'));
+  return { files, issues, rules, ruleChanges, complete };
 }
 
 export function expectedCoverage(state, workspace, readArtifact, reuseEvidence) {
@@ -190,7 +195,7 @@ export function expectedCoverage(state, workspace, readArtifact, reuseEvidence) 
     if (current.entries.get(path)?.type === 'file' && visualFormats.test(path)) file.requiresInspection = true;
     const old = prior.get(path);
     const same = reuseEvidence && old && old.fingerprint === file.fingerprint;
-    const evidence = same ? evidenceFor(file, old) : { status: 'unread', evidence: '' };
+    const evidence = same ? evidenceFor(file, old) : { status: 'unread', evidence: '', fileRole: 'unknown' };
     return { ...file, ...evidence };
   });
   return coverageResult(rows, issues, current.scope, ruleChanges);
@@ -209,23 +214,38 @@ export function saveCoverage(expected, submitted = []) {
   }
   return coverageResult(expected.files.map(file => {
     if (!evidence.has(file.path)) return file;
-    const { inspection, ...prior } = file;
+    const { inspection, fileRole, ...prior } = file;
     return { ...prior, ...evidence.get(file.path) };
   }), expected.issues, expected.rules, expected.ruleChanges);
 }
 
-export function coverageMarkdown(markdown, status, coverage, findings, checks = []) {
+export function coverageMarkdown(markdown, status, coverage, findings, checks = [], engineeringChecks = []) {
+  const code = coverage.files.filter(file => file.fileRole === 'code');
+  const reviewedCode = code.filter(file => file.status === 'reviewed').length;
+  const unclassified = coverage.files.filter(file => !file.fileRole || file.fileRole === 'unknown').length;
+  const scopePending = unclassified > 0 || coverage.issues.length > 0;
   const count = key => coverage.files.filter(file => file.status === key).length;
   const lines = ['# 成果评审', '', '最终结论：' + status, '',
     `逐文件覆盖：共 ${coverage.files.length} 项，已评 ${count('reviewed')}，部分评审 ${count('partial')}，未读 ${count('unread')}，排除 ${count('excluded')}。`];
+  if (scopePending) {
+    lines.push('', `代码文件总数待确认。已确认的代码文件 ${code.length} 个，实际完成评审 ${reviewedCode} 个。待分类文件 ${unclassified} 个。`);
+  } else if (code.length) {
+    lines.push('', `代码文件已读 ${reviewedCode} / 共 ${code.length} 个。`);
+  }
+  const pendingCode = code.filter(file => file.status !== 'reviewed');
+  if (pendingCode.length) {
+    lines.push('', '尚待完成评审的代码文件', '');
+    for (const file of pendingCode) lines.push('    ' + JSON.stringify(file.path));
+  }
   for (const issue of coverage.issues) lines.push('', '快照无法核验：' + JSON.stringify(issue));
   if (coverage.rules) lines.push('', '本次快照扫描规则：' + JSON.stringify(coverage.rules));
   for (const transition of coverage.ruleChanges ?? []) {
     lines.push('', '扫描范围变化：' + JSON.stringify(transition));
   }
-  if (checks.length) {
-    lines.push('', '## 检查结果', '');
-    for (const check of checks) {
+  for (const [heading, entries] of [['检查结果', checks], ['工程维度逐项结论', engineeringChecks]]) {
+    if (!entries.length) continue;
+    lines.push('', '## ' + heading, '');
+    for (const check of entries) {
       lines.push('    ' + [check.status, JSON.stringify(check.description), JSON.stringify(check.evidence)].join('  '));
     }
   }
@@ -246,7 +266,7 @@ export function coverageMarkdown(markdown, status, coverage, findings, checks = 
   if (coverage.files.length) {
     lines.push('', '## 逐文件评审记录', '');
     for (const file of coverage.files) {
-      lines.push('    ' + [file.status, file.change, JSON.stringify(file.path), JSON.stringify(file.evidence)].join('  '));
+      lines.push('    ' + [file.status, file.change, file.fileRole ?? 'unknown', JSON.stringify(file.path), JSON.stringify(file.evidence)].join('  '));
       for (const [label, lookup] of [['变更前原文', file.beforeBackup], ['变更后原文', file.afterBackup]]) {
         if (lookup) lines.push('      ' + label + '  ' + JSON.stringify(lookup));
       }

@@ -94,7 +94,7 @@ try {
   const next = cli('review-result');
   cli('save-review', { ticket: next.ticket, status: 'passed', markdown: suggestion,
     checks: [{ description: '读取文案', status: 'passed', evidence: 'app.txt' }],
-    coverage: next.coverage.files.map(row => ({ path: row.path, status: 'reviewed', evidence: '已读文件' })),
+    coverage: next.coverage.files.map(row => ({ path: row.path, fileRole: 'non-code', status: 'reviewed', evidence: '已读文件' })),
     findings: [{ id: 'R1', kind: 'suggestion', blocking: false, description: suggestion, evidence: '用户明确选择此文案。',
       approval: { inScope: true, userRequest: suggestion, deliverableId: 'D1', scopeEvidence: '允许修改 app.txt 的按钮文案。' } }],
     browser: { required: false, status: 'not-applicable', reason: '纯文本夹具', scenarios: [] } });

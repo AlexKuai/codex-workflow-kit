@@ -171,7 +171,7 @@ for (const git of [false, true])
     assert.equal(partial.nextCommand, '$kit-review-result');
     assert.equal(cli('status').lastFileReview.remaining, 1);
     assert.ok(partial.nextStep.endsWith(planningCommand));
-    const checkedFile = [{ path: 'hello.txt', status: 'reviewed', evidence: 'Read hello.txt' }];
+    const checkedFile = [{ path: 'hello.txt', fileRole: 'non-code', status: 'reviewed', evidence: 'Read hello.txt' }];
     reviewer.reply({ ...textReview(checkedFile), status: 'changes-requested', findings: [defect] });
     const review = cli('$kit-review-result', {}, 'one', ['--compact']);
     assert.equal(review.nextCommand, '$kit-fix');

@@ -111,7 +111,7 @@ for (const [kind, changeFile, warned] of [
     } });
     assert.equal(delivery.changesDetected, changeFile);
     assert.equal(Boolean(delivery.contractWarnings.length), warned);
-    const coverage = changeFile ? [{ path: 'note.txt', status: 'reviewed', evidence: 'Verified note contents' }] : [];
+    const coverage = changeFile ? [{ path: 'note.txt', fileRole: 'non-code', status: 'reviewed', evidence: 'Verified note contents' }] : [];
     const result = { status: 'passed', findings: [], markdown: 'Reviewed', coverage };
     const first = saveReview(root, id, 'result', beginReview(root, id, 'result'), result);
     assert.equal(first.status, warned ? 'incomplete' : 'passed');

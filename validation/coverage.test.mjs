@@ -8,7 +8,7 @@ import { beginReview, createTask, gate, readTask, saveHostReview, savePlan, save
 
 const clear = { status: 'passed', markdown: 'Looks good', findings: [] };
 const defect = { id: 'R1', kind: 'defect', description: 'Wrong greeting', evidence: 'a.txt line 1', blocking: true };
-const reviewed = name => ({ path: name, status: 'reviewed', evidence: 'Compared before and after for ' + name });
+const reviewed = name => ({ path: name, fileRole: 'non-code', status: 'reviewed', evidence: 'Compared before and after for ' + name });
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-coverage-'));
@@ -98,7 +98,7 @@ test('partial, excluded and unread evidence stays incomplete; invalid submission
   let current = draft();
   for (const entries of [{ complete: true }, [reviewed('unrelated')], [reviewed('a.txt'), reviewed('a.txt')],
     [{ path: 'a.txt', status: 'reviewed', evidence: '' }], [{ path: 'a.txt', status: 'excluded', evidence: ' ' }],
-    [{ path: 'a.txt', status: 'passed', evidence: 'tests' }]]) {
+    [{ path: 'a.txt', status: 'passed', evidence: 'tests' }], [{ ...reviewed('a.txt'), fileRole: 'source' }]]) {
     assert.throws(() => save(current, { coverage: entries }), /coverage/u);
   }
   for (const status of ['partial', 'unread', 'excluded']) {
@@ -108,6 +108,72 @@ test('partial, excluded and unread evidence stays incomplete; invalid submission
     assert.equal(current.coverage.files[0].status, status);
   }
   assert.equal(save(current, {}).status, 'incomplete');
+});
+
+test('code file totals follow unique roles and completed evidence across batches and fixes', t => {
+  const { root, deliver, write, draft, save } = fixture(t);
+  write('removed', 'echo old');
+  deliver(() => {
+    fs.unlinkSync(path.join(root, 'removed'));
+    for (const name of ['Makefile', 'rename.me', 'bundle.js', 'doc.md', 'notes']) write(name, 'initial');
+  });
+  const first = save(draft(), { coverage: [
+    { ...reviewed('removed'), fileRole: 'code' },
+    { ...reviewed('doc.md'), fileRole: 'non-code' },
+    { ...reviewed('Makefile'), fileRole: 'code', status: 'partial' },
+    { ...reviewed('rename.me'), fileRole: 'code', status: 'unread' },
+    { ...reviewed('bundle.js'), fileRole: 'code', status: 'excluded' },
+  ] });
+  assert.equal(first.status, 'incomplete');
+  assert.match(first.markdown, /代码文件总数待确认/u);
+  assert.match(first.markdown, /已确认的代码文件 4 个，实际完成评审 1 个/u);
+  assert.match(first.markdown, /待分类文件 1 个/u);
+  assert.match(first.markdown, /unknown.*"notes"/u);
+  assert.match(first.markdown, /excluded.*code.*"bundle\.js"/u);
+
+  const second = save(draft(), { coverage: [
+    { ...reviewed('notes'), fileRole: 'non-code' },
+    { ...reviewed('Makefile'), fileRole: 'code' },
+  ] });
+  assert.match(second.markdown, /代码文件已读 2 \/ 共 4 个/u);
+  assert.doesNotMatch(second.markdown, /总数待确认/u);
+
+  deliver(() => write('Makefile', 'now a list of notes'), 'fix');
+  const next = draft();
+  const changed = next.coverage.files.find(f => f.path === 'Makefile');
+  assert.deepEqual([changed.fileRole, changed.status], ['unknown', 'unread']);
+  assert.equal(next.coverage.files.find(f => f.path === 'removed').fileRole, 'code');
+  const third = save(next, { coverage: [{ ...reviewed('Makefile'), fileRole: 'non-code' }] });
+  assert.match(third.markdown, /代码文件已读 1 \/ 共 3 个/u);
+});
+
+test('older reviewed rows keep their evidence while their code role remains unknown', t => {
+  const { root, id, deliver, write, draft, save } = fixture(t);
+  deliver(() => write('old.js', 'old'));
+  save(draft(), { coverage: [reviewed('old.js')] });
+  updateTask(root, id, state => { delete state.resultReview.coverage.files[0].fileRole; });
+  const next = draft();
+  assert.equal(next.coverage.files[0].status, 'reviewed');
+  assert.equal(next.coverage.files[0].fileRole, 'unknown');
+  assert.equal(next.coverage.files[0].evidence, reviewed('old.js').evidence);
+  const legacy = save(next, {});
+  assert.equal(legacy.status, 'incomplete');
+  assert.match(legacy.markdown, /代码文件总数待确认/u);
+  assert.match(legacy.markdown, /待分类文件 1 个/u);
+  assert.match(legacy.markdown, /unknown.*"old\.js"/u);
+  assert.doesNotMatch(legacy.markdown, /代码文件已读 0 \/ 共 0 个/u);
+
+  const explicit = save(draft(), { coverage: [{ ...reviewed('old.js'), fileRole: 'unknown' }] });
+  assert.equal(explicit.coverage.files[0].status, 'reviewed');
+  assert.equal(explicit.status, 'incomplete');
+  assert.equal(save(draft(), {}).status, 'incomplete');
+  const classified = save(draft(), { coverage: [{ ...reviewed('old.js'), fileRole: 'non-code' }] });
+  assert.equal(classified.status, 'passed');
+  assert.doesNotMatch(classified.markdown, /代码文件/u);
+  const { fileRole, ...withoutRole } = reviewed('old.js');
+  const resubmitted = save(draft(), { coverage: [withoutRole] });
+  assert.equal(resubmitted.coverage.files[0].fileRole, 'unknown');
+  assert.equal(resubmitted.status, 'incomplete');
 });
 
 test('completing later batches preserves a confirmed defect until a same-ID correction or fix', t => {

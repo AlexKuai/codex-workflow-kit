@@ -50,7 +50,7 @@ test('indexed plan and repeat-fix result prompts stay bounded with 720 plan line
   updateTask(root, id, state => { state.supplements = ['Include the final catalog entry.']; });
   const prompts = [];
   const inspect = async () => ({ models: [{ id: model, efforts: [effort] }], hostSettings: { model, effort } });
-  const coverage = files.map(path => ({ path, status: 'reviewed', evidence: 'Read ' + path }));
+  const coverage = files.map(path => ({ path, fileRole: 'non-code', status: 'reviewed', evidence: 'Read ' + path }));
   const check = { description: 'Verify catalog', status: 'passed', evidence: 'Read all catalog entries.' };
   const finding = { id: 'R1', kind: 'defect', severity: 'medium', blocking: true,
     description: 'Correct the first entry.', evidence: 'entry-000.txt differs from the source.' };

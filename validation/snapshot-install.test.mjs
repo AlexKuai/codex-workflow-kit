@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { reviewerFixture, textReview } from './fixtures/reviewer.mjs';
+import { codeReview, engineeringChecks, reviewerFixture, textReview } from './fixtures/reviewer.mjs';
 
 for (const git of [false, true]) {
   test('installed snapshot review and original source lookup with Git=' + git, async t => {
@@ -67,8 +67,30 @@ for (const git of [false, true]) {
     }
     writeFileSync(config, JSON.stringify({ snapshot: { excludeFiles: ['test.db', 'log.txt'] } }));
     assert.equal(cli('status').resultReview, 'stale');
-    const refreshed = textReview([...review.coverage.files, { path: '.codex/kit.json', change: 'modified' }]
-      .map(row => ({ path: row.path, status: 'reviewed', evidence: row.change + ' ' + row.path })));
+    const rows = [...review.coverage.files, { path: '.codex/kit.json', change: 'modified' }].map(row => {
+      const code = ['.codex/kit.json', 'run.sh'].includes(row.path);
+      const evidence = code ? readFileSync(join(root, row.path), 'utf8').trim() : row.change + ' ' + row.path;
+      return { path: row.path, fileRole: code ? 'code' : 'non-code', status: 'reviewed', evidence };
+    });
+    const refreshed = codeReview(rows, engineeringChecks({
+      passed: {
+        '模块与接口': 'kit.json changes the snapshot.excludeFiles input to the installed CLI.',
+        '方案与取舍': 'The existing excludeFiles setting expresses both exact exclusions.',
+        '架构一致性': 'The policy remains in the project configuration file.',
+        '数据与状态': 'Updating the policy invalidated the prior result review.',
+        '可维护性': 'The exclusion list contains two distinct file names.',
+        '兼容与迁移': 'The old test.db exclusion remains present after adding log.txt.',
+        '安全': 'test.db remains outside the snapshot and cannot be read through read-backup.',
+        '稳定性': 'The review can resume against the changed scan scope.',
+        '可观测性': 'status reports the review as stale after the policy change.',
+        '测试计划': 'Compared changed paths and retrieved the original text with read-backup.',
+        '发布、风险与回滚': 'Remove log.txt from excludeFiles to restore the previous scan policy.',
+      },
+      'not-applicable': {
+        '可扩展性': 'This project only adds an entry to the existing list.',
+        '性能与容量': 'The fixture has two exact exclusions and no performance budget.',
+      },
+    }));
     refreshed.checks.push({ description: '原始需求逐项核对', status: 'passed',
       evidence: 'D1 covers fixture reorganization. The before and after snapshots show the planned file changes.' });
     reviewer.reply(refreshed);
