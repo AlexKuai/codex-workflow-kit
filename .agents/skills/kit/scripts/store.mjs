@@ -11,6 +11,7 @@ import { editBody, draftCredentials, matchesDraft, savePayload, confirmReplay } 
 import { validateContract, renderPlan } from './goal-contract.mjs';
 import { editablePlanBody, mergePlanDecisions, renderPlanDecisions, assessReviewCarry } from './plan-decisions.mjs';
 import { expectedCoverage, saveCoverage, coverageMarkdown, scanScope } from './coverage.mjs';
+import { reviewCheckSections } from './result-review.mjs';
 import { renderQuestionHistory } from './question-history.mjs';
 export { snapshot };
 export { snapshotRules } from './snapshot.mjs';
@@ -602,11 +603,20 @@ function deliveryGuidance(state, verified) {
     }
     return ['$kit-review-result', '评审本次交付。自测发现问题可用 $kit-review-result <复现步骤>，想换方案可用 $kit-plan <新方案>。'];
   }
-  const unread = review.coverage?.files?.filter(file => file.status !== 'reviewed').length;
-  if (advice?.status === 'incomplete' && unread) {
-    const ids = repair?.ids ?? [];
-    const alternate = ids.length ? '已确认缺陷 ' + ids.join('、') + '，若要先修可用 $kit-fix ' + ids[0] + '。' : '';
-    return ['$kit-review-result', '还有 ' + unread + ' 个文件待补读，继续成果评审。' + alternate];
+  if (advice?.status === 'incomplete') {
+    const files = review.coverage?.files ?? [];
+    const unread = files.filter(file => file.status !== 'reviewed').length;
+    const unclassified = files.filter(file => file.status === 'reviewed' && file.fileRole === 'unknown').length;
+    const blocked = reviewCheckSections(files, review.checks).engineering.filter(check => check.status === 'blocked').length;
+    const pending = [];
+    if (unread) pending.push(unread + ' 个文件待补读');
+    if (unclassified) pending.push(unclassified + ' 个已读文件待确认用途');
+    if (blocked) pending.push(blocked + ' 项工程维度待补评');
+    if (pending.length) {
+      const ids = repair?.ids ?? [];
+      const alternate = ids.length ? '已确认缺陷 ' + ids.join('、') + '，若要先修可用 $kit-fix ' + ids[0] + '。' : '';
+      return ['$kit-review-result', '还有 ' + pending.join('，') + '，继续成果评审。' + alternate];
+    }
   }
   if (repair?.ok) return ['$kit-fix', '按成果评审修复缺陷，修复后用 $kit-review-result 复核。'];
   if (advice?.status === 'current' && review.status === 'passed') {
@@ -1483,7 +1493,9 @@ export function saveReview(root, id, kind, ticket, report, { hostReceipt, recove
       writeJson(path.join(taskDir(root, id), review.snapshotFile), workspace);
       delete review.complete;
       review.findings = continueFindings(state.resultReview, issued, review.findings);
-      if (!review.coverage.complete) review.status = 'incomplete';
+      const { general, engineering } = reviewCheckSections(review.coverage.files, report.checks);
+      if (engineering.length) review.checks = [...general, ...engineering];
+      if (!review.coverage.complete || engineering.some(check => check.status === 'blocked')) review.status = 'incomplete';
       else if (review.status === 'passed' && review.findings.some(f => f.kind === 'defect')) review.status = 'changes-requested';
       const warnings = state.delivery.contractWarnings ?? [];
       if (report.changeAssessment !== undefined && typeof report.changeAssessment !== 'string') throw Error('changeAssessment 需要提供文字依据');
@@ -1510,7 +1522,7 @@ export function saveReview(root, id, kind, ticket, report, { hostReceipt, recove
         }
       }
       const notes = [report.markdown, scopeNotes, checkLines.join('\n')].filter(Boolean).join('\n\n');
-      review.markdown = coverageMarkdown(notes, review.status, review.coverage, review.findings);
+      review.markdown = coverageMarkdown(notes, review.status, review.coverage, review.findings, general, engineering);
     }
     if (hostReceipt) {
       review.submissionHash = reportHash(report);
@@ -1567,10 +1579,11 @@ function evaluateGate(root, state, action, { skipReview = false, ids, reviewToke
         if (review.status !== 'passed' || review.findings.some(f => f.blocking)) return denied('Revise the plan or resolve its review findings');
         if (review.version === planVersion) {
           const check = receipt();
-          if (skipReview === true || review.hash === check.hash) return check;
+          if (review.hash === check.hash) return check;
+          if (skipReview === true) return { ...check, skippedPlanReview: true };
         }
       }
-      if (skipReview === true) return receipt();
+      if (skipReview === true) return { ...receipt(), skippedPlanReview: true };
       return denied('Review the current plan and workspace, or explicitly skip plan review');
     }
     const review = state.resultReview;

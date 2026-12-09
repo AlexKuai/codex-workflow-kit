@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { reviewText } from './fixtures/review-input.mjs';
+import { textReview } from './fixtures/reviewer.mjs';
 import { test } from 'node:test';
 import { askHost, answerQuestions } from '../.agents/skills/kit/scripts/questions.mjs';
 import { compactOutput } from '../.agents/skills/kit/scripts/output-view.mjs';
@@ -122,14 +123,14 @@ test('suggestions require current, explicit scope approval and stage attribution
   const review = beginReview(root, id, 'result');
   const finding = { id: 'R1', kind: 'suggestion', severity: 'low', blocking: false, description: 'Clarify note', evidence: 'note.txt' };
   const approval = { inScope: true, userRequest: 'Please clarify this note', scopeEvidence: 'Text of note.txt', deliverableId: 'D1' };
-  const report = { markdown: 'Checked note', findings: [finding], coverage: [{ path: 'note.txt', status: 'reviewed', evidence: 'Text' }] };
+  const report = { markdown: 'Checked note', findings: [finding], coverage: [{ path: 'note.txt', fileRole: 'non-code', status: 'reviewed', evidence: 'Text' }] };
   for (const invalid of [{ ...approval, inScope: false }, { ...approval, deliverableId: 'D2' }, { ...approval, userRequest: '' }]) {
     assert.throws(() => saveReview(root, id, 'result', review, { ...report, findings: [{ ...finding, approval: invalid }] }));
   }
   const saved = await execute(root, id, 'review-result', {}, { inspect, transport: async options => {
     await options.onThread('reviewer', { model: 'm', effort: 'low' });
     return { threadId: 'reviewer', model: 'm', effort: 'low', text: JSON.stringify({ ...report, status: 'passed',
-      checks: [{ description: 'Read note', status: 'passed', evidence: 'Text' }],
+      checks: [{ description: '原始需求逐项核对', status: 'passed', evidence: 'The plan requires a note. The delivered note.txt contains Text.' }],
       browser: { required: false, status: 'not-applicable', reason: 'Text file only', scenarios: [] },
       findings: [{ ...finding, approval }, { ...finding, id: 'R2' }] }) };
   } });
@@ -185,6 +186,14 @@ test('only the selected, confirmed failed and unchanged implementation can be re
   assert.equal(readTask(root, id).delivery.id, completed.id);
   assert.notEqual(completed.id, delivery.id);
   assert.equal(gate(root, id, 'implement', retry).ok, false);
+  const review = await execute(root, id, 'review-result', {}, { inspect, transport: async options => {
+    assert.equal(JSON.parse(reviewText(options.prompt, 'skippedPlanReview')).runId, completed.id);
+    await options.onThread('retry-reviewer', { model: 'm', effort: 'low' });
+    return { threadId: 'retry-reviewer', model: 'm', effort: 'low', text: JSON.stringify(textReview([
+      { path: 'note.txt', fileRole: 'non-code', status: 'reviewed', evidence: 'Retry delivered' },
+    ])) };
+  } });
+  assert.equal(review.status, 'incomplete');
 });
 
 test('a changed, unknown, ambiguous or already-reviewed failure receipt cannot authorize the same plan', async t => {

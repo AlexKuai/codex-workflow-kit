@@ -125,6 +125,7 @@ test('a large active review keeps its ticket, warnings, pending question and com
   const notes = '核对文档表格和渲染。'.repeat(1500);
   const deliveries = Array.from({ length: 240 }, (_, i) => ({ path: 'docs/' + i + '.md',
     status: i % 3 ? 'reviewed' : 'unread', evidence: '记录'.repeat(150) }));
+  deliveries[1].fileRole = 'unknown';
   const token = 'large-review';
   updateTask(root, task.taskId, state => {
     const ticket = { taskId: state.id, kind: 'result', token, deliveryId: 'first', version: 1 };
@@ -141,7 +142,7 @@ test('a large active review keeps its ticket, warnings, pending question and com
     const status = action === 'help' ? result.value.task : result.value;
     assert.ok(result.output < 18000 && result.output < full.output / 10, action + ': ' + result.output);
     assert.equal(status.draft.ticket.token, token);
-    assert.equal(status.draft.coverage.remaining, 80);
+    assert.equal(status.draft.coverage.remaining, 81);
     assert.deepEqual(status.draft.coverage.issues, ['缺少旧快照']);
     assert.deepEqual(status.contractWarnings, ['核对变化']);
     assert.equal(status.pending[0].prompt, question.prompt);
@@ -232,7 +233,7 @@ test('host write receipts keep plan scope and retrieve only the active round of 
       hostThreadId: 'budget-test', threadId: 'reader', model: 'm', actualModel: 'm', effort: 'high', actualEffort: 'high',
       resultReviewTicket: token }; });
     saveReview(root, task.taskId, 'result', token, { status: 'passed', markdown: '核对逐项记录。', findings: [finding, other],
-      coverage: files.map(path => ({ path, status: 'reviewed', evidence: '已读 ' + path })) }, { receiptSource: 'child-response' });
+      coverage: files.map(path => ({ path, fileRole: 'non-code', status: 'reviewed', evidence: '已读 ' + path })) }, { receiptSource: 'child-response' });
     updateTask(root, task.taskId, s => { s.run = null; });
     const list = call('context', { section: 'result-findings', count: 1 });
     assert.ok(list.output < 1000);

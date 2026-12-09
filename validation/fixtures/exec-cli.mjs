@@ -23,11 +23,13 @@ if (args.includes('--version')) {
   send({ type: 'turn.started', turn_id: 'turn' });
   const item = { type: 'command_execution', id: 'cmd', command: 'npm test', status: 'failed', exit_code: 2,
     duration_ms: 11, aggregated_output: 'private output' };
-  send({ type: 'item.started', item });
-  send({ type: 'item.completed', thread_id: 'foreign', item });
-  send({ type: 'item.completed', turn_id: 'foreign', item });
-  send({ type: 'item.completed', item });
-  send({ type: 'item.completed', item: { id: 's1', type: 'web_search', query: 'private query' } });
+  if (mode !== 'engineering-review') {
+    send({ type: 'item.started', item });
+    send({ type: 'item.completed', thread_id: 'foreign', item });
+    send({ type: 'item.completed', turn_id: 'foreign', item });
+    send({ type: 'item.completed', item });
+    send({ type: 'item.completed', item: { id: 's1', type: 'web_search', query: 'private query' } });
+  }
   if (['error', 'foreign-failure', 'malformed-failure'].includes(mode)) {
     send({ type: 'turn.failed', ...(mode === 'foreign-failure' && { thread_id: 'foreign' }),
       ...(mode !== 'malformed-failure' && { error: { message: 'native failure' } }) });
@@ -35,7 +37,12 @@ if (args.includes('--version')) {
   }
   if (mode === 'bad-jsonl') console.log('{');
   send({ type: 'item.completed', item: { type: 'agent_message', text: 'intermediate message' } });
-  const receipt = mode === 'review-report' ? fs.readFileSync(path.join(process.env.CODEX_HOME, 'review.json'), 'utf8') : '{"answer":"final"}';
+  let receipt = '{"answer":"final"}';
+  if (mode === 'review-report') receipt = fs.readFileSync(path.join(process.env.CODEX_HOME, 'review.json'), 'utf8');
+  if (mode === 'engineering-review') {
+    const { reviewFormatter } = await import('./engineering-reviewer.mjs');
+    receipt = JSON.stringify(reviewFormatter(prompt, item => send({ type: 'item.completed', item })));
+  }
   if (mode !== 'no-receipt') fs.writeFileSync(flag('--output-last-message'), receipt);
   if (!['no-record', 'host'].includes(mode)) {
     const day = now.toISOString().slice(0, 10).split('-');

@@ -10,9 +10,9 @@ import { rulesDigest } from './snapshot.mjs';
 import { inspectCodex, readChildTurn, runCodex } from './transport.mjs';
 import { inspectExec, requireExecSettings, runExec } from './exec-transport.mjs';
 import { projectTransport } from './project-config.mjs';
-import { commandEvidence } from './command-evidence.mjs';
+import { commandEvidence, matchesCommand, sameCommandWorkspace } from './command-evidence.mjs';
 import { completeReport, deliverySchema, deliveryWithChecks, validateShape } from './delivery-report.mjs';
-import { interruptedResultReport, resultReviewReport, resultReviewSchema } from './result-review.mjs';
+import { interruptedResultReport, requirementCheck, resultReviewReport, resultReviewSchema } from './result-review.mjs';
 import { materialBinding, publishReviewMaterials, verifyReviewMaterials } from './review-materials.mjs';
 import { projectChecksView } from './named-checks.mjs';
 import { addQuestions, promptDecisions, submittedAnswers } from './questions.mjs';
@@ -52,6 +52,49 @@ export function requireSupportedEffort(effort, supported) {
 }
 
 const isReview = action => ['review-plan', 'review-result'].includes(action);
+function reviewObservation(item, root, checks = []) {
+  if (item.type === 'playwright') return item;
+  if (item.type !== 'command' || !item.id || !sameCommandWorkspace(item.cwd, root) ||
+      !['completed', 'failed'].includes(item.status) || !Number.isSafeInteger(item.exitCode)) return null;
+  const checkNames = checks.filter(check => matchesCommand(item, check.command)).map(check => check.name);
+  if (!checkNames.length) return null;
+  return { id: item.id, type: 'command', cwd: root, command: checkNames.join('、'), checkNames,
+    exitCode: item.exitCode, status: item.status };
+}
+
+function recoverReviewObservations(run, history, root) {
+  const live = new Map((run.observedItems ?? []).map(item => [item.id, item]));
+  const replay = new Map();
+  for (const item of history) {
+    const observed = reviewObservation(item, root, run.projectChecks);
+    if (observed || !replay.has(item.id)) replay.set(item.id, observed);
+  }
+  const before = new Map();
+  let pending = [];
+  for (const [id, observed] of replay) {
+    if (live.has(id)) {
+      // Preserve live order and fill gaps before the next shared item. An
+      // incomplete replay of a command must not replace its verified receipt.
+      if (observed) live.set(id, observed);
+      if (pending.length) {
+        before.set(id, pending);
+        pending = [];
+      }
+    } else if (observed) pending.push(observed);
+  }
+  const combined = [...live.values()].flatMap(item => [...(before.get(item.id) ?? []), item]);
+  return combined.concat(pending);
+}
+
+function skippedPlanReview(state) {
+  const delivery = state.delivery;
+  // A fix keeps its implementation's plan. A retried implementation owns a new delivery.
+  const implementation = state.runs?.findLast(run => run.action === 'implement' &&
+    run.planVersion === delivery.planVersion && run.delivery?.id === run.id &&
+    (delivery.action === 'fix' || run.id === delivery.id));
+  if (implementation?.skipReview) return { runId: implementation.id, planVersion: implementation.planVersion,
+    workspaceHash: implementation.beforeHash };
+}
 function assertReviewerThread(state, threadId) {
   if (!threadId || [state.run.hostThreadId, state.plan?.hostThreadId,
       state.delivery?.hostExecution?.startedBy, state.delivery?.hostExecution?.hostThreadId, state.delivery?.hostThreadId, state.delivery?.stageModel?.hostThreadId,
@@ -81,7 +124,7 @@ function stagePayload(action, state, options) {
   }
   if (action === 'review-result') {
     const { abandonedReview, ...delivery } = state.delivery;
-    Object.assign(payload, { delivery, ticket: options.ticket, coverage: state.draft.coverage,
+    Object.assign(payload, { delivery, skippedPlanReview: state.run.skippedPlanReview, ticket: options.ticket, coverage: state.draft.coverage,
       previousFindings: state.resultReview?.findings, taskDirectory: options.taskDirectory,
       backupReader: { module: new URL('./snapshot-backup.mjs', import.meta.url).href,
         method: 'readSnapshotBackup(process.cwd(), ticket.taskId, file.beforeBackup 或 file.afterBackup)' },
@@ -127,6 +170,9 @@ function promptFor(action, state, options) {
     instructions[action],
     isReview(action) && '按本轮 binding 使用材料索引，sections 列出可读字段。用 node "<reader>" "<file>" "<sha256>" 字段 [offset] [limit] 只读分页，参数取自 materials。字段支持 plan.body、plan.contract、coverage.files 及数组下标。沿 nextOffset 读至 null。取证前读完本轮范围内的需求、补充、决策、关注点、计划正文和契约，核对命名检查及前次评审依据。成果评审还要读完交付报告、既有发现、检查点和覆盖清单，按成果协议核对实际文件。材料缺失或指纹不符时报告未完成。',
     scopeInstruction,
+    action === 'review-result' && payload.sections.includes('skippedPlanReview') &&
+      '本次实施明确跳过计划评审。逐项对照原始需求、补充要求和已答决策，分别核对计划覆盖及实际交付证据。在 checks 中提交一项 description 为「' + requirementCheck +
+      '」的检查，evidence 写明各项是否遗漏及依据。发现遗漏记 failed 并列出发现，证据不足记 blocked，全部覆盖记 passed。',
     options.projectChecks && (action === 'review-plan'
       ? '核对计划是否覆盖配置的命名检查。配置错误时记录其影响。'
       : '在项目根目录按配置的 command 参数独立运行每项检查，遵守当前沙箱、权限和只读约定。namedChecks 逐项原样记录 name、command、实际退出码 exitCode、状态与证据。无法安全运行或没有退出码时用 skipped 或 blocked、null 和具体原因。'),
@@ -385,9 +431,7 @@ export async function recoverReview(root, id, deps = {}) {
     !!run.turnId && run.turnCompleted?.turnId === run.turnId &&
     ['completed', 'failed', 'interrupted'].includes(run.turnCompleted.status) && history.status === 'unavailable';
   const approvalInterrupted = resultReview && run.browserReview && (run.lastApprovalBlock || run.pendingApprovals?.length);
-  const items = new Map((run.observedItems ?? []).map(item => [item.id, item]));
-  if (matches) for (const item of history.observations ?? []) items.set(item.id, item);
-  const observations = [...items.values()];
+  const observations = resultReview ? recoverReviewObservations(run, matches ? history.observations ?? [] : [], root) : [];
   const receipt = response ?? (matches && history.status === 'completed' ? history.text : null);
   if (receipt && verifiedChild(run) && !['failed', 'interrupted'].includes(run.turnCompleted?.status) &&
       !(['failed', 'interrupted'].includes(history.status) && matches) && !(history.status === 'completed' && !matches)) {
@@ -412,7 +456,7 @@ export async function recoverReview(root, id, deps = {}) {
   if (approvalInterrupted && terminal && verifiedChild(run)) {
     assertReviewerThread(state, run.threadId);
     try {
-      const report = saveReview(root, id, 'result', issued, interruptedResultReport(run, observations),
+      const report = saveReview(root, id, 'result', issued, interruptedResultReport(run, observations, root),
         { recoveredRunId: run.id, receiptSource: 'child-interruption' });
       return finishReview(root, id, run, report, evidence);
     } catch (error) {
@@ -672,7 +716,8 @@ async function launchStage(root, id, action, options, deps, retry) {
       reviewCheckpoints: resultReview && sourceRun?.resultReviewTicket?.token === ticket.token ? sourceRun.reviewCheckpoints : undefined,
       ids: check.ids ?? [],
       reviewToken: action === 'fix' ? initial.resultReview.token : undefined,
-      skipReview: options.skipReview === true,
+      skipReview: check.skippedPlanReview === true,
+      ...(resultReview && { skippedPlanReview: skippedPlanReview(s) }),
       approvalMode: options.approvalMode ?? 'inherit',
       dispatch: 'unsent',
       retryOf: retry?.run.id,
@@ -756,7 +801,8 @@ async function launchStage(root, id, action, options, deps, retry) {
         }
       },
       onObservation: writing || resultReview ? item => owned(root, id, runId, s => {
-        if (resultReview && item.type !== 'playwright') return new Unchanged(null);
+        if (resultReview) item = reviewObservation(item, root, s.run.projectChecks);
+        if (!item) return new Unchanged(null);
         if (item.id && s.run.observedItems.some(row => row.id === item.id)) return new Unchanged(null);
         s.run.observedItems.push(item);
       }) : undefined,

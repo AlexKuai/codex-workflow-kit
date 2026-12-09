@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { reviewerFixture, textReview } from './fixtures/reviewer.mjs';
+import { reviewerFixture } from './fixtures/reviewer.mjs';
 
 const referencePath = fileURLToPath(new URL('../.agents/skills/kit/references/engineering.md', import.meta.url));
 const reference = readFileSync(referencePath, 'utf8');
@@ -23,6 +23,7 @@ test('the shared engineering reference covers the thirteen dimensions and scopes
   assert.match(reference, /纯文档任务免写/);
   assert.match(reference, /混合交付只对代码部分/);
   assert.match(reference, /各自给出理由/);
+  assert.match(reference, /改变行为或修复缺陷时.*改代码前运行.*改后重跑同一用例/u);
 });
 
 test('a copied Kit carries code design from plan review through host implementation, fix and independent re-review', t => {
@@ -31,42 +32,85 @@ test('a copied Kit carries code design from plan review through host implementat
   const skills = join(root, '.agents', 'skills');
   cpSync(fileURLToPath(new URL('../.agents/skills/', import.meta.url)), skills, { recursive: true });
   const reviewer = reviewerFixture(t, root);
+  const env = { ...process.env, ...reviewer.env, KIT_TEST_EXEC: 'engineering-review' };
+  // Nested node --test commands belong to the sample project.
+  delete env.NODE_TEST_CONTEXT;
   function cli(action, input = {}) {
     const child = spawnSync(process.execPath, [join(skills, 'kit', 'scripts', 'kit.mjs'), action, '--stdin'], {
-      cwd: root, encoding: 'utf8', input: JSON.stringify(input), env: { ...process.env, ...reviewer.env },
+      cwd: root, encoding: 'utf8', input: JSON.stringify(input),
+      env,
     });
     assert.equal(child.status, 0, child.stderr || child.stdout);
     return JSON.parse(child.stdout);
   }
 
-  const requirement = 'Preserve format(value) and show its use in the guide.';
+  const write = (path, content) => writeFileSync(join(root, path), content);
+  const run = (...args) => spawnSync(process.execPath, args, { cwd: root, encoding: 'utf8', env });
+  write('format.mjs', 'export const format = value => String(value);\n');
+  write('display.mjs', "import { format } from './format.mjs';\nconsole.log(format('Ada'));\n");
+  write('guide.md', 'Formatter guide.\n');
+  assert.equal(run('display.mjs').stdout.trim(), 'Ada');
+  const requirement = 'Add optional uppercase formatting, preserve old callers and show the new option in the guide.';
   const { draft } = cli('$kit-new', { requirement, title: 'Formatter', requestId: randomUUID() });
-  const plan = '## 设计要点\n\nKeep format(value) for the CLI and show the call in guide.md.';
-  const contract = { kind: 'modify', deliverables: [{ id: 'D1', description: requirement }],
-    allowedChanges: ['format.mjs', 'guide.md'], excludedChanges: [], acceptanceCriteria: ['Guide demonstrates format(value).'] };
-  cli('save-plan', { taskId: draft.taskId, draftId: draft.draftId, draftRevision: draft.draftRevision,
-    baseVersion: draft.baseVersion, markdown: plan, contract });
-  reviewer.reply({ status: 'passed', markdown: 'Checked format(value) and the guide.',
-    findings: [{ id: 'F1', kind: 'suggestion', severity: 'low', blocking: false, description: 'Add a second example.',
-      evidence: 'The planned example already demonstrates the required use.' }] });
-  assert.match(cli('$kit-review-plan').markdown, /F1 · low · 不阻塞/);
+  const contract = { kind: 'modify', deliverables: [
+    { id: 'D1', description: 'Add optional uppercase while preserving format(value).' },
+    { id: 'D2', description: 'Document the uppercase invocation.' },
+  ], allowedChanges: ['format.mjs', 'format.test.mjs', 'guide.md'], excludedChanges: ['display.mjs'],
+    acceptanceCriteria: ['The old caller still prints Ada, the new option returns ADA.', 'The guide demonstrates the upper option.'] };
+  function save({ taskId, draftId, draftRevision, baseVersion }, markdown, dispositions) {
+    cli('save-plan', { taskId, draftId, draftRevision, baseVersion, markdown, contract, dispositions });
+  }
+  save(draft, '## 设计要点\n\nUse format({ value, upper }). There are no positional callers. Add an uppercase example.');
+  const rejected = cli('$kit-review-plan');
+  assert.equal(rejected.status, 'changes-requested');
+  assert.match(rejected.findings[0].evidence, /display\.mjs:2 calls format\('Ada'\)/);
+  const plan = [
+    '## 设计要点', '',
+    'D1', '模块与接口、兼容与迁移：Preserve the positional call in display.mjs and add an optional second argument.',
+    '方案与取舍、可扩展性：Use an options object for upper. Replacing the first argument would break the CLI.',
+    '架构一致性、可维护性：Keep String conversion and optional uppercasing in the existing formatter.',
+    '数据与状态：Keep formatting pure. 安全：No additional dependency or I/O.',
+    '稳定性：Keep numeric zero valid. 可观测性：The synchronous formatter needs no logging.',
+    '性能与容量：At most one linear uppercase pass. 测试计划：Run node --test format.test.mjs for old and new calls.',
+    '发布、风险与回滚：Roll back the source, regression test and usage example together. No persisted data changes.',
+    'D2: Show the new call and expected output in guide.md.',
+  ].join('\n');
+  save(cli('$kit-revise-plan'), plan, [{ id: 'F1', decision: 'accepted', reason: 'Preserve the positional caller in display.mjs.' }]);
+  assert.equal(cli('$kit-review-plan').status, 'passed');
 
   const start = cli('$kit-implement');
   assert.equal(start.hostExecution.executor, 'host');
   assert.equal(start.plan.body, plan);
-  writeFileSync(join(root, 'format.mjs'), 'export const format = value => String(value);');
-  writeFileSync(join(root, 'guide.md'), 'See format().');
-  const report = { outcome: 'completed', markdown: 'Updated the formatter and guide.',
-    deliverables: [{ id: 'D1', status: 'completed', evidence: 'format.mjs and guide.md' }],
-    verification: [{ description: 'Inspect the interface', status: 'passed', evidence: 'format(value)' }], unfinished: [] };
-  cli('finish-write', { runId: start.runId, report });
-
-  const finding = { id: 'R1', kind: 'defect', severity: 'medium', blocking: true,
-    description: 'The example omits the value.', evidence: 'guide.md shows format().' };
-  const covered = textReview(['format.mjs', 'guide.md'].map(path => ({
-    path, status: 'reviewed', evidence: path === 'guide.md' ? 'Read the example.' : 'Checked the exported signature.',
-  })));
-  reviewer.reply({ ...covered, status: 'changes-requested', findings: [finding] });
+  write('format.test.mjs', [
+    "import assert from 'node:assert/strict';", "import { spawnSync } from 'node:child_process';",
+    "import { test } from 'node:test';", "import { format } from './format.mjs';",
+    "test('preserves the caller and uppercases on request', () => {",
+    "  const old = spawnSync(process.execPath, ['display.mjs'], { encoding: 'utf8' });",
+    '  assert.equal(old.status, 0, old.stderr);', "  assert.equal(old.stdout.trim(), 'Ada');",
+    "  assert.equal(format(0), '0');", "  assert.equal(format('Ada', { upper: true }), 'ADA');", '});', '',
+  ].join('\n'));
+  const testArgs = ['--test', 'format.test.mjs'];
+  const before = run(...testArgs);
+  assert.equal(before.status, 1, before.stderr || before.stdout);
+  assert.match(before.stdout, /ERR_ASSERTION/);
+  assert.match(before.stdout, /'Ada'/);
+  assert.match(before.stdout, /'ADA'/);
+  write('format.mjs', [
+    'export function format(value, { upper = false } = {}) {', '  const text = String(value);',
+    '  return upper ? text.toUpperCase() : text;', '}', '',
+  ].join('\n'));
+  write('guide.md', "format('Ada') returns Ada.\n");
+  function finish(runId, markdown) {
+    const after = run(...testArgs);
+    assert.equal(after.status, 0, after.stderr || after.stdout);
+    const verification = [{ description: 'node --test format.test.mjs', status: 'passed',
+      evidence: `Before implementation: exit ${before.status}, ERR_ASSERTION. Current run: exit ${after.status}. ${after.stdout.trim()}` }];
+    const delivery = cli('finish-write', { runId, report: { outcome: 'completed', markdown, unfinished: [], verification,
+      deliverables: [{ id: 'D1', status: 'completed', evidence: 'format.mjs and format.test.mjs' },
+        { id: 'D2', status: 'completed', evidence: 'guide.md' }] } });
+    assert.deepEqual(delivery.verification, verification);
+  }
+  finish(start.runId, 'Updated the formatter and its guide.');
   const review = cli('$kit-review-result');
   assert.equal(review.receiptSource, 'child-response');
   assert.match(review.markdown, /R1 · medium · 阻塞/);
@@ -75,11 +119,25 @@ test('a copied Kit carries code design from plan review through host implementat
   assert.equal(fix.hostExecution.executor, 'host');
   assert.equal(fix.plan.body, plan);
   assert.equal(fix.selectedFindings[0].id, 'R1');
-  writeFileSync(join(root, 'guide.md'), 'See format(value).');
-  cli('finish-write', { runId: fix.runId, report: { ...report, markdown: 'Corrected the example for R1.' } });
-  reviewer.reply(covered);
+  write('guide.md', "format('Ada', { upper: true }) returns ADA.\n");
+  finish(fix.runId, 'Corrected the guide example for R1.');
   const final = cli('$kit-review-result');
   assert.equal(final.status, 'passed');
   assert.equal(final.coverage.complete, true);
   assert.notEqual(final.reviewerThreadId, reviewer.id);
+  assert.equal(final.receiptSource, 'child-response');
+  assert.match(final.markdown, /逐文件覆盖：共 3 项，已评 3/u);
+  assert.match(final.markdown, /代码文件已读 2 \/ 共 2 个/u);
+  assert.deepEqual(Object.fromEntries(final.coverage.files.map(file => [file.path, file.fileRole])), {
+    'format.mjs': 'code', 'format.test.mjs': 'code', 'guide.md': 'non-code',
+  });
+  const expectedDimensions = [...reference.matchAll(/^\| \d+ ([^|（]+)（/gm)].map(row => row[1]);
+  const conclusions = final.markdown.split('## 工程维度逐项结论').at(1);
+  assert.ok(conclusions, final.markdown);
+  for (const label of expectedDimensions) {
+    const check = final.checks.find(row => row.description === label);
+    assert.ok(check, label);
+    const line = conclusions.split('\n').find(line => line.includes(label));
+    assert.ok(line?.includes(check.status) && line.includes(JSON.stringify(check.evidence)), label);
+  }
 });

@@ -140,7 +140,7 @@ test('pending and denied approvals remain visible when later host edits pass rev
   assert.equal(result.delivery.childExecution.status, 'blocked');
   const ticket = beginReview(root, id, 'result');
   const review = saveReview(root, id, 'result', ticket, { status: 'passed', markdown: 'Reviewed the host output.', findings: [],
-    coverage: [{ path: 'note.txt', status: 'reviewed', evidence: 'Read host note.' }] });
+    coverage: [{ path: 'note.txt', fileRole: 'non-code', status: 'reviewed', evidence: 'Read host note.' }] });
   assert.equal(review.status, 'passed');
   const summary = taskSummary(readTask(root, id));
   assert.equal(summary.stage, 'review');

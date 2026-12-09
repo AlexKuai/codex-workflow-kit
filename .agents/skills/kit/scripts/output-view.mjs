@@ -26,7 +26,7 @@ function coverageSummary(coverage) {
   if (!coverage) return coverage;
   const files = coverage.files ?? [];
   return { complete: coverage.complete, issues: coverage.issues, total: files.length,
-    remaining: files.filter(file => file.status !== 'reviewed').length };
+    remaining: files.filter(file => file.status !== 'reviewed' || file.fileRole === 'unknown').length };
 }
 
 function draftReceipt(draft) {

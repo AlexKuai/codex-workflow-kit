@@ -247,7 +247,7 @@ test('fixes require independent review evidence and select only approved finding
   const finding = { id: 'R1', kind: 'suggestion', blocking: false, description: 'Refine note',
     evidence: 'note.md', approval: { inScope: true, userRequest: 'Refine note', deliverableId: 'D1', scopeEvidence: 'note.md' } };
   const assessment = { status: 'passed', markdown: 'Checked note.md', findings: [finding],
-    coverage: [{ path: 'note.md', status: 'reviewed', evidence: 'read v1' }],
+    coverage: [{ path: 'note.md', fileRole: 'non-code', status: 'reviewed', evidence: 'read v1' }],
     browser: { required: true, status: 'passed' } };
   const receipt = { receiptSource: 'child-response' };
   assert.throws(() => saveReview(root, id, 'result', ticket, assessment));

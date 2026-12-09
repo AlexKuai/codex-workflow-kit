@@ -1,5 +1,25 @@
 import { commandEvidence, sameCommandWorkspace, verifyCheckObservations } from './command-evidence.mjs';
 
+export const requirementCheck = '原始需求逐项核对';
+
+const engineeringDimensions = [
+  '模块与接口', '方案与取舍', '架构一致性', '数据与状态', '可维护性', '可扩展性', '兼容与迁移',
+  '安全', '稳定性', '可观测性', '性能与容量', '测试计划', '发布、风险与回滚',
+];
+
+// Partition the actual checks only after cumulative file coverage has been reconciled.
+export function reviewCheckSections(files, checks = []) {
+  if (!files.some(file => file.fileRole === 'code')) return { general: checks, engineering: [] };
+  const engineering = engineeringDimensions.map(description => {
+    const rows = checks.filter(check => check.description === description);
+    if (rows.length === 1) return rows[0];
+    const evidence = rows.length ? '同一维度有重复结论，请核对：' +
+      rows.map(row => row.status + ' ' + row.evidence).join(' / ') : '本轮尚未提交该维度的评审依据。';
+    return { description, status: 'blocked', evidence };
+  });
+  return { general: checks.filter(check => !engineeringDimensions.includes(check.description)), engineering };
+}
+
 // Structured output uses nullable fields for optional evidence.
 const text = { type: 'string' };
 const choice = (...values) => ({ type: 'string', enum: values });
@@ -15,6 +35,7 @@ export const resultReviewSchema = record({
     severity: choice('low', 'medium', 'high', 'critical'), description: text, evidence: text, reassesses: nullable(text), approval: nullable(record({ inScope: { type: 'boolean' },
       userRequest: text, deliverableId: text, scopeEvidence: text })) })),
   coverage: list(record({ path: text, status: choice('reviewed', 'partial', 'unread', 'excluded'), evidence: text,
+    fileRole: choice('code', 'non-code', 'unknown'),
     inspection: nullable(record({ content: inspection, rendering: inspection })) })),
   checks: list(record({ description: text, status: state, evidence: text })),
   browser: record({ required: { type: 'boolean' }, status: state, reason: text, tool: nullable(text), url: nullable(text),
@@ -34,7 +55,7 @@ function approvalReason(run, observations) {
 
 // No model report is available for a terminated review. Only publish facts from
 // the child journal; the coverage ledger keeps every unverified file outstanding.
-export function interruptedResultReport(run, observations) {
+export function interruptedResultReport(run, observations, root) {
   const reason = approvalReason(run, observations) || '独立评审回合已结束，没有提交最终场景结果。';
   const checkpoints = run.reviewCheckpoints ?? [];
   const steps = checkpoints.map(entry => entry.text);
@@ -43,11 +64,19 @@ export function interruptedResultReport(run, observations) {
     checks: [{ description: '取得独立评审结论并完成剩余验收', status: 'blocked', evidence: reason }],
     browser: { required: true, status: 'blocked', reason, scenarios: [] }, checkpoints,
   };
-  return resultReviewReport(report, run, observations);
+  return resultReviewReport(report, run, observations, root);
 }
 
 export function resultReviewReport(input, run, observations = [], root) {
   const report = validateReport(input, !!run.reviewMaterials);
+  if (run.skippedPlanReview) {
+    const checks = report.checks.filter(check => check.description === requirementCheck);
+    if (checks.length !== 1 || checks[0].status === 'not-applicable') {
+      const check = { description: requirementCheck, status: 'blocked', evidence: '缺少逐项对照原始需求、计划和交付的独立结论。' };
+      report.checks = [...report.checks.filter(row => row.description !== requirementCheck), check];
+      report.status = 'incomplete';
+    }
+  }
   delete report.reviewerCommandChecks;
   if (run.projectChecks?.length) {
     const scoped = observations.filter(item => item.type === 'command' && sameCommandWorkspace(item.cwd, root) &&
@@ -59,7 +88,10 @@ export function resultReviewReport(input, run, observations = [], root) {
       check.lastExitCode !== null && check.lastExitCode !== 0)) report.status = 'changes-requested';
   }
   if (!Array.isArray(report.coverage)) throw Error('成果评审缺少逐文件记录。');
-  for (const row of report.coverage) if (row.inspection === null) delete row.inspection;
+  for (const row of report.coverage) {
+    if (row.fileRole === undefined) row.fileRole = 'unknown';
+    if (row.inspection === null) delete row.inspection;
+  }
   for (const item of report.findings) {
     if (item.approval === null) delete item.approval;
     if (item.reassesses === null) delete item.reassesses;

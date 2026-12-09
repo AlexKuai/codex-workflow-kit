@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { reviewIndex, reviewText } from './fixtures/review-input.mjs';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { engineeringChecks } from './fixtures/reviewer.mjs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -13,7 +14,7 @@ process.env.CODEX_THREAD_ID = host;
 const settings = { model: 'review-model', effort: 'high' };
 const inspect = async () => ({ hostSettings: settings, models: [{ id: settings.model, efforts: ['high'] }] });
 const report = { status: 'passed', markdown: 'Checked the note', findings: [], coverage: [],
-  checks: [{ description: 'Read', status: 'passed', evidence: 'Read the note' }],
+  checks: [{ description: '原始需求逐项核对', status: 'passed', evidence: 'The plan calls for reading the note and the delivery reports its content.' }],
   browser: { required: false, status: 'not-applicable', reason: 'Text only', scenarios: [] } };
 function setup(t) {
   const root = mkdtempSync(join(tmpdir(), 'kit-result-run-'));
@@ -48,6 +49,24 @@ test('result reviewer is read-only, separate from author and host, and owns its 
   assert.equal(readTask(root, id).delivery.hostExecution.hostThreadId, host);
   await assert.rejects(run(host), /独立|作者/);
   assert.equal(readTask(root, id).resultReview.token, review.token);
+});
+
+test('missing or conflicting engineering conclusions stay pending in a saved code review', async t => {
+  const { root, id } = await delivered(t);
+  writeFileSync(join(root, 'inspect'), '#!/bin/sh\nexit 0\n');
+  const row = { path: 'inspect', status: 'reviewed', fileRole: 'code', evidence: 'Read the executable shell body.' };
+  const check = { description: '安全', status: 'passed', evidence: 'No inputs or privileged operations.' };
+  const review = await execute(root, id, 'review-result', {}, { inspect, transport: async o => {
+    await o.onThread('code-reviewer', settings);
+    return { threadId: 'code-reviewer', ...settings, text: JSON.stringify({
+      ...report, coverage: [row], checks: [...report.checks, check, { ...check, status: 'not-applicable' }],
+    }) };
+  } });
+  assert.equal(review.coverage.complete, true);
+  assert.equal(review.status, 'incomplete');
+  assert.match(review.markdown, /## 工程维度逐项结论/);
+  assert.equal(review.checks.filter(item => item.status === 'blocked').length, 13);
+  assert.match(review.checks.find(item => item.description === '安全').evidence, /重复/);
 });
 
 test('result recovery publishes only the original reviewer turn with its Playwright observations', async t => {
@@ -136,7 +155,7 @@ test('restart after workspace drift replaces the ticket and rechecks the new fil
       assert.equal(o.threadId, undefined);
       await o.onThread('new-reviewer', settings);
       return { threadId: 'new-reviewer', ...settings, text: JSON.stringify({ ...report, coverage: [
-        { path: 'late.txt', status: 'reviewed', evidence: 'Read the new text' }] }) };
+        { path: 'late.txt', fileRole: 'non-code', status: 'reviewed', evidence: 'Read the new text' }] }) };
     } });
   assert.notEqual(saved.token, original.token);
   assert.equal(saved.status, 'passed');
@@ -215,5 +234,61 @@ for (const status of ['completed', 'failed']) {
       text: JSON.stringify({ ...report, browser }), observations: [{ id: 'second-click', type: 'playwright', tool: 'browser_click', status }] }) });
     assert.equal(recovery.review.status, status === 'completed' ? 'passed' : 'incomplete');
     assert.equal(recovery.review.browser.status, status === 'completed' ? 'passed' : 'blocked');
+  });
+}
+
+for (const denied of [false, true]) {
+  test('recovery keeps the named check exit code in a ' + (denied ? 'denied browser turn' : 'completed review'), async t => {
+    const { root, id } = await delivered(t);
+    const check = { name: 'project test', command: ['node', 'verify.mjs'] };
+    mkdirSync(join(root, '.codex'), { recursive: true });
+    writeFileSync(join(root, '.codex', 'kit.json'), JSON.stringify({ checks: [check] }));
+    const failed = { type: 'command', id: 'rerun', cwd: root, argv: check.command, status: 'failed', exitCode: 2 };
+    await assert.rejects(execute(root, id, 'review-result', { browserRequired: denied }, { inspect, transport: async o => {
+      await o.onThread('reviewer', settings);
+      o.onTurnSending();
+      o.onTurnAcknowledged('review-turn');
+      o.onObservation(failed);
+      // The final execution was observed live but is absent from the recovered history.
+      o.onObservation({ ...failed, id: 'final-run', exitCode: 3 });
+      if (denied) o.onApproval({ requestId: 'denial', kind: 'playwright', status: 'denied', reason: 'Click denied' });
+      throw Error('connection lost');
+    } }), /connection lost/u);
+    const receipt = { ...report, coverage: [{ path: '.codex/kit.json', fileRole: 'code', status: 'reviewed', evidence: 'Read the test argv.' }],
+      checks: [...report.checks, ...engineeringChecks({
+        passed: {
+          '模块与接口': 'kit.json defines a named check with an executable and one argument.',
+          '方案与取舍': 'The existing checks setting represents the verification command.',
+          '架构一致性': 'The check is declared in the project-level Kit configuration.',
+          '可维护性': 'The project test has a single name and argv declaration.',
+          '兼容与迁移': 'The new checks array uses the supported project configuration format.',
+          '安全': 'The configured argv contains a fixed node executable and fixture script.',
+          '稳定性': 'The reviewer claims the configured invocation completed successfully.',
+          '可观测性': 'The review records exit codes for the named check.',
+          '测试计划': 'The reviewer reports a passing rerun of node verify.mjs.',
+          '发布、风险与回滚': 'Remove the added project check to restore the previous configuration.',
+        },
+        'not-applicable': {
+          '数据与状态': 'The argv declaration has no application data or migration.',
+          '可扩展性': 'Only one concrete project check is requested.',
+          '性能与容量': 'The fixture exercises exit-code recovery without a performance budget.',
+        },
+      })],
+      namedChecks: [{ ...check, status: 'passed', exitCode: 0, evidence: 'Reviewer claimed success' }] };
+    const recovered = await recoverReview(root, id, { readTurn: async () => ({
+      turnId: 'review-turn', status: denied ? 'interrupted' : 'completed', text: denied ? undefined : JSON.stringify(receipt),
+      observations: [
+        { ...failed, id: 'first-run', exitCode: 0, status: 'completed' },
+        // A replay can omit argv/cwd. The same live item's verified exit code is still available.
+        { type: 'command', id: failed.id, status: failed.status, exitCode: failed.exitCode },
+      ],
+    }) });
+    assert.ok(recovered.review, recovered.evidence?.receiptError);
+    assert.equal(recovered.review.receiptSource, denied ? 'child-interruption' : 'child-history');
+    assert.equal(recovered.review.status, denied ? 'incomplete' : 'changes-requested');
+    const [result] = recovered.review.projectCheckReview.evidence;
+    assert.equal(result.reviewerObserved.ran, 3);
+    assert.equal(result.reviewerObserved.lastExitCode, 3);
+    assert.equal(result.reviewerObserved.verification, denied ? 'failed' : 'conflict');
   });
 }

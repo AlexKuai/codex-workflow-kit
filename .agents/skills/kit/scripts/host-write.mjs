@@ -65,7 +65,7 @@ export function startHostWrite(root, id, action, options = {}) {
       id: runId, executor: 'host', action, status: 'running', startedAt, hostThreadId: host,
       stageModel: hostStageModel(state), planVersion: state.plan.version, projectChecks: checks,
       commandWindow: startCommandWindow(host),
-      focus: options.focus ?? '', skipReview: options.skipReview === true, ids: check.ids ?? [],
+      focus: options.focus ?? '', skipReview: check.skippedPlanReview === true, ids: check.ids ?? [],
       reviewToken: action === 'fix' ? state.resultReview.token : null,
       beforeHash: before.hash, beforeFile: writeArtifact(root, id, runId + '.before.json', before),
       kitFilesBefore: installedFiles(root, { fingerprint: true }),

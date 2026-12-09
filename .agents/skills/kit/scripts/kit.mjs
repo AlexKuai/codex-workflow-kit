@@ -253,7 +253,7 @@ async function main(action, args, views) {
       lastFileReview: lastCoverage ? {
         deliveryId: state.resultReview.deliveryId,
         total: lastCoverage.files.length,
-        remaining: lastCoverage.files.filter(file => file.status !== 'reviewed').length,
+        remaining: lastCoverage.files.filter(file => file.status !== 'reviewed' || file.fileRole === 'unknown').length,
         complete: lastCoverage.complete,
         issues: lastCoverage.issues,
         rules: lastCoverage.rules ?? null,

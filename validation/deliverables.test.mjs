@@ -12,7 +12,7 @@ const fullImage = {
   content: inspected('one image, legend says 4173', 'image viewer'),
   rendering: inspected('whole 120 by 40 view', 'image viewer'),
 };
-const row = (path, evidence, inspection) => ({ path, status: 'reviewed', evidence, inspection });
+const row = (path, evidence, inspection) => ({ path, fileRole: ['config.json', 'index.html'].includes(path) ? 'code' : 'non-code', status: 'reviewed', evidence, inspection });
 
 test('mixed deliverables retain independent obligations across reviews and edits', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-deliverables-'));
