@@ -263,7 +263,7 @@ async function main(action, args, views) {
   const unanswered = state.questions.filter((q) => !q.answer && !q.closed);
   const summary = async () => {
     const lastRun = store.runView(state.runs?.at(-1));
-    const { implementation, repair, currentHash, advice, specificProjectOutputs } = store.statusGates(root, id, state);
+    const { implementation, repair, retry, skipAllowed, currentHash, advice, specificProjectOutputs } = store.statusGates(root, id, state);
     const projectChecks = projectChecksView(root);
     const snapshot = await snapshotSettings();
     const transport = await transportSettings();
@@ -273,7 +273,7 @@ async function main(action, args, views) {
     const planReview = store.verifiedPlanReviewStatus(root, state, currentHash);
     const resultReview = ['current', 'incomplete'].includes(advice.status) ? state.resultReview.status : advice.status;
     return {
-      ...store.taskSummary(state, id, { planReview, resultReview, implementation, repair, advice, live: runner.runIsLive(state.run) }),
+      ...store.taskSummary(state, id, { planReview, resultReview, implementation, repair, retry, skipAllowed, advice, live: runner.runIsLive(state.run) }),
       projectChecks,
       transport,
       snapshot: { ...snapshot, specificProjectOutputs },
@@ -392,7 +392,7 @@ async function main(action, args, views) {
   }
   if (action === 'reconcile') {
     if (p.confirmedStopped === true && !p.runId) fail('核对停止状态时需要传入刚检查的 runId');
-    return runner.reconcile(root, id, { runId: p.runId, confirmedStopped: p.confirmedStopped === true });
+    return stageReceipt(await runner.reconcile(root, id, { runId: p.runId, confirmedStopped: p.confirmedStopped === true }));
   }
   if (action === 'ask') return questions.askHost(root, id, p);
   if (action === 'answer' || action === 'correct-answer') return questions.answerQuestions(root, id, p, { correct: action === 'correct-answer' });
@@ -441,23 +441,23 @@ async function main(action, args, views) {
   if (action === 'review-notes') return store.checkpointReviewNotes(root, id, p);
   if (action === 'revise-plan') return { ...store.beginRevision(root, id, p.focus ?? ''), projectChecks: projectChecksView(root) };
   if (action === 'review') {
-    if (state.run || state.draft || unanswered.length) fail('请先 $kit resume');
+    if (state.run || ((state.draft || unanswered.length) && !(p.fromPlan && state.draft?.phase === 'review'))) fail('请先 $kit resume');
     if (!state.plan || !state.delivery) fail('该阶段缺少计划或执行结果');
-    return { ...store.beginReview(root, id, 'result', { draft: true, returnDraft: true, focus: p.focus ?? '' }), projectChecks: projectChecksView(root) };
+    return { ...store.beginReview(root, id, 'result', { draft: true, returnDraft: true, focus: p.focus ?? '', fromPlan: p.fromPlan }), projectChecks: projectChecksView(root) };
   }
-  if (action === 'save-plan') return store.savePlan(root, id, p, { requireDraft: true });
-  if (action === 'save-review') {
-    const report = store.saveHostReview(root, id, p, resultReport);
+  async function stageReceipt(report) {
     state = store.readTask(root, id);
     const { nextStep, nextCommand } = await summary();
     return { ...report, nextStep, nextCommand };
   }
+  if (action === 'save-plan') return stageReceipt(store.savePlan(root, id, p, { requireDraft: true }));
+  if (action === 'save-review') return stageReceipt(store.saveHostReview(root, id, p, resultReport));
   if (action === 'restart-review') {
     if (state.draft?.phase !== 'review' || state.run) fail('没有进行中的成果评审');
     return { ...store.beginReview(root, id, 'result', { draft: true, refresh: true, returnDraft: true }), projectChecks: projectChecksView(root) };
   }
   if (['implement', 'fix', 'review-plan'].includes(action)) {
-    return withRunEvents(deps => runner.execute(root, id, action, p, deps), () => store.readTask(root, id).run);
+    return stageReceipt(await withRunEvents(deps => runner.execute(root, id, action, p, deps), () => store.readTask(root, id).run));
   }
   fail('未知操作 ' + action);
 }

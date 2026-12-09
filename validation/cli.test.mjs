@@ -128,6 +128,9 @@ for (const git of [false, true])
     const committedPlan = cli('save-plan', saveRequest);
     assert.equal(cli('save-plan', saveRequest).version, committedPlan.version);
     const savedStatus = cli('status');
+    assert.equal(committedPlan.nextCommand, '$kit-review-plan');
+    assert.equal(committedPlan.nextStep, savedStatus.nextStep);
+    assert.match(committedPlan.nextStep, /\$kit-implement.*跳过/u);
     assert.equal(savedStatus.planVersion, 1);
     assert.deepEqual(savedStatus.contract, plan.contract);
     assert.equal(cli('help').task.hostSessionId, 'one');
@@ -188,7 +191,10 @@ for (const git of [false, true])
     assert.equal(cli('status').resultReview, 'incomplete');
     assert.equal(cli('save-review', { ticket: fresh.ticket }).status, 'incomplete');
     assert.throws(() => cli('save-review', { ...incomplete, ticket: fresh.ticket, markdown: '冲突的重试' }));
-    const partialReview = cli('$kit-review-result', { focus: '重点核对前五个文件' });
+    const planningCommand = '$kit-plan 按新方向调整\n保留所有讲者备注';
+    const { advice: beforeReview } = cli('$kit-plan', { focus: '按新方向调整\n保留所有讲者备注' });
+    const partialReview = cli('$kit-review-result', { focus: '重点核对前五个文件',
+      fromPlan: { command: planningCommand, choiceKey: beforeReview.choiceKey } });
     assert.deepEqual(partialReview.coverage.files.map(row => row.path).sort(), [...files].sort());
     const pagePassed = {
       status: 'passed', markdown: '已验证页面交互。',
@@ -200,6 +206,7 @@ for (const git of [false, true])
     const partial = cli('save-review', { ...pagePassed, ticket: partialReview.ticket, coverage: readRows(files.slice(0, 5)) });
     assert.equal(partial.status, 'incomplete');
     assert.equal(partial.nextCommand, '$kit-review-result');
+    assert.ok(partial.nextStep.endsWith(planningCommand));
     assert.deepEqual(partial.coverage.files.filter(f => f.status !== 'reviewed').map(f => f.path).sort(), files.slice(5).sort());
     const progress = cli('status').lastFileReview;
     assert.equal(progress.total, 37);
@@ -211,7 +218,9 @@ for (const git of [false, true])
     const finishedStatus = cli('status');
     assert.equal(finishedStatus.lastFileReview.remaining, 0);
     assert.equal(finished.nextCommand, '$kit-plan');
+    assert.ok(finished.nextStep.endsWith(planningCommand));
     assert.match(finished.nextStep, /本轮可以结束/);
+    for (const command of ['$kit-review-result', '$kit-plan', '$kit-new']) assert.ok(finished.nextStep.includes(command));
     assert.equal(finished.nextStep, finishedStatus.nextStep);
     assert.equal(finished.nextCommand, finishedStatus.nextCommand);
     const replay = cli('save-review', { ticket: continuation.ticket }, 'two', ['--compact']);

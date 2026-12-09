@@ -490,7 +490,9 @@ async function recover(root, id, deps, retry) {
       response === null ? 'child-history' : 'saved-response', before, prepared.publish());
     if (parsed) delivery.artifact = saveFile(root, id, run.id + '-' + randomUUID() + '.md', parsed.markdown);
     archiveRun(s, delivery, evidence);
-    return { action: run.action, delivery, next: 'review', evidence };
+    const inspect = delivery.error && delivery.changesDetected !== true && (evidence.confirmedFailure || !delivery.rawFile);
+    const next = inspect ? 'inspect' : 'review';
+    return { action: run.action, delivery, next, evidence };
   });
 }
 
