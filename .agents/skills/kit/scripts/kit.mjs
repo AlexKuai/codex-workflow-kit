@@ -34,6 +34,21 @@ async function snapshotSettings() {
   }
 }
 
+async function transportSettings() {
+  const { projectTransport } = await import('./project-config.mjs');
+  try { return { selected: projectTransport(root) }; }
+  catch (error) { return { error: error.message }; }
+}
+
+async function inspectTransport(selected) {
+  if (selected === 'exec') {
+    const { inspectExec } = await import('./exec-transport.mjs');
+    return inspectExec({ cwd: root });
+  }
+  const { inspectCodex } = await import('./transport.mjs');
+  return inspectCodex({ cwd: root });
+}
+
 async function doctor() {
   const issues = [];
   let manifest;
@@ -70,8 +85,9 @@ async function doctor() {
   if (Number(process.versions.node.split('.')[0]) < 20) issues.push('需要 Node.js 20+');
   if (!issues.length) {
     try {
-      const { inspectCodex } = await import('./transport.mjs');
-      const info = await inspectCodex({ cwd: root });
+      report.transport = await transportSettings();
+      if (report.transport.error) throw Error(report.transport.error);
+      const info = await inspectTransport(report.transport.selected);
       Object.assign(report, {
         cli: info.cli,
         cliPath: info.cliPath,
@@ -79,13 +95,19 @@ async function doctor() {
         accountType: info.accountType,
         configModel: info.model,
         configEffort: info.effort,
-        availableModels: info.models.length,
+        availableModels: info.catalogAvailable === false ? null : info.models.length,
         playwrightConfigured: info.playwrightConfigured,
       });
       if (info.requiresOpenaiAuth && !info.accountType)
         report.cliError = 'Codex CLI 需要登录，请先运行 codex login status';
     } catch (e) {
       report.cliError = e.message;
+      if (report.transport?.selected === 'app-server') {
+        try {
+          await inspectTransport('exec');
+          report.execAlternative = '本机提供 exec。可显式选择该传输后重新运行 doctor，再核对模型和宿主权限。';
+        } catch (error) { report.execProbeError = error.message; }
+      }
     }
   }
   report.ok = !issues.length && !report.cliError && !report.projectChecks?.error && !report.snapshot?.error;
@@ -211,6 +233,7 @@ async function main() {
     if (['help', 'status', 'resume'].includes(action)) {
       return {
         task: null,
+        transport: await transportSettings(),
         snapshot: await snapshotSettings(),
         projectChecks: projectChecksView(root),
         hostSessionId: store.sessionId(),
@@ -231,7 +254,8 @@ async function main() {
     const { implementation, repair, currentHash, advice, specificProjectOutputs } = store.statusGates(root, id, state);
     const projectChecks = projectChecksView(root);
     const snapshot = await snapshotSettings();
-    const configError = snapshot.error || projectChecks.error;
+    const transport = await transportSettings();
+    const configError = snapshot.error || projectChecks.error || transport.error;
     const previous = state.resultReview;
     const lastCoverage = previous?.coverageVersion === 1 && Array.isArray(previous.coverage?.files) ? previous.coverage : null;
     const planReview = store.verifiedPlanReviewStatus(root, state, currentHash);
@@ -239,6 +263,7 @@ async function main() {
     return {
       ...store.taskSummary(state, id, { planReview, resultReview, implementation, repair, advice, live: runner.runIsLive(state.run) }),
       projectChecks,
+      transport,
       snapshot: { ...snapshot, specificProjectOutputs },
       taskId: id,
       hostSessionId: store.sessionId(),
@@ -273,7 +298,14 @@ async function main() {
       } : null,
       latestRun: lastRun
         ? {
+            id: lastRun.id,
             action: lastRun.action,
+            transport: lastRun.transport ?? 'app-server',
+            progress: lastRun.progress ?? null,
+            diagnostics: lastRun.diagnostics ?? [],
+            dispatch: lastRun.dispatch ?? null,
+            approvalPolicy: lastRun.approvalPolicy ?? null,
+            approvalsReviewer: lastRun.approvalsReviewer ?? null,
             model: lastRun.model,
             effort: lastRun.effort,
             actualModel: lastRun.actualModel ?? null,
@@ -296,10 +328,21 @@ async function main() {
     const task = await summary();
     return { commands, task, next: task.nextCommand };
   }
-  if (action === 'resume' && ['implement', 'fix'].includes(state.run?.action) && !runner.runIsLive(state.run)) {
-    const recovery = await withRunEvents(deps => runner.resumeWrite(root, id, deps));
+  if (action === 'poll') return runner.pollRun(root, id, { runId: p.runId });
+  if (action === 'resume' && p.rebuildThread && (!p.runId || state.run?.action !== 'review-plan')) {
+    fail('重建评审线程需要当前中断的评审运行 ID');
+  }
+  if (action === 'resume' && state.run) {
+    const runId = p.runId ?? state.run.id;
+    const run = store.claimRunSession(root, id, runId);
+    if (!runner.runIsLive(run)) {
+      const recovery = await withRunEvents(deps => run.action === 'review-plan'
+        ? runner.recoverReview(root, id, { ...deps, runId, rebuildThread: p.rebuildThread === true })
+        : runner.resumeWrite(root, id, { ...deps, runId }));
+      state = store.readTask(root, id);
+      return { ...await summary(), recovery };
+    }
     state = store.readTask(root, id);
-    return { ...await summary(), recovery };
   }
   if (action === 'resume') {
     if (['plan', 'revise-plan'].includes(state.draft?.phase) && (!state.draft.draftId || state.draft.pendingEdit)) {
@@ -315,7 +358,10 @@ async function main() {
     const { readSnapshotBackup } = await import('./snapshot-backup.mjs');
     return readSnapshotBackup(root, id, p);
   }
-  if (action === 'reconcile') return runner.reconcile(root, id, { confirmedStopped: p.confirmedStopped === true });
+  if (action === 'reconcile') {
+    if (p.confirmedStopped === true && !p.runId) fail('核对停止状态时需要传入刚检查的 runId');
+    return runner.reconcile(root, id, { runId: p.runId, confirmedStopped: p.confirmedStopped === true });
+  }
   if (action === 'ask') return questions.askHost(root, id, p);
   if (action === 'answer' || action === 'correct-answer') return questions.answerQuestions(root, id, p, { correct: action === 'correct-answer' });
   if (action === 'explain-question') return questions.explainQuestion(state, p.id);
@@ -323,8 +369,9 @@ async function main() {
   if (action === 'model') {
     const lockedModel = run => run && (run.dispatch !== 'unsent' || runner.runIsLive(run));
     if (lockedModel(state.run)) fail('当前运行结束后才能更换模型');
-    const { inspectCodex } = await import('./transport.mjs');
-    const info = await inspectCodex({ cwd: root });
+    const { selected, error } = await transportSettings();
+    if (error) fail(error);
+    const info = await inspectTransport(selected);
     if (!p.model && !p.effort)
       return {
         saved: state.model
@@ -336,12 +383,19 @@ async function main() {
             }
           : null,
         hostSettings: info.hostSettings,
-        candidate: { model: info.model, effort: info.effort },
+        candidate: info.model ? { model: info.model, effort: info.effort } : null,
+        transport: selected,
+        catalogAvailable: info.catalogAvailable !== false,
         models: info.models,
       };
     if (!['session', 'confirmed'].includes(p.source)) fail('需要已核实的主会话设置或用户确认');
-    const supported = info.models.find((m) => m.id === p.model)?.efforts ?? [];
-    runner.requireSupportedEffort(p.effort, supported);
+    if (selected === 'exec') {
+      const { requireExecSettings } = await import('./exec-transport.mjs');
+      requireExecSettings(p.model, p.effort);
+    } else {
+      const supported = info.models.find((m) => m.id === p.model)?.efforts ?? [];
+      runner.requireSupportedEffort(p.effort, supported);
+    }
     return update((s) => {
       if (lockedModel(s.run)) fail('当前运行结束后才能更换模型');
       for (const q of s.questions) {

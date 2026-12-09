@@ -237,6 +237,19 @@ export function useTask(root, id, session) {
   });
 }
 
+export function claimRunSession(root, id, runId, session) {
+  const host = requiredText(sessionId(session), 'host session');
+  return changeBinding(root, host, binding => {
+    if (binding.id !== id) throw Error('先绑定需要接管的任务');
+    return updateTask(root, id, state => {
+      if (!runId || state.run?.id !== runId) throw Error('运行已变化，请重新查看状态');
+      if ((state.run.answerHostSessionId ?? state.run.hostThreadId) === host) return new Unchanged(state.run);
+      state.run.answerHostSessionId = host;
+      return state.run;
+    });
+  });
+}
+
 export function activeTask(root, session) {
   if (!sessionId(session)) return null;
   let binding;
@@ -297,7 +310,7 @@ export function recoverStateLock(root, id) {
 }
 
 function acquire(dir, claim, id, recoverDead) {
-  const started = Date.now();
+  const deadline = performance.now() + 15_000;
   for (;;) {
     const { slot, owner } = currentLock(dir);
     if (owner && recoverDead && recoverLock(dir, id, false).recovered) continue;
@@ -307,8 +320,12 @@ function acquire(dir, claim, id, recoverDead) {
         if (!['EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES'].includes(error.code)) throw error;
       }
     }
-    if (Date.now() - started > 15000) throw Error('Task state is locked; use the recovery action to check the owner');
-    Atomics.wait(sleepBuffer, 0, 0, 30);
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) {
+      const holder = owner ? ' (PID ' + owner.pid + ', host ' + owner.host + ')' : '';
+      throw Error('Task state is locked' + holder + '; use $kit-unlock to verify the owner');
+    }
+    Atomics.wait(sleepBuffer, 0, 0, Math.min(30, remaining));
   }
 }
 
@@ -1120,7 +1137,7 @@ export function saveHostReview(root, id, input, validate) {
   return saveReview(root, id, 'result', ticket, report, { hostReceipt: file });
 }
 
-export function saveReview(root, id, kind, ticket, report, { hostReceipt } = {}) {
+export function saveReview(root, id, kind, ticket, report, { hostReceipt, recoveredRunId } = {}) {
   if (kind === 'result' && !hostReceipt) report = reviewProjectChecks(root, report);
   requiredText(report.markdown, 'review markdown');
   checkedItems(report.findings, 'finding');
@@ -1158,7 +1175,12 @@ export function saveReview(root, id, kind, ticket, report, { hostReceipt } = {})
     if (state.draft && !(kind === 'result' && state.draft.phase === 'review' && state.draft.ticket?.token === ticket?.token)) {
       throw Error('Review does not match the active draft');
     }
-    if (state.run && !(state.run.action === 'review-plan' && kind === 'plan' && state.run.status === 'running')) {
+    if (recoveredRunId !== undefined && (state.run?.id !== recoveredRunId || kind !== 'plan' ||
+        state.run.action !== 'review-plan' || (state.run.planReviewToken && state.run.planReviewToken !== ticket?.token))) {
+      throw Error('待恢复的评审运行或票据已变化');
+    }
+    if (state.run && !(state.run.action === 'review-plan' && kind === 'plan' &&
+        (state.run.status === 'running' || recoveredRunId !== undefined))) {
       throw Error('An active run owns this task');
     }
     const target = subject(state, kind);

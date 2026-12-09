@@ -1,7 +1,9 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { accessSync, constants, existsSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
+
+import { watchChild } from './child-lifecycle.mjs';
 
 const clientName = 'codex-workflow-kit';
 const isWindows = process.platform === 'win32';
@@ -40,24 +42,36 @@ export function nativeCommand() {
 }
 
 class AppServer {
-  constructor({ cwd, command = nativeCommand() }) {
+  constructor({ cwd, command = nativeCommand(), onDiagnostic }) {
     this.nextId = 1;
     this.pending = new Map();
     this.lifetime = new AbortController();
     this.stopped = new Promise(resolve => { this.resolveStop = resolve; });
     this.child = spawn(command[0], [...command.slice(1), 'app-server'], {
       cwd, env: { ...process.env, CODEX_KIT_CHILD: '1' }, stdio: ['pipe', 'pipe', 'pipe'],
-      detached: !isWindows, windowsHide: true, shell: false,
+      windowsHide: true, shell: false,
     });
     this.child.stderr.resume(); // Diagnostics may contain account or local configuration details.
-    this.child.stdin.on('error', error => this.stop(error));
-    this.child.on('error', error => this.stop(error));
-    this.exited = new Promise(resolve => {
-      this.child.once('error', resolve);
-      this.child.once('exit', (code, signal) => {
-        this.stop(new Error('Codex app-server exited (' + (signal ?? code) + ').'));
-        resolve();
-      });
+    // A failed write to a closing server can precede its final stdout records.
+    this.child.stdin.on('error', error => {
+      if (!['EPIPE', 'ERR_STREAM_DESTROYED', 'ECONNRESET'].includes(error.code)) this.stop(error);
+    });
+    this.child.stdout.on('error', error => this.stop(error));
+    this.child.stderr.on('error', error => this.stop(error));
+    this.process = watchChild(this.child, { onDiagnostic });
+    let closedOutput;
+    this.child.stdout.once('end', () => {
+      // EOF normally accompanies exit. A live server without stdout can never
+      // acknowledge a request or finish a running turn.
+      closedOutput = setTimeout(() => {
+        if (this.child.exitCode === null && this.child.signalCode === null) {
+          this.stop(new Error('Codex app-server closed its output before its process exited.'));
+        }
+      }, 250);
+    });
+    this.process.ended.then(({ code, signal, error }) => {
+      clearTimeout(closedOutput);
+      this.stop(error ?? new Error('Codex app-server exited (' + (signal ?? code) + ').'));
     });
     this.lines = createInterface({ input: this.child.stdout, crlfDelay: Infinity });
     this.lines.on('line', line => {
@@ -96,8 +110,15 @@ class AppServer {
     } else if (this.pending.has(id)) {
       const entry = this.pending.get(id);
       this.pending.delete(id);
-      if (message.error) entry.reject(new Error(entry.method + ': ' + (message.error.message || 'request failed')));
-      else entry.resolve(message.result);
+      if (message.error) {
+        const reason = message.error.message || 'request failed';
+        const error = new Error(entry.method + ': ' + reason);
+        if (entry.threadId && ['thread/read', 'thread/resume'].includes(entry.method) &&
+            reason === 'no rollout found for thread id ' + entry.threadId) {
+          error.code = 'THREAD_NOT_FOUND';
+        }
+        entry.reject(error);
+      } else entry.resolve(message.result);
     }
   }
 
@@ -106,7 +127,7 @@ class AppServer {
     const id = this.nextId++;
     let timer;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { method, resolve, reject });
+      this.pending.set(id, { method, threadId: params?.threadId, resolve, reject });
       timer = setTimeout(() => this.stop(new Error('Codex timed out waiting for ' + method)), timeoutMs);
       this.send({ method, id, params });
     }).finally(() => clearTimeout(timer));
@@ -124,20 +145,10 @@ class AppServer {
   }
 
   async close() {
-    this.child.stdin.end();
-    // Some versions keep MCP descendants' pipes alive after the server exits.
-    const timer = setTimeout(() => {
-      const { pid, exitCode, signalCode } = this.child;
-      if (!pid || exitCode !== null || signalCode !== null) return;
-      if (isWindows) spawnSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: 2500 });
-      else try { process.kill(-pid, 'SIGKILL'); } catch { /* exited during shutdown */ }
-      this.child.kill('SIGKILL');
-    }, 1500);
-    try { await this.exited; } finally {
-      clearTimeout(timer);
-      this.lines.close();
-      for (const stream of this.child.stdio) stream?.destroy();
-    }
+    this.lifetime.abort();
+    const { error } = await this.process.close();
+    this.lines.close();
+    if (error) throw error;
   }
 }
 
@@ -146,7 +157,7 @@ async function withServer(options, action) {
   const server = new AppServer(options);
   const aborted = () => server.stop(options.signal.reason ?? new Error('Codex run aborted.'));
   options.signal?.addEventListener('abort', aborted, { once: true });
-  const deadline = setTimeout(() => server.stop(new Error('Codex stage deadline exceeded.')), options.timeoutMs ?? 2 * 60 * 60_000);
+  const deadline = options.timeoutMs == null ? null : setTimeout(() => server.stop(new Error('Codex stage deadline exceeded.')), options.timeoutMs);
   try {
     return await Promise.race([
       server.initialize().then(info => action(server, info)),
@@ -290,10 +301,17 @@ export async function readChildTurn(options) {
     const { thread } = await server.request('thread/read', { threadId, includeTurns: true });
     if (thread?.id !== threadId || thread.originator !== clientName || !samePath(thread.cwd, cwd) ||
         !Array.isArray(thread.turns)) throw new Error('Cannot verify child thread history for this workspace.');
-    const [turn] = thread.turns;
-    if (!turn) return { status: 'empty' };
-    if (thread.turns.length !== 1 || !turn.id || (turnId && turn.id !== turnId)) {
-      throw new Error('Child thread history does not match the interrupted write.');
+    if (!thread.turns.length) return { status: 'empty' };
+    let turn;
+    if (options.review) {
+      const active = thread.turns.find(item => item.status === 'inProgress');
+      if (active) return { turnId: active.id, status: active.status };
+      turn = turnId ? thread.turns.find(item => item.id === turnId) : thread.turns.at(-1);
+    } else if (thread.turns.length === 1) {
+      [turn] = thread.turns;
+    }
+    if (!turn?.id || (turnId && turn.id !== turnId)) {
+      throw new Error('Child thread history does not match the interrupted run.');
     }
     const text = turn.items?.filter(item => item.type === 'agentMessage' && item.phase !== 'commentary').at(-1)?.text;
     return { turnId: turn.id, status: turn.status, text };
@@ -314,24 +332,44 @@ export async function runCodex(options) {
     let complete;
     const finished = new Promise(resolve => { complete = resolve; });
     const early = [];
+    let acknowledge;
+    const acknowledged = new Promise(resolve => { acknowledge = resolve; });
+    const progress = (kind, text) => options.onProgress?.({ kind, text });
     function event(method, p) {
       if (p.threadId !== threadId) return;
       const id = p.turnId ?? p.turn?.id;
       if (!server.turn) {
-        if (['item/completed', 'item/autoApprovalReview/completed', 'turn/completed'].includes(method)) early.push([method, p]);
+        if (['item/started', 'item/completed', 'item/autoApprovalReview/started', 'item/autoApprovalReview/completed', 'error', 'turn/completed'].includes(method)) early.push([method, p]);
         return;
       }
       if (id !== server.turn.turnId) return;
       if (method === 'item/completed' && p.item?.type === 'agentMessage' && p.item.phase !== 'commentary') text = p.item.text;
-      if (method === 'item/autoApprovalReview/completed' && p.review?.status !== 'approved') {
-        server.stop(new Error('Blocked by automatic approval review: ' + (p.review?.rationale || p.review?.status || 'denied')));
+      if (method === 'item/started') {
+        if (p.item?.type === 'commandExecution') progress('command', 'Codex 正在执行命令。');
+        if (p.item?.type === 'fileChange') progress('file-change', 'Codex 正在修改工作区文件。');
       }
-      if (method === 'turn/completed') complete(p.turn);
+      if (method === 'error' && p.willRetry) progress('retrying', 'Codex 正在重试连接。');
+      if (method === 'item/autoApprovalReview/started') progress('approval', 'Codex 正在等待自动审批。');
+      if (method === 'item/autoApprovalReview/completed') {
+        if (p.review?.status === 'approved') progress('approved', '自动审批已通过。');
+        else {
+          progress('approval-blocked', '自动审批未通过。');
+          server.stop(new Error('Blocked by automatic approval review: ' + (p.review?.rationale || p.review?.status || 'denied')));
+        }
+      }
+      if (method === 'turn/completed') {
+        options.onTurnCompleted?.({ turnId: id, status: p.turn.status });
+        progress('turn-ended', 'Codex 回合已结束，正在收尾。');
+        complete(p.turn);
+      }
     }
     server.onEvent = event;
     server.onRequest = async (method, p, requestId) => {
       if (method === 'item/tool/requestUserInput' && p.threadId === threadId && options.onQuestions) {
-        if (server.turn && p.turnId && server.turn.turnId !== p.turnId) throw Error('Question belongs to another turn');
+        if (!server.turn) await Promise.race([acknowledged, server.stopped]);
+        server.lifetime.signal.throwIfAborted();
+        if (server.turn.turnId !== p.turnId) throw Error('Question belongs to another turn');
+        progress('question', '正在等待用户回答 Codex 的问题。');
         const interaction = JSON.stringify([p.turnId ?? null, p.itemId ?? requestId]);
         const answers = await options.onQuestions(p.questions, server.lifetime.signal, interaction);
         for (const q of p.questions) {
@@ -341,6 +379,7 @@ export async function runCodex(options) {
         }
         return { answers };
       }
+      progress('interaction-blocked', 'Codex 请求了当前连接无法处理的授权或交互。');
       throw new Error('Blocked: Codex requires host approval or interaction for ' + method + '.');
     };
     const params = { threadId, effort: options.effort,
@@ -353,7 +392,11 @@ export async function runCodex(options) {
     if (!turn?.id) throw new Error('Codex returned no active turn ID.');
     server.turn = { threadId, turnId: turn.id };
     options.onTurnAcknowledged?.(turn.id);
-    for (const [method, params] of early) event(method, params);
+    acknowledge();
+    for (const [method, params] of early) {
+      server.lifetime.signal.throwIfAborted();
+      event(method, params);
+    }
     const final = await finished;
     if (final.status !== 'completed') throw new Error('Codex turn ' + final.status + ': ' + (final.error?.message || 'no result'));
     if (typeof text !== 'string' || !text.trim()) throw new Error('Codex completed the turn without a final answer.');

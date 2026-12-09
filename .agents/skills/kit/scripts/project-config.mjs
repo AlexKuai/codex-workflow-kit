@@ -3,6 +3,12 @@ import { join } from 'node:path';
 
 export const configFile = '.codex/kit.json';
 
+export function projectTransport(root) {
+  const selected = process.env.CODEX_KIT_TRANSPORT ?? readProjectConfig(root).transport ?? 'app-server';
+  if (!['app-server', 'exec'].includes(selected)) throw Error('传输配置无效。CODEX_KIT_TRANSPORT 或 .codex/kit.json 的 transport 可选 app-server、exec。');
+  return selected;
+}
+
 export function readProjectConfig(root) {
   let source;
   try {

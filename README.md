@@ -6,7 +6,7 @@
 
 ## 安装
 
-需要 Node.js 20+ 和已登录、支持 App Server 的 Codex CLI。Windows 实测 CLI 0.174.0。普通文件夹和 Git 项目都可使用。网页验收还需要主会话能调用 Playwright MCP。
+需要 Node.js 20+ 和已登录的 Codex CLI。默认用 App Server 启动独立子线程。Windows 实测 CLI 0.174.0。普通文件夹和 Git 项目都可使用。网页验收还需要主会话能调用 Playwright MCP。
 
 1. 将本包的 **`.agents/skills/` 合并复制** 到目标项目的同名目录，包括 `kit/` 以及全部 `kit-*/` 目录。升级时保留项目自己的其他技能和 `.codex-workflow/` 任务数据。
 2. 在目标项目根目录运行诊断并启动默认交互模式：
@@ -107,7 +107,13 @@ codex resume --last --approve-for-me --enable default_mode_request_user_input
 codex resume <Codex主会话ID> --approve-for-me --enable default_mode_request_user_input
 ```
 
-已经在 Codex 内时输入 `/resume` 并选回原会话。恢复聊天后，输入 `$kit-status` 即可读取该主会话**最后绑定的任务**；`$kit-resume` 继续该任务的未答问题、草稿或中断记录。新开或 fork 的会话先用 `$kit-list`、`$kit-use <任务ID>` 接手。状态中分别列出主会话 ID、任务 ID 和子线程 ID。聊天历史、工作流阶段和当前项目文件各自保存。
+已经在 Codex 内时输入 `/resume` 并选回原会话。恢复聊天后，输入 `$kit-status` 即可读取该主会话**最后绑定的任务**；`$kit-resume` 继续该任务的未答问题、草稿或中断记录。新开或 fork 的会话先用 `$kit-list`、`$kit-use <任务ID>` 选任务。要接管正在运行的子线程及其问答，再输入 `$kit-resume`。接管沿用原运行 ID，原会话仍能查看进度。状态中分别列出主会话 ID、任务 ID 和子线程 ID。聊天历史、工作流阶段和当前项目文件各自保存。
+
+## 独立 CLI 的传输与恢复
+
+默认使用 `app-server`，支持主会话转交问题和宿主审批。需要改用非交互的 `codex exec` 时，在项目根目录的 `.codex/kit.json` 加入 `"transport": "exec"`；单次运行可用环境变量 `CODEX_KIT_TRANSPORT` 覆盖项目设置。`$kit-doctor` 显示所选传输和探测结果。运行开始后固定传输，修改配置对后续新运行生效。
+
+`exec` 采用 `never` 审批。需要额外权限或自动审批时使用默认传输。Kit 会核对主会话边界与子线程实际使用的模型、推理强度，证据不足的交付需核查。长任务可用 `$kit-status` 查看进度；发现退出后管道仍开、回执缺失或文件继续变化时，用 `$kit-resume` 核对原运行，再评审实际文件。只有确认原只读评审线程已丢失时，Kit 才提供重建选项。
 
 ## 模型和执行记录
 
@@ -119,7 +125,7 @@ codex resume <Codex主会话ID> --approve-for-me --enable default_mode_request_u
 
 ## 验证与来源
 
-[参考工作流的差距与优先级](validation/WORKFLOW-COMPARISON.md) · [逐文件评审实测](validation/REVIEW-COVERAGE-SMOKE.md) · [纯调查交付实测](validation/TASK-CONTRACT-SMOKE.md) · [计划修订与恢复实测](validation/PLAN-REVISION-SMOKE.md) · [工程计划评审实测](validation/ENGINEERING-SMOKE.md) · [混合交付实测](validation/DELIVERABLE-REVIEW-SMOKE.md) · [快照原文与升级实测](validation/SNAPSHOT-LIVE-SMOKE.md)
+[跨会话接管与写入实测](validation/RUN-RECOVERY-SMOKE.md) · [可选 exec 传输实测](validation/EXEC-TRANSPORT-SMOKE.md) · [参考工作流的差距与优先级](validation/WORKFLOW-COMPARISON.md) · [逐文件评审实测](validation/REVIEW-COVERAGE-SMOKE.md) · [纯调查交付实测](validation/TASK-CONTRACT-SMOKE.md) · [计划修订与恢复实测](validation/PLAN-REVISION-SMOKE.md) · [工程计划评审实测](validation/ENGINEERING-SMOKE.md) · [混合交付实测](validation/DELIVERABLE-REVIEW-SMOKE.md) · [快照原文与升级实测](validation/SNAPSHOT-LIVE-SMOKE.md)
 
 在本仓库运行 `node --test validation/*.test.mjs` 和 `node validation/manifest.mjs`。后者检查技能入口、README 命令表和文件完整性清单；维护者修改命令定义后可执行 `node validation/manifest.mjs --write` 重新生成。现场验收记录见 [validation](validation)。
 
