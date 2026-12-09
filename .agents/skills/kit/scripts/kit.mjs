@@ -169,6 +169,7 @@ async function main() {
   const action = actionName(requested);
   const store = await import('./store.mjs');
   const runner = await import('./runner.mjs');
+  const questions = await import('./questions.mjs');
   const p = readInput(args);
   if (action === 'review-help')
     return { commands: commands.filter((c) => ['review-plan', 'review-result'].includes(c.name)) };
@@ -215,14 +216,7 @@ async function main() {
     const { implementation, repair, currentHash, advice } = store.statusGates(root, id, state);
     const previous = state.resultReview;
     const lastCoverage = previous?.coverageVersion === 1 && Array.isArray(previous.coverage?.files) ? previous.coverage : null;
-    const planVerdict = () => {
-      const review = state.planReview;
-      if (!review) return 'none';
-      if (review.version !== state.plan?.version) return 'stale';
-      if (!currentHash) return 'unverified';
-      return currentHash === review.hash ? review.status : 'stale';
-    };
-    const planReview = planVerdict();
+    const planReview = store.verifiedPlanReviewStatus(root, state, currentHash);
     const resultReview = ['current', 'incomplete'].includes(advice.status) ? state.resultReview.status : advice.status;
     return {
       ...store.taskSummary(state, id, { planReview, resultReview, implementation, repair, advice, live: runner.runIsLive(state.run) }),
@@ -235,6 +229,8 @@ async function main() {
       planVersion: state.plan?.version ?? null,
       planArtifact: state.plan?.artifact,
       contract: state.plan?.contract ?? null,
+      reviewCarry: state.plan ? { carried: state.plan.reviewCarriedOver === true, reason: state.plan.reviewCarryReason ?? null,
+        source: state.plan.reviewSource ?? null } : null,
       planningAdvice: advice,
       contractWarnings: state.delivery?.contractWarnings ?? [],
       model: state.model
@@ -267,6 +263,7 @@ async function main() {
       delivery: state.delivery?.outcome,
       run: state.run ? { ...state.run, live: runner.runIsLive(state.run) } : null,
       draft: state.draft ?? null,
+      stagedReview: store.stagedHostReview(root, state),
       pending: state.questions.filter(q => !q.answer && !q.closed),
       lastDecision: state.questions.filter((q) => !q.closed && !q.runId).at(-1),
       implementation,
@@ -282,30 +279,21 @@ async function main() {
     state = store.readTask(root, id);
     return { ...summary(), recovery };
   }
-  if (action === 'status' || action === 'resume') return summary();
+  if (action === 'resume') {
+    if (['plan', 'revise-plan'].includes(state.draft?.phase) && (!state.draft.draftId || state.draft.pendingEdit)) {
+      store.openPlanDraft(root, id);
+      state = store.readTask(root, id);
+    }
+    return { ...summary(), questions: questions.questionView(state),
+      reviewNotes: state.reviewNotes?.[state.draft?.ticket?.token] ?? null };
+  }
+  if (action === 'status') return summary();
   if (action === 'context') return { id, taskDir: store.taskDir(root, id), state };
   if (action === 'reconcile') return runner.reconcile(root, id, { confirmedStopped: p.confirmedStopped === true });
-  if (action === 'answer') {
-    if (!Array.isArray(p.answers) || !p.answers.length) fail('需要答案');
-    return update((s) => {
-      let changed = false;
-      for (const a of p.answers) {
-        const q = s.questions.find((item) => item.id === a.id && !item.closed);
-        if (!q || typeof a.answer !== 'string' || !a.answer.trim() || (q.answer && q.answer !== a.answer))
-          fail('答案缺失、冲突或问题已关闭');
-        if (q.answer !== a.answer.trim()) changed = true;
-        q.answer = a.answer.trim();
-      }
-      if (changed && ['plan', 'revise-plan'].includes(s.draft?.phase)) s.draft.draftRevision = s.revision + 1;
-      return { pending: s.questions.filter((q) => !q.answer && !q.closed), draft: s.draft };
-    });
-  }
-  if (action === 'ask')
-    return update((s) => {
-      if (s.run || (!s.draft && !['model', 'implement', 'review-plan', 'fix'].includes(p.phase)))
-        fail('请指明待确认决策的原始阶段');
-      return runner.addQuestions(s, s.draft?.phase ?? p.phase, p.questions);
-    });
+  if (action === 'ask') return questions.askHost(root, id, p);
+  if (action === 'answer' || action === 'correct-answer') return questions.answerQuestions(root, id, p, { correct: action === 'correct-answer' });
+  if (action === 'explain-question') return questions.explainQuestion(state, p.id);
+  if (action === 'export-questions') return questions.exportQuestionHistory(root, id);
   if (action === 'model') {
     const lockedModel = run => run && (run.dispatch !== 'unsent' || runner.runIsLive(run));
     if (lockedModel(state.run)) fail('当前运行结束后才能更换模型');
@@ -330,29 +318,22 @@ async function main() {
     runner.requireSupportedEffort(p.effort, supported);
     return update((s) => {
       if (lockedModel(s.run)) fail('当前运行结束后才能更换模型');
+      for (const q of s.questions) {
+        if (q.phase === 'model' && !q.runId && q.answer && !q.closed) q.submittedAt ??= new Date().toISOString();
+      }
       return (s.model = { model: p.model, effort: p.effort, hostThreadId: store.sessionId(), source: p.source });
     });
   }
-  if (action === 'revise-plan' || action === 'review') {
+  if (action === 'checkpoint-plan') return store.checkpointPlan(root, id, p);
+  if (action === 'review-notes') return store.checkpointReviewNotes(root, id, p);
+  if (action === 'revise-plan') return store.beginRevision(root, id, p.focus ?? '');
+  if (action === 'review') {
     if (state.run || state.draft || unanswered.length) fail('请先 $kit resume');
-    if (!state.plan || (action === 'review' && !state.delivery)) fail('该阶段缺少计划或执行结果');
-    if (action === 'review') {
-      return store.beginReview(root, id, 'result', { draft: true, returnDraft: true, focus: p.focus ?? '' });
-    }
-    return store.beginRevision(root, id, p.focus ?? '');
+    if (!state.plan || !state.delivery) fail('该阶段缺少计划或执行结果');
+    return store.beginReview(root, id, 'result', { draft: true, returnDraft: true, focus: p.focus ?? '' });
   }
-  if (action === 'save-plan' || action === 'save-review') {
-    const draft = state.draft;
-    if (!draft || state.run || unanswered.length) fail('需要与当前阶段匹配的草稿和已回答的决策');
-    let saved;
-    if (action === 'save-plan' && ['plan', 'revise-plan'].includes(draft.phase)) {
-      saved = store.savePlan(root, id, p, { requireDraft: true });
-    } else if (action === 'save-review' && draft.phase === 'review') {
-      const { ticket, ...report } = p;
-      saved = store.saveReview(root, id, 'result', ticket, resultReport(report));
-    } else fail('当前草稿属于另一阶段');
-    return saved;
-  }
+  if (action === 'save-plan') return store.savePlan(root, id, p, { requireDraft: true });
+  if (action === 'save-review') return store.saveHostReview(root, id, p, resultReport);
   if (action === 'restart-review') {
     if (state.draft?.phase !== 'review' || state.run) fail('没有进行中的成果评审');
     return store.beginReview(root, id, 'result', { draft: true, refresh: true, returnDraft: true });

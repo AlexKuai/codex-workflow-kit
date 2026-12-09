@@ -240,7 +240,10 @@ test('a new planning task can be resumed immediately from its first published st
   const id = store.createTask(root, 'Initial plan', 'planning', { planning: true });
   const state = store.readTask(root, store.activeTask(root, 'planning'));
   assert.equal(state.id, id);
-  assert.deepEqual(state.draft, { phase: 'plan', taskId: id, draftRevision: 0, baseVersion: 0, focus: 'Initial plan' });
+  const { draftId, draftFile, ...ticket } = state.draft;
+  assert.deepEqual(ticket, { phase: 'plan', taskId: id, draftRevision: 0, baseVersion: 0, focus: 'Initial plan' });
+  assert.equal(draftFile, path.join(store.taskDir(root, id), 'plan-drafts', draftId + '.md'));
+  assert.equal(fs.readFileSync(draftFile, 'utf8'), '');
   assert.equal(state.revision, 0);
 });
 

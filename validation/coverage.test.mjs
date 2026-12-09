@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { beginReview, createTask, gate, readTask, savePlan, saveReview, snapshot, taskDir, updateTask } from '../.agents/skills/kit/scripts/store.mjs';
+import { beginReview, createTask, gate, readTask, saveHostReview, savePlan, saveReview, snapshot, stagedHostReview, taskDir, updateTask } from '../.agents/skills/kit/scripts/store.mjs';
 
 const clear = { status: 'passed', markdown: 'Looks good', findings: [] };
 const defect = { id: 'R1', kind: 'defect', description: 'Wrong greeting', evidence: 'a.txt line 1', blocking: true };
@@ -35,6 +35,27 @@ function fixture(t) {
     draft: () => beginReview(root, id, 'result', { draft: true, returnDraft: true }),
     save: (draft, report) => saveReview(root, id, 'result', draft.ticket, { ...clear, ...report }) };
 }
+
+test('an interrupted report publication retries the same checked submission only once', t => {
+  const { root, id, dir, deliver, draft } = fixture(t);
+  deliver(() => {});
+  const { ticket } = draft();
+  const validate = report => { assert.ok(report.markdown); return report; };
+  const destination = path.join(dir, 'review-result-' + ticket.token + '.md');
+  const rename = fs.renameSync;
+  const failure = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === destination) throw Object.assign(Error('final report unavailable'), { code: 'EIO' });
+    return rename(from, to);
+  });
+  assert.throws(() => saveHostReview(root, id, { ticket, ...clear }, validate), /final report unavailable/);
+  assert.equal(stagedHostReview(root, readTask(root, id)), true);
+  failure.mock.restore();
+  assert.throws(() => saveHostReview(root, id, { ticket, ...clear, markdown: 'changed' }, validate));
+  const saved = saveHostReview(root, id, { ticket }, validate);
+  assert.equal(saved.status, 'passed');
+  assert.equal(saveHostReview(root, id, { ticket, ...clear }, validate).token, saved.token);
+  assert.equal(readTask(root, id).reviews.length, 1);
+});
 
 test('result coverage uses snapshot paths including deletions, type changes, ignored files and post-delivery edits', t => {
   const { root, dir, deliver, write, draft, save } = fixture(t);
