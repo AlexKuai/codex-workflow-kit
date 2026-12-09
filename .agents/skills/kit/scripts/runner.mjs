@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { beginReview, gate, readSnapshot, readTask, saveReview, snapshot, taskDir, Unchanged, updateTask } from './store.mjs';
 import { prepareTaskSnapshot } from './snapshot-backup.mjs';
@@ -114,10 +115,8 @@ function promptFor(action, state, options) {
     options.projectChecks && (action === 'review-plan'
       ? '核对计划是否覆盖配置的命名检查。配置错误时记录其影响。'
       : '在项目根目录按配置的 command 参数独立运行每项检查，遵守当前沙箱、权限和只读约定。namedChecks 逐项原样记录 name、command、实际退出码 exitCode、状态与证据。无法安全运行或没有退出码时用 skipped 或 blocked、null 和具体原因。'),
-    readFileSync(new URL('../references/engineering.md', import.meta.url), 'utf8'),
-    action === 'review-plan'
-      ? '计划会修改代码时，按表逐项对照设计要点和现有源码，核对真实调用方及接口契约。把影响正确性、兼容性或验收的重要缺项和多余抽象写入 findings，并说明影响及阻塞依据。'
-      : '实际改动代码时，遵循计划的设计要点，在 markdown 中解释偏差及影响。沿用项目结构、命名和风格，复用现有逻辑，处理异常路径、资源释放和安全边界。改变行为时新增或更新覆盖该行为的测试，保留原有断言和验收强度。计划有性能预算时实测，在 verification 逐条列出实际运行的检查命令及结果。修复只处理选中缺陷涉及的代码。',
+    '根据实际需求、当前计划和交付物判断范围。涉及代码调查、设计、修改或修复时，先读取以下 UTF-8 文件，按十三项工程维度核对代码部分。纯文档任务按文档目标验收。工程规则文件：' +
+      fileURLToPath(new URL('../references/engineering.md', import.meta.url)),
     '你是独立执行者。使用当前工作目录；工作流元数据由主终端保存。不要调用 $kit、修改技能或写 .codex-workflow。按输出 schema 用中文回复。若需用户做决定，优先调用 request_user_input；不可用则报告 blocked 并写出具体问题。',
     action === 'review-plan'
       ? '每个发现写明依据和具体影响。'

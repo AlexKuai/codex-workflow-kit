@@ -5,6 +5,6 @@ description: Codex 工作流 Kit 的 $kit-model 入口。查看或校准当前�
 
 # $kit-model
 
-查看或校准当前主会话的模型与推理强度，供独立 CLI 原样使用。
+按[调用协议](../kit/references/protocol.md)使用紧凑回执。
 
-读取同包的 [Kit 主技能](../kit/SKILL.md) 和 [操作协议](../kit/references/protocol.md)，按其中的 `model` 阶段处理本次输入。保留用户参数全文。完成本阶段后给出结果与下一条可选命令。
+按[模型校准](../kit/references/model.md)运行 `model`。从宿主取得实际值，或由用户确认候选值后保存，报告当前任务与会话所用设置。

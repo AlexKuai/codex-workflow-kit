@@ -5,6 +5,6 @@ description: Codex 工作流 Kit 的 $kit-revise-plan 入口。由当前会话�
 
 # $kit-revise-plan [修改重点]
 
-由当前会话根据计划评审修订计划。修改任务受阻且文件无变化时，可依据执行报告修订。
+按[调用协议](../kit/references/protocol.md)使用紧凑回执。
 
-读取同包的 [Kit 主技能](../kit/SKILL.md) 和 [操作协议](../kit/references/protocol.md)，按其中的 `revise-plan` 阶段处理本次输入。保留用户参数全文。完成本阶段后给出结果与下一条可选命令。
+调用 `revise-plan`，将可选修改重点传入 `focus`。按[规划和修订](../kit/references/planning.md)局部更新预填草稿，记录每项采纳或拒绝的理由，并报告是否沿用评审及其依据。

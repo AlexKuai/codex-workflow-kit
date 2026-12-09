@@ -1,0 +1,128 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { cpSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { beginReview, saveReview, updateTask } from '../.agents/skills/kit/scripts/store.mjs';
+import { compactOutput } from '../.agents/skills/kit/scripts/output-view.mjs';
+
+const contract = { kind: 'modify', deliverables: [{ id: 'D1', description: '导出中文表格' }],
+  allowedChanges: ['export.js'], excludedChanges: ['db'], acceptanceCriteria: ['保留列顺序'] };
+const credentials = ({ taskId, draftId, draftRevision, baseVersion }) => ({ taskId, draftId, draftRevision, baseVersion });
+
+function install(t) {
+  const root = mkdtempSync(join(tmpdir(), 'kit-output-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const kit = join(root, '.agents', 'skills', 'kit');
+  cpSync(new URL('../.agents/skills/kit', import.meta.url), kit, { recursive: true });
+  function call(action, data = {}, compact = true) {
+    const input = Buffer.from(JSON.stringify(data));
+    const args = [join(kit, 'scripts', 'kit.mjs'), action, ...(compact ? ['--compact'] : []), '--stdin'];
+    const p = spawnSync(process.execPath, args, { cwd: root, input, maxBuffer: 16 * 1024 * 1024,
+      env: { ...process.env, CODEX_THREAD_ID: 'budget-test', CODEX_KIT_CHILD: '' } });
+    assert.equal(p.status, 0, p.stderr?.toString());
+    return { value: JSON.parse(p.stdout), input: input.length, output: p.stdout.length };
+  }
+  return { root, call };
+}
+
+test('long plan revisions transmit one paragraph and retain the original decisions', t => {
+  const { root, call } = install(t);
+  const first = call('new', { requestId: 'long-plan', title: '导出', requirement: '导出时保留原列顺序' }).value;
+  const [q] = call('ask', { questions: [{ id: 'encoding', question: '文件编码？', options: ['UTF-8', '其他'] }] }).value;
+  const answered = call('answer', { answers: [{ id: q.id, answer: 'UTF-8' }] }).value;
+  const paragraphs = Array.from({ length: 720 }, (_, i) => '步骤 ' + (i + 1) + '：读取原列，按映射写入中文数据，并验证输出顺序。');
+  const markdown = paragraphs.join('\n');
+  const initial = call('save-plan', { ...credentials(answered.draft), markdown, contract });
+  const finding = { id: 'R1', kind: 'suggestion', blocking: false, description: '补充验证', evidence: '核对导出顺序' };
+  const review = saveReview(root, first.taskId, 'plan', beginReview(root, first.taskId, 'plan'),
+    { status: 'passed', markdown: '检查导出规则。', findings: [finding] });
+  const disposition = { id: 'R1', decision: 'accepted', reason: '保留原列并核对 UTF-8。' };
+  const measurements = [];
+  for (const [round, line] of [361, 620].entries()) {
+    const opened = call('revise-plan');
+    const window = call('context', { section: 'draft-lines', start: line, count: 1 });
+    assert.deepEqual(window.value.lines, [paragraphs[line - 1]]);
+    assert.equal(window.value.totalLines, paragraphs.length);
+    const oldText = window.value.lines[0], newText = oldText + ' 核对空列。';
+    const changed = call('checkpoint-plan', { ...credentials(opened.value), edits: [{ oldText, newText }] });
+    const request = { ...credentials(changed.value), fromDraft: true, ...(round ? {} : { dispositions: [disposition] }) };
+    const saved = call('save-plan', request);
+    const replay = call('save-plan', request, false);
+    paragraphs[line - 1] = newText;
+    assert.equal(replay.value.body, paragraphs.join('\n'));
+    assert.equal(replay.value.dispositions.length, 1);
+    assert.equal(replay.value.dispositions[0].sourceArtifact, review.artifact);
+    assert.equal(saved.value.artifact, replay.value.artifact);
+    assert.equal(saved.value.reviewCarriedOver, true);
+    assert.equal(saved.value.dispositionCount, 1);
+    assert.ok(!('markdown' in saved.value));
+    const steps = [opened, window, changed, saved];
+    const input = steps.reduce((n, s) => n + s.input, 0), output = steps.reduce((n, s) => n + s.output, 0);
+    assert.ok(input < 1500 && output < 5000, JSON.stringify({ input, output }));
+    measurements.push({ round: round + 1, input, output, fullSaveOutput: replay.output });
+  }
+  const options = call('context', { section: 'decisions' }).value;
+  assert.equal(options.answers[0].answer, 'UTF-8');
+  assert.equal(options.dispositions[0].reason, disposition.reason);
+  const state = readFileSync(join(first.taskDir, 'state.json'));
+  const summary = call('context');
+  assert.equal(summary.value.plan.version, 3);
+  assert.ok(summary.output < 5000);
+  assert.deepEqual(readFileSync(join(first.taskDir, 'state.json')), state);
+  assert.equal(call('context', {}, false).value.state.plans.length, 3);
+  t.diagnostic(JSON.stringify({ initialInput: initial.input, initialOutput: initial.output, measurements, context: summary.output }));
+});
+
+test('a large active review keeps its ticket, warnings, pending question and complete details on demand', t => {
+  const { root, call } = install(t);
+  const task = call('new', { requestId: 'large', title: '覆盖清单', requirement: '检查'.repeat(9000) }).value;
+  call('save-plan', { ...credentials(task.draft), markdown: '检查文件', contract });
+  const question = { id: 'q1', prompt: '范围'.repeat(600), options: ['甲'.repeat(500), '乙'], answer: null };
+  const notes = '核对文档表格和渲染。'.repeat(1500);
+  const deliveries = Array.from({ length: 240 }, (_, i) => ({ path: 'docs/' + i + '.md',
+    status: i % 3 ? 'reviewed' : 'unread', evidence: '记录'.repeat(150) }));
+  const token = 'large-review';
+  updateTask(root, task.taskId, state => {
+    const ticket = { taskId: state.id, kind: 'result', token, deliveryId: 'first', version: 1 };
+    state.draft = { ticket, phase: 'review', baseVersion: 1, coverage: { files: deliveries, complete: false, issues: ['缺少旧快照'] } };
+    state.delivery = { id: 'first', planVersion: 1, outcome: 'partial', markdown: notes, contractWarnings: ['核对变化'] };
+    state.reviewTickets.result = ticket;
+    state.reviewNotes = { [token]: { ticket, revision: 4, markdown: notes } };
+    state.questions.push({ ...question, phase: 'review', reviewToken: token, history: [] });
+  });
+  const stateFile = join(task.taskDir, 'state.json'), before = readFileSync(stateFile);
+  const full = call('resume', {}, false);
+  for (const action of ['status', 'help', 'resume']) {
+    const result = call(action);
+    const status = action === 'help' ? result.value.task : result.value;
+    assert.ok(result.output < 18000 && result.output < full.output / 10, action + ': ' + result.output);
+    assert.equal(status.draft.ticket.token, token);
+    assert.equal(status.draft.coverage.remaining, 80);
+    assert.deepEqual(status.draft.coverage.issues, ['缺少旧快照']);
+    assert.deepEqual(status.contractWarnings, ['核对变化']);
+    assert.equal(status.pending[0].prompt, question.prompt);
+    assert.deepEqual(status.pending[0].options, question.options);
+    assert.deepEqual(status.contract, contract);
+  }
+  assert.equal(call('context', { section: 'draft' }).value.coverage.files.length, deliveries.length);
+  assert.equal(call('context', { section: 'reviewNotes' }).value.markdown, notes);
+  assert.equal(call('context', { section: 'requirement' }).value.requirement.length, 18000);
+  assert.equal(full.value.reviewNotes.markdown, notes);
+  assert.deepEqual(readFileSync(stateFile), before);
+});
+
+test('completed stage and reconciliation receipts omit embedded reports and preserve outcomes and provenance', () => {
+  const report = { id: 'run-1', markdown: 'x'.repeat(50000), artifact: 'result.md', unfinished: ['核对'],
+    contractWarnings: ['需判断修改范围'], status: 'needs-review', outcome: 'partial', findings: [{ id: 'R1' }] };
+  for (const action of ['save-review', 'review-plan', 'implement', 'fix']) {
+    const receipt = compactOutput(action, report);
+    assert.equal(receipt.markdown, undefined);
+    assert.equal(receipt.findingCount, 1);
+    assert.deepEqual(receipt.contractWarnings, report.contractWarnings);
+    assert.equal(receipt.outcome, 'partial');
+    assert.equal(receipt.artifact, 'result.md');
+  }
+  assert.deepEqual(compactOutput('reconcile', { next: 'review', delivery: report }).delivery, compactOutput('implement', report));
+});

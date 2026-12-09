@@ -5,6 +5,6 @@ description: Codex 工作流 Kit 的 $kit-use 入口。把选定的已有任务�
 
 # $kit-use <任务ID>
 
-把选定的已有任务绑定到当前主会话。
+按[调用协议](../kit/references/protocol.md)使用紧凑回执。
 
-读取同包的 [Kit 主技能](../kit/SKILL.md) 和 [操作协议](../kit/references/protocol.md)，按其中的 `use` 阶段处理本次输入。保留用户参数全文。完成本阶段后给出结果与下一条可选命令。
+用 `use` 传 `{"id":"Kit 任务 ID"}`。缺少 ID 时运行 `list` 展示现有任务，请用户明确选择。新会话和 fork 由用户决定接手哪个任务。

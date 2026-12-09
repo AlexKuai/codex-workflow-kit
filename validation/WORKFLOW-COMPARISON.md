@@ -31,7 +31,7 @@
 
 ## 分批验收清单
 
-“基线”列记录 `05fee98` 已发布的行为。前五批链接各自的 Codex Kit 回归和实测。第六批列出已有证据和待补场景。参考库的测试和压力运行结果用于定位对应行为。
+“基线”列记录 `05fee98` 已发布的行为。六批验收分别链接实现、可重复的回归和实际环境记录。参考库的测试和压力运行结果用于定位对应行为。
 
 ### 第一批 · 交付目标与阶段分流
 
@@ -51,7 +51,7 @@
 | 预填草稿、局部更新、保存重试与累计意见表。[参考草稿][ref-draft] | 正文与生成的目标头、处理表分开；按草稿修订号局部替换。正式保存可用原票据重试，重复编号按原报告区分。 | [草稿冲突与中断](plan-drafts.test.mjs) · [累计意见](plan-decisions.test.mjs) |
 | 同目标修订可沿用有效评审。[命令说明][ref-commands] | 状态记录沿用原因、原始计划及评审。修改目标或验收、依据执行受阻报告修订、来源失效时重新核实。 | [措辞、设计、范围、验收与原始证据](plan-decisions.test.mjs) |
 | 逐题问答、部分回答和恢复。[参考规划][ref-planning] · [运行问答][ref-runtime] | 按题保留原文、多选、补答和更正；换票后旧回答留在历史。可读副本导出失败时，权威状态和导出结果分别报告。 | [问题生命周期](questions.test.mjs) · [运行问答][runner-tests] |
-| 阶段交接与未完成评审笔记。[修订规则][ref-draft] · [交接][ref-output] | 子阶段收到需求、补充、有效决定和相应计划；定向修复带已选缺陷及上一交付。成果评审笔记按票据恢复，最终提交可在发布失败后重试。输出量在第六批测量。 | [评审、修订、实现到修复][runner-tests] · [正式报告发布中断](coverage.test.mjs) · [票据换代与跨会话续写][cli-tests] |
+| 阶段交接与未完成评审笔记。[修订规则][ref-draft] · [交接][ref-output] | 子阶段收到需求、补充、有效决定和相应计划；定向修复带已选缺陷及上一交付。成果评审笔记按票据恢复，最终提交可在发布失败后重试。第六批测量了长计划两轮局部修订的输入与回执。 | [评审、修订、实现到修复][runner-tests] · [正式报告发布中断](coverage.test.mjs) · [票据换代与跨会话续写][cli-tests] |
 
 ### 第三批 · 工程、检查与交付物
 
@@ -87,9 +87,9 @@
 
 | 核对项与参考依据 | Codex 基线及对应实现 | 批次验收 |
 | --- | --- | --- |
-| 离线矩阵与可选压力工作流。参考压力可选平台、用例和次数，默认每组 20 次。[参考压力工作流][ref-stress] | 已有三平台 × Node 20/22 六项常规 CI，以及并发、丢回执、启动漂移用例。[常规 CI][ci] · [并发][store-tests] · [漂移][launch-tests] | 待验独立手动压力入口、平台与用例选择、重复计数和失败定位。分别记录本仓常规 CI 与重复运行次数。 |
-| 按阶段读取、入口字节预算、小输出及长计划局部编辑。[分发完整性测试][ref-manifest-tests] · [输出测试][ref-output-tests] | 已有按需浏览器规则、命令目录与安装哈希；保存和上下文读取仍可返回完整对象。[总入口][skill] · [分发校验][manifest] | 待验逐入口实际读取链和字节上限，含浏览器／工程规则的条件加载；记录同一份长计划迭代的输入输出量、可按需查看的详情及保留的决定。 |
-| 安装、升级、使用示例、中文、真实路径与实际终端复验。[参考安装与手测][ref-manual] | README、清单、UTF-8 中文入口、终端和浏览器实测可查。`doctor` 检查混装和宿主能力。[安装说明][kit-guide] · [终端实测][terminal] · [清单][manifest] | 安装到干净的 Git／非 Git 项目；复验中文路径、既有项目技能、历史任务、诊断及六项 CI。发布说明记录升级影响、实际运行环境和未验证面。 |
+| 离线矩阵与可选压力工作流。参考压力可选平台、用例和次数，默认每组 20 次。[参考压力工作流][ref-stress] | 已有三平台 × Node 20/22 六项常规 CI，以及并发、丢回执、启动漂移用例。[常规 CI][ci] · [并发][store-tests] · [漂移][launch-tests] | 独立手动工作流可选平台、用例和次数，按用例报告失败轮次。本机三个用例各通过 20 次。[用法和结果](STRESS.md) · [压力工作流](../.github/workflows/stress.yml) |
+| 按阶段读取、入口字节预算、小输出及长计划局部编辑。[分发完整性测试][ref-manifest-tests] · [输出测试][ref-output-tests] | 已有按需浏览器规则、命令目录与安装哈希；保存和上下文读取仍可返回完整对象。[总入口][skill] · [分发校验][manifest] | 16 个入口按实际链接检查必读及条件读取字节。紧凑回执支持按需取原文。同一份 720 行中文计划完成两轮局部修订并保留原决定。[入口预算](READING-BUDGET.md) · [长计划测量](LONG-PLAN-SMOKE.md) |
+| 安装、升级、使用示例、中文、真实路径与实际终端复验。[参考安装与手测][ref-manual] | README、清单、UTF-8 中文入口、终端和浏览器实测可查。`doctor` 检查混装和宿主能力。[安装说明][kit-guide] · [终端实测][terminal] · [清单][manifest] | 中文路径下分别核对 Git／非 Git 项目的新装、覆盖升级、项目自有技能、历史计划、草稿问答与混装诊断。[发布验收与升级说明](RELEASE-SMOKE.md) · [复验脚本](release-smoke.mjs) |
 
 ## 已确认的宿主差异与历史提案
 
@@ -132,7 +132,7 @@
 [runner]: ../.agents/skills/kit/scripts/runner.mjs
 [coverage-smoke]: REVIEW-COVERAGE-SMOKE.md
 [store-tests]: store.test.mjs
-[protocol]: ../.agents/skills/kit/references/protocol.md
+[protocol]: ../.agents/skills/kit/references/review-result.md
 [cli]: ../.agents/skills/kit/scripts/kit.mjs
 [runner-tests]: runner.test.mjs
 [terminal]: V2-TERMINAL-SMOKE.md

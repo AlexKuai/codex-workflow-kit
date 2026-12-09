@@ -1,0 +1,46 @@
+name: 离线压力测试
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: 运行平台
+        required: true
+        type: choice
+        default: all
+        options: [all, windows-latest, ubuntu-latest, macos-latest]
+      scenario:
+        description: 重复执行的用例
+        required: true
+        type: choice
+        default: all
+        options: [all, lock-wait, writer-race, launch-drift]
+      repeat:
+        description: 每个用例重复次数（正整数）
+        required: true
+        type: string
+        default: '20'
+
+permissions:
+  contents: read
+
+jobs:
+  stress:
+    name: ${{ matrix.os }} / ${{ inputs.scenario }} × ${{ inputs.repeat }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON('{"all":["windows-latest","ubuntu-latest","macos-latest"],"windows-latest":["windows-latest"],"ubuntu-latest":["ubuntu-latest"],"macos-latest":["macos-latest"]}')[inputs.os] }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: 重复运行选定用例
+        shell: bash
+        env:
+          SCENARIO: ${{ inputs.scenario }}
+          REPEAT: ${{ inputs.repeat }}
+        run: node validation/stress.mjs "$SCENARIO" "$REPEAT"

@@ -7,7 +7,7 @@ import { resolve, join } from 'node:path';
 
 const root = fileURLToPath(new URL('../../../../', import.meta.url));
 const pkg = fileURLToPath(new URL('../', import.meta.url));
-const out = (value) => process.stdout.write(JSON.stringify(value, null, 2) + '\n');
+const out = (value, compact) => process.stdout.write(JSON.stringify(value, null, compact ? undefined : 2) + '\n');
 const fail = (message) => {
   throw Error(message);
 };
@@ -188,18 +188,9 @@ async function withRunEvents(start) {
   }
 }
 
-async function main() {
-  const argv = process.argv.slice(2);
-  if (argv[0] === '$kit' && argv.length > 1 && !argv[1].startsWith('--')) argv.shift();
-  const [requested, ...args] = argv;
-  if (['doctor', 'kit-doctor', '$kit-doctor'].includes(requested)) {
-    const r = await doctor();
-    if (!r.ok) process.exitCode = 1;
-    return r;
-  }
+async function main(action, args, views) {
   if (process.env.CODEX_KIT_CHILD === '1') fail('工作流命令由主会话运行');
-  const { commands, actionName } = await import('./commands.mjs');
-  const action = actionName(requested);
+  const { commands } = await import('./commands.mjs');
   const store = await import('./store.mjs');
   const runner = await import('./runner.mjs');
   const questions = await import('./questions.mjs');
@@ -353,7 +344,10 @@ async function main() {
       reviewNotes: state.reviewNotes?.[state.draft?.ticket?.token] ?? null };
   }
   if (action === 'status') return summary();
-  if (action === 'context') return { id, taskDir: store.taskDir(root, id), state };
+  if (action === 'context') {
+    const taskDir = store.taskDir(root, id);
+    return views ? views.contextView(state, taskDir, p) : { id, taskDir, state };
+  }
   if (action === 'read-backup') {
     const { readSnapshotBackup } = await import('./snapshot-backup.mjs');
     return readSnapshotBackup(root, id, p);
@@ -424,9 +418,27 @@ async function main() {
   fail('未知操作 ' + action);
 }
 
+const argv = process.argv.slice(2);
+if (argv[0] === '$kit' && argv.length > 1 && !argv[1].startsWith('--')) argv.shift();
+const [requested, ...args] = argv;
+const compact = args[0] === '--compact';
+if (compact) args.shift();
+let views;
 try {
-  out(await main());
+  // Doctor must still diagnose a missing distribution module.
+  if (['doctor', 'kit-doctor', '$kit-doctor'].includes(requested)) {
+    const result = await doctor();
+    if (!result.ok) process.exitCode = 1;
+    out(result, compact);
+  } else {
+    const { actionName } = await import('./commands.mjs');
+    const action = actionName(requested);
+    if (compact) views = await import('./output-view.mjs');
+    const result = await main(action, args, views);
+    out(views ? views.compactOutput(action, result) : result, compact);
+  }
 } catch (e) {
-  process.stderr.write(JSON.stringify({ error: e.message, latestDraft: e.latestDraft, decisions: e.decisions }) + '\n');
+  const error = views ? views.compactError(e) : { error: e.message, latestDraft: e.latestDraft, decisions: e.decisions };
+  process.stderr.write(JSON.stringify(error) + '\n');
   process.exitCode = 1;
 }

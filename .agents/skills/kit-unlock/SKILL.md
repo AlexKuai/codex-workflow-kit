@@ -5,6 +5,6 @@ description: Codex 工作流 Kit 的 $kit-unlock 入口。核实锁持有者已�
 
 # $kit-unlock
 
-核实锁持有者已经退出后，清理当前任务遗留的锁。
+按[调用协议](../kit/references/protocol.md)使用紧凑回执。
 
-读取同包的 [Kit 主技能](../kit/SKILL.md) 和 [操作协议](../kit/references/protocol.md)，按其中的 `unlock` 阶段处理本次输入。保留用户参数全文。完成本阶段后给出结果与下一条可选命令。
+运行 `recover-lock`，由 runner 核对锁持有者所在主机和进程。报告已清理的锁，或原样说明仍在运行、无法核实的原因。
