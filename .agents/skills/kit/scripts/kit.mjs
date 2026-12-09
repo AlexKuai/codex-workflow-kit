@@ -24,6 +24,16 @@ function readInput(args) {
   return input;
 }
 
+async function snapshotSettings() {
+  try {
+    const { snapshotPolicy, rulesDigest } = await import('./snapshot.mjs');
+    const policy = snapshotPolicy(root);
+    return { algorithm: 'sha256', excluded: policy.excludeDirs, ...policy, rulesHash: rulesDigest(policy) };
+  } catch (error) {
+    return { error: error.message };
+  }
+}
+
 async function doctor() {
   const issues = [];
   let manifest;
@@ -53,8 +63,7 @@ async function doctor() {
   });
   report.git = { available: git.error == null, workTree: git.status === 0 && git.stdout.trim() === 'true' };
   if (!issues.length) {
-    const { snapshotRules } = await import('./snapshot.mjs');
-    report.snapshot = { algorithm: 'sha256', excluded: snapshotRules() };
+    report.snapshot = await snapshotSettings();
     const { projectChecksView } = await import('./named-checks.mjs');
     report.projectChecks = projectChecksView(root);
   }
@@ -79,7 +88,7 @@ async function doctor() {
       report.cliError = e.message;
     }
   }
-  report.ok = !issues.length && !report.cliError && !report.projectChecks?.error;
+  report.ok = !issues.length && !report.cliError && !report.projectChecks?.error && !report.snapshot?.error;
   report.browserCheck = '由当前会话在验收时实际调用 Playwright MCP';
   return report;
 }
@@ -202,6 +211,7 @@ async function main() {
     if (['help', 'status', 'resume'].includes(action)) {
       return {
         task: null,
+        snapshot: await snapshotSettings(),
         projectChecks: projectChecksView(root),
         hostSessionId: store.sessionId(),
         tasks: store.taskSummaries(root),
@@ -216,10 +226,12 @@ async function main() {
   const update = (fn) => store.updateTask(root, id, fn);
   if (action === 'recover-lock') return store.recoverStateLock(root, id);
   const unanswered = state.questions.filter((q) => !q.answer && !q.closed);
-  const summary = () => {
+  const summary = async () => {
     const lastRun = state.runs?.at(-1);
-    const { implementation, repair, currentHash, advice } = store.statusGates(root, id, state);
+    const { implementation, repair, currentHash, advice, specificProjectOutputs } = store.statusGates(root, id, state);
     const projectChecks = projectChecksView(root);
+    const snapshot = await snapshotSettings();
+    const configError = snapshot.error || projectChecks.error;
     const previous = state.resultReview;
     const lastCoverage = previous?.coverageVersion === 1 && Array.isArray(previous.coverage?.files) ? previous.coverage : null;
     const planReview = store.verifiedPlanReviewStatus(root, state, currentHash);
@@ -227,6 +239,7 @@ async function main() {
     return {
       ...store.taskSummary(state, id, { planReview, resultReview, implementation, repair, advice, live: runner.runIsLive(state.run) }),
       projectChecks,
+      snapshot: { ...snapshot, specificProjectOutputs },
       taskId: id,
       hostSessionId: store.sessionId(),
       childThreadId: state.run ? (state.run.threadId ?? null) : (lastRun?.threadId ?? null),
@@ -256,6 +269,7 @@ async function main() {
         remaining: lastCoverage.files.filter(file => file.status !== 'reviewed').length,
         complete: lastCoverage.complete,
         issues: lastCoverage.issues,
+        rules: lastCoverage.rules ?? null,
       } : null,
       latestRun: lastRun
         ? {
@@ -273,30 +287,34 @@ async function main() {
       stagedReview: store.stagedHostReview(root, state),
       pending: state.questions.filter(q => !q.answer && !q.closed),
       lastDecision: state.questions.filter((q) => !q.closed && !q.runId).at(-1),
-      implementation: projectChecks.error ? { ok: false, reason: projectChecks.error } : implementation,
-      repair: projectChecks.error ? { ok: false, reason: projectChecks.error } : repair,
-      ...(projectChecks.error && !state.draft && !state.run ? { nextCommand: '$kit-doctor', nextStep: projectChecks.error } : {}),
+      implementation: configError ? { ok: false, reason: configError } : implementation,
+      repair: configError ? { ok: false, reason: configError } : repair,
+      ...(configError && !state.draft && !state.run ? { nextCommand: '$kit-doctor', nextStep: configError } : {}),
     };
   };
   if (action === 'help') {
-    const task = summary();
+    const task = await summary();
     return { commands, task, next: task.nextCommand };
   }
   if (action === 'resume' && ['implement', 'fix'].includes(state.run?.action) && !runner.runIsLive(state.run)) {
     const recovery = await withRunEvents(deps => runner.resumeWrite(root, id, deps));
     state = store.readTask(root, id);
-    return { ...summary(), recovery };
+    return { ...await summary(), recovery };
   }
   if (action === 'resume') {
     if (['plan', 'revise-plan'].includes(state.draft?.phase) && (!state.draft.draftId || state.draft.pendingEdit)) {
       store.openPlanDraft(root, id);
       state = store.readTask(root, id);
     }
-    return { ...summary(), questions: questions.questionView(state),
+    return { ...await summary(), questions: questions.questionView(state),
       reviewNotes: state.reviewNotes?.[state.draft?.ticket?.token] ?? null };
   }
   if (action === 'status') return summary();
   if (action === 'context') return { id, taskDir: store.taskDir(root, id), state };
+  if (action === 'read-backup') {
+    const { readSnapshotBackup } = await import('./snapshot-backup.mjs');
+    return readSnapshotBackup(root, id, p);
+  }
   if (action === 'reconcile') return runner.reconcile(root, id, { confirmedStopped: p.confirmedStopped === true });
   if (action === 'ask') return questions.askHost(root, id, p);
   if (action === 'answer' || action === 'correct-answer') return questions.answerQuestions(root, id, p, { correct: action === 'correct-answer' });

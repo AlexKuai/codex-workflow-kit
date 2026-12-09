@@ -4,11 +4,11 @@ import { isDeepStrictEqual } from 'node:util';
 import { namedCheckStatus, projectChecksView } from './named-checks.mjs';
 import { hostname } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
-import { snapshot, snapshotRules } from './snapshot.mjs';
+import { rulesDigest, snapshot, snapshotFingerprint, snapshotPolicy } from './snapshot.mjs';
 import { editBody, draftCredentials, matchesDraft, savePayload, confirmReplay } from './plan-drafts.mjs';
 import { validateContract, renderPlan } from './goal-contract.mjs';
 import { editablePlanBody, mergePlanDecisions, renderPlanDecisions, assessReviewCarry } from './plan-decisions.mjs';
-import { expectedCoverage, saveCoverage, coverageMarkdown } from './coverage.mjs';
+import { expectedCoverage, saveCoverage, coverageMarkdown, scanScope } from './coverage.mjs';
 import { renderQuestionHistory } from './question-history.mjs';
 export { snapshot };
 export { snapshotRules } from './snapshot.mjs';
@@ -22,6 +22,14 @@ const requiredText = (value, field) => {
   return value;
 };
 
+export function ensureRuntimeIgnore(runtimeDir) {
+  try {
+    fs.writeFileSync(path.join(runtimeDir, '.gitignore'), '*\n', { flag: 'wx', mode: 0o600 });
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+  }
+}
+
 function directory(root, parts, create = false) {
   let current = fs.realpathSync(root);
   for (const part of parts) {
@@ -32,6 +40,7 @@ function directory(root, parts, create = false) {
     }
     const stat = fs.lstatSync(current);
     if (!stat.isDirectory() || stat.isSymbolicLink()) throw Error('Unsafe workflow directory: ' + current);
+    if (create && part === '.codex-workflow') ensureRuntimeIgnore(current);
   }
   return current;
 }
@@ -331,7 +340,7 @@ function verifiedDeliverySnapshot(root, state, side) {
   const file = d[side + 'File'];
   const prefix = d.id + '-';
   const suffix = '.after.json';
-  if (!uuid.test(d.id) || typeof file !== 'string' ||
+  if (!uuid.test(d.id) || typeof file !== 'string' || !/^[0-9a-f]{64}$/u.test(d[side + 'Hash']) ||
       (side === 'before' ? file !== d.id + '.before.json' :
         !(file.startsWith(prefix) && file.endsWith(suffix) && uuid.test(file.slice(prefix.length, -suffix.length))))) {
     throw Error('交付快照引用无效');
@@ -339,10 +348,10 @@ function verifiedDeliverySnapshot(root, state, side) {
   return readSnapshot(root, state.id, file, d[side + 'Hash']);
 }
 
-function readSnapshot(root, id, file, hash) {
+export function readSnapshot(root, id, file, hash) {
+  if (typeof file !== 'string' || !/^[a-zA-Z0-9.-]+\.json$/u.test(file)) throw Error('无效的快照文件名');
   const saved = JSON.parse(readFile(path.join(taskDir(root, id), file)));
-  if (!Array.isArray(saved.entries) || !Array.isArray(saved.excludedDirectories) || saved.hash !== hash ||
-      digest(JSON.stringify(saved.entries)) !== hash) throw Error('保存的快照指纹无效');
+  if ((hash !== undefined && saved.hash !== hash) || snapshotFingerprint(saved) !== saved.hash) throw Error('保存的快照指纹无效');
   return saved;
 }
 
@@ -354,7 +363,7 @@ function executionSource(root, state, workspace) {
       d.error || !d.markdown?.trim() || d.beforeHash !== d.afterHash || workspace.hash !== d.afterHash) return null;
   const before = verifiedDeliverySnapshot(root, state, 'before');
   const after = verifiedDeliverySnapshot(root, state, 'after');
-  if ([before, after].some(s => JSON.stringify(s.excludedDirectories) !== JSON.stringify(workspace.excludedDirectories))) {
+  if ([before, after].some(s => rulesDigest(s) !== rulesDigest(workspace))) {
     throw Error('执行快照的扫描规则已经变化');
   }
   const file = d.artifact;
@@ -370,17 +379,20 @@ function executionSource(root, state, workspace) {
 function reviewedSnapshot(root, state, review) {
   if (review.coverageVersion !== 1 || !Array.isArray(review.coverage?.files) ||
       !Array.isArray(review.coverage?.issues) || !Array.isArray(review.findings)) throw Error('成果评审缺少逐文件记录');
+  if (!/^[0-9a-f]{64}$/u.test(review.hash)) throw Error('成果评审缺少有效的快照指纹');
   if (!review.snapshotFile) {
     // Per-file reports from an earlier installation can use the delivery's
     // post-run inventory only when it describes exactly the reviewed bytes.
     if (state.delivery.afterHash !== review.hash) throw Error('旧评审缺少与评审时文件一致的快照');
-    return verifiedDeliverySnapshot(root, state, 'after');
+    const saved = verifiedDeliverySnapshot(root, state, 'after');
+    if (review.rulesHash !== undefined && rulesDigest(saved) !== review.rulesHash) throw Error('成果评审的扫描规则记录已变化');
+    return saved;
   }
   if (!uuid.test(review.token) || review.snapshotFile !== 'review-result-' + review.token + '.snapshot.json') {
     throw Error('成果评审的快照引用无效');
   }
   const saved = readSnapshot(root, state.id, review.snapshotFile, review.hash);
-  if (digest(JSON.stringify(saved.excludedDirectories)) !== review.rulesHash) throw Error('成果评审的扫描规则记录已变化');
+  if (rulesDigest(saved) !== review.rulesHash) throw Error('成果评审的扫描规则记录已变化');
   return saved;
 }
 
@@ -417,6 +429,13 @@ export function resultPlanningAdvice(root, state, getWorkspace = () => snapshot(
     return result('unavailable', '当前计划没有待评审的交付。', 'continue');
   }
   if (state.draft?.phase === 'review' || state.reviewTickets?.result) {
+    try {
+      const current = readWorkspace();
+      if (state.reviewTickets?.result?.rulesHash !== rulesDigest(current) ||
+          (state.draft?.coverage?.rules && !isDeepStrictEqual(state.draft.coverage.rules, scanScope(current)))) {
+        return result('stale', '扫描规则已变化，请运行 restart-review 重新生成成果评审草稿。', 'review');
+      }
+    } catch (error) { return result('unknown', '无法核对扫描规则：' + error.message, 'inspect'); }
     return result('in-progress', '成果评审尚未保存，可接续原评审。', 'resume');
   }
   try { ensureArtifact(root, state, state.plan); }
@@ -441,9 +460,12 @@ export function resultPlanningAdvice(root, state, getWorkspace = () => snapshot(
     } catch (error) { return result('invalid', error.message, 'inspect'); }
     return result('none', '当前交付尚未评审。', 'review');
   }
-  const sameRules = JSON.stringify(baseline.excludedDirectories) === JSON.stringify(workspace.excludedDirectories);
-  if (!sameRules || review.hash !== workspace.hash) {
-    const added = sameRules && review.status === 'passed' && review.coverage.complete ? additionsSince(baseline, workspace) : [];
+  if (rulesDigest(baseline) !== rulesDigest(workspace) || !isDeepStrictEqual(scanScope(baseline), scanScope(workspace))) {
+    return result('stale', '扫描范围已变化，请按当前规则重新评审成果。', 'review',
+      { previousRules: scanScope(baseline), rules: scanScope(workspace) });
+  }
+  if (review.hash !== workspace.hash) {
+    const added = review.status === 'passed' && review.coverage.complete ? additionsSince(baseline, workspace) : [];
     if (added.length) return result('stale', '已评审文件未变，仅新增：' + added.join('、'), 'continue', { onlyAdded: added });
     return result('stale', '评审后的项目文件或扫描规则已变化。', 'review');
   }
@@ -968,11 +990,21 @@ function subject(state, kind) {
 function coverageFor(root, state, workspace) {
   const dir = taskDir(root, state.id);
   let reuseEvidence = false;
+  let previousRules;
   if (state.resultReview?.version === state.plan.version && state.resultReview.coverageVersion === 1) {
-    try { ensureArtifact(root, state, state.resultReview); reuseEvidence = true; }
+    try {
+      ensureArtifact(root, state, state.resultReview);
+      const saved = reviewedSnapshot(root, state, state.resultReview);
+      previousRules = scanScope(saved);
+      reuseEvidence = rulesDigest(saved) === rulesDigest(workspace) && isDeepStrictEqual(previousRules, scanScope(workspace));
+    }
     catch { /* Review the files afresh when the previous artifact was edited or removed. */ }
   }
-  return expectedCoverage(state, workspace, name => readFile(path.join(dir, name)), reuseEvidence);
+  const coverage = expectedCoverage(state, workspace, name => readFile(path.join(dir, name)), reuseEvidence);
+  if (previousRules && !isDeepStrictEqual(previousRules, coverage.rules)) {
+    coverage.ruleChanges.push({ deliveryId: state.resultReview.deliveryId, stage: 'review', before: previousRules, after: coverage.rules });
+  }
+  return coverage;
 }
 
 export function beginReview(root, id, kind, { draft = false, focus = '', refresh = false, returnDraft = false } = {}) {
@@ -984,7 +1016,7 @@ export function beginReview(root, id, kind, { draft = false, focus = '', refresh
     const target = subject(state, kind);
     ensureArtifact(root, state, state.plan);
     const workspace = snapshot(root);
-    const ticket = { taskId: id, kind, ...target, token: randomUUID(), hash: workspace.hash };
+    const ticket = { taskId: id, kind, ...target, token: randomUUID(), hash: workspace.hash, rulesHash: rulesDigest(workspace) };
     if (kind === 'result') ticket.coverageVersion = 1;
     if (refresh) {
       const previous = state.reviewTickets.result;
@@ -1111,10 +1143,11 @@ export function saveReview(root, id, kind, ticket, report, { hostReceipt } = {})
       if (state.run || !previous || previous.token !== ticket.token || previous.version !== state.plan?.version ||
           previous.deliveryId !== state.delivery?.id || previous.hash !== ticket.hash || previous.hash !== snapshot(root).hash ||
           previous.submissionHash !== reportHash(report)) throw Error('成果评审票据或重试内容已变化');
-      for (const key of ['taskId','kind','version','deliveryId','coverageVersion']) {
+      for (const key of ['taskId','kind','version','deliveryId','coverageVersion','rulesHash']) {
         if (ticket[key] !== previous[key]) throw Error('无效的成果评审票据');
       }
       ensureArtifact(root, state, previous);
+      reviewedSnapshot(root, state, previous);
       return new Unchanged(previous);
     }
     if (pendingQuestions(state)) throw Error('Answer pending decisions before saving the review');
@@ -1135,13 +1168,15 @@ export function saveReview(root, id, kind, ticket, report, { hostReceipt } = {})
     ensureArtifact(root, state, state.plan);
     if (kind === 'result' && issued.coverageVersion !== 1) throw Error('重新开始成果评审以生成逐文件清单（restart-review）。');
     const workspace = snapshot(root);
+    if (rulesDigest(workspace) !== issued.rulesHash) {
+      throw Error(kind === 'result' ? '扫描规则已变化，请运行 restart-review 重新评审成果。' : '扫描规则已变化，请重新运行计划评审。');
+    }
     if (workspace.hash !== issued.hash) throw Error('Workspace changed during review; start a fresh review');
     const artifact = 'review-' + kind + '-' + issued.token + '.md';
     const review = { ...report, ...issued, status, artifact, createdAt: now() };
     if (kind === 'result') {
       review.coverage = saveCoverage(coverageFor(root, state, workspace), report.coverage);
       review.snapshotFile = 'review-result-' + issued.token + '.snapshot.json';
-      review.rulesHash = digest(JSON.stringify(workspace.excludedDirectories));
       writeJson(path.join(taskDir(root, id), review.snapshotFile), workspace);
       delete review.complete;
       review.findings = continueFindings(state.resultReview, issued, review.findings);
@@ -1220,7 +1255,7 @@ function evaluateGate(root, state, action, { skipReview = false, ids }, workspac
         review.deliveryId !== delivery.id) return denied('Review the current delivery and workspace');
     ensureArtifact(root, state, review);
     const baseline = reviewedSnapshot(root, state, review);
-    if (JSON.stringify(baseline.excludedDirectories) !== JSON.stringify(snapshotRules())) return denied('扫描规则已变化，请重新评审成果');
+    if (rulesDigest(baseline) !== rulesDigest(snapshotPolicy(root))) return denied('扫描规则已变化，请重新评审成果');
     const defects = review.findings.filter(f => f.kind === 'defect').map(f => f.id);
     const selected = ids ?? defects;
     if (!Array.isArray(selected) || !selected.length || new Set(selected).size !== selected.length ||
@@ -1246,7 +1281,8 @@ function workspaceReader(read) {
 
 export function statusGates(root, id, state = readTask(root, id), readWorkspace = () => snapshot(root)) {
   if (state.id !== id) throw Error('Status state belongs to a different task');
-  const getWorkspace = workspaceReader(readWorkspace);
+  let scanned;
+  const getWorkspace = workspaceReader(() => scanned = readWorkspace());
   let currentHash = null;
   const workspaceHash = () => currentHash = getWorkspace().hash;
   const implementation = evaluateGate(root, state, 'implement', {}, workspaceHash);
@@ -1255,5 +1291,5 @@ export function statusGates(root, id, state = readTask(root, id), readWorkspace 
     try { workspaceHash(); } catch { /* Report the unverified fingerprint. */ }
   }
   const advice = resultPlanningAdvice(root, state, getWorkspace);
-  return { implementation, repair, currentHash, advice };
+  return { implementation, repair, currentHash, advice, specificProjectOutputs: scanned?.specificProjectOutputs ?? null };
 }
