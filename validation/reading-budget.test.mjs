@@ -19,9 +19,9 @@ function reading(start, conditions = new Set()) {
   function visit(path) {
     if (files.has(path)) return;
     files.add(path);
-    const content = readFileSync(join(skills, path));
-    bytes += content.length;
-    const markdown = content.toString('utf8');
+    // Measure the distributable LF text, using the same normalization as the manifest.
+    const markdown = readFileSync(join(skills, path), 'utf8').replace(/\r\n/g, '\n');
+    bytes += Buffer.byteLength(markdown, 'utf8');
     for (const [, href] of markdown.matchAll(/\]\(([^)]+)\)/g)) {
       const link = href.match(/^([^\s]+\.md)(?: "([^"]+)")?$/);
       assert.ok(link, `${path}: unrecognized reading link ${href}`);
