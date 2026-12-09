@@ -84,6 +84,16 @@ $kit-review-result 复测上一轮的键盘导航问题
 
 `$kit-status` 显示最近一次文件审阅的数量和待审数。旧报告保留原文，复审时会生成逐文件清单。非 Git 项目也可比较快照；删除文件的旧正文需要从已有历史或备份取得。
 
+代码计划在“设计要点”中记录十三项工程维度。计划评审核对真实调用方，实现和修复说明实际偏差，成果评审再用代码和测试核实。纯文档任务按文档目标验收。混合交付还需核对说明、示例、配置和页面行为是否一致。PDF、Word 和图片分别记录已读范围和实际查看的页、图或帧。[工程维度](.agents/skills/kit/references/engineering.md) · [交付物取证示例](.agents/skills/kit/references/deliverables.md)
+
+项目可以在 `.codex/kit.json` 声明命名检查。例如：
+
+```json
+{"checks":[{"name":"单元测试","command":["npm","test"]}]}
+```
+
+规划时会列入这些命令，实现和修复后由独立 CLI 运行，成果评审时由主会话独立复跑。评审记录保留命令参数、退出码、输出或未执行的原因；即使实现方报告通过，主会话漏跑一项仍会得到 `incomplete`。配置有误时可用 `$kit-doctor` 或 `$kit-status` 查看原因。
+
 ## 关闭终端后继续
 
 在原项目根目录任选一条。以下第三条的占位符替换为主会话实际 ID。
@@ -107,7 +117,7 @@ codex resume <Codex主会话ID> --approve-for-me --enable default_mode_request_u
 
 ## 验证与来源
 
-[参考工作流的差距与优先级](validation/WORKFLOW-COMPARISON.md) · [逐文件评审实测](validation/REVIEW-COVERAGE-SMOKE.md) · [纯调查交付实测](validation/TASK-CONTRACT-SMOKE.md) · [计划修订与恢复实测](validation/PLAN-REVISION-SMOKE.md)
+[参考工作流的差距与优先级](validation/WORKFLOW-COMPARISON.md) · [逐文件评审实测](validation/REVIEW-COVERAGE-SMOKE.md) · [纯调查交付实测](validation/TASK-CONTRACT-SMOKE.md) · [计划修订与恢复实测](validation/PLAN-REVISION-SMOKE.md) · [工程计划评审实测](validation/ENGINEERING-SMOKE.md) · [混合交付实测](validation/DELIVERABLE-REVIEW-SMOKE.md)
 
 在本仓库运行 `node --test validation/*.test.mjs` 和 `node validation/manifest.mjs`。后者检查技能入口、README 命令表和文件完整性清单；维护者修改命令定义后可执行 `node validation/manifest.mjs --write` 重新生成。现场验收记录见 [validation](validation)。
 

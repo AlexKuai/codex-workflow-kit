@@ -5,6 +5,40 @@ const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/u;
 const hash = value => createHash('sha256').update(value).digest('hex');
 const hashPattern = /^[0-9a-f]{64}$/u;
 const statuses = ['reviewed', 'partial', 'unread', 'excluded'];
+const visualFormats = /\.(?:pdf|docx?|docm|dotx?|dotm|odt|png|apng|jpe?g|gif|svgz?|webp|bmp|tiff?|ico|avif|heic|heif)$/iu;
+const nonempty = text => typeof text === 'string' && Boolean(text.trim());
+
+function checkedInspection(inspection) {
+  const result = {};
+  for (const name of ['content', 'rendering']) {
+    const part = inspection?.[name];
+    const skipped = name === 'rendering' && part?.status === 'not-applicable';
+    if (!skipped && !['reviewed', 'partial', 'unread'].includes(part?.status)) {
+      throw Error('Invalid coverage inspection status: ' + name);
+    }
+    if (['reviewed', 'partial'].includes(part.status) && (!nonempty(part.scope) || !nonempty(part.tool))) {
+      throw Error('Observed coverage inspection needs the scope and tool: ' + name);
+    }
+    if (part.status !== 'reviewed' && !nonempty(part.reason)) throw Error('Missing coverage inspection reason: ' + name);
+    result[name] = { status: part.status };
+    for (const key of ['scope', 'tool', 'reason']) {
+      if (nonempty(part[key])) result[name][key] = part[key];
+    }
+  }
+  return result;
+}
+
+function evidenceFor(file, row) {
+  const result = { status: row.status, evidence: row.evidence };
+  if (row.inspection !== undefined) result.inspection = checkedInspection(row.inspection);
+  if (row.status !== 'reviewed' || (!file.requiresInspection && !result.inspection)) return result;
+  const { content, rendering } = result.inspection ?? {};
+  if (content?.status !== 'reviewed' || !['reviewed', 'not-applicable'].includes(rendering?.status)) {
+    const observed = [content, rendering].some(part => ['partial', 'reviewed'].includes(part?.status));
+    result.status = observed ? 'partial' : 'unread';
+  }
+  return result;
+}
 
 function validMode(mode) {
   return mode === undefined || (Number.isInteger(mode) && mode >= 0 && mode <= 0o111 && (mode & 0o111) === mode);
@@ -124,25 +158,31 @@ export function expectedCoverage(state, workspace, readArtifact, reuseEvidence) 
   }
   const rows = [...files.keys()].sort().map(path => {
     const file = files.get(path);
+    if (current.get(path)?.type === 'file' && visualFormats.test(path)) file.requiresInspection = true;
     const old = prior.get(path);
     const same = reuseEvidence && old && old.fingerprint === file.fingerprint;
-    return { ...file, status: same ? old.status : 'unread', evidence: same ? old.evidence : '' };
+    const evidence = same ? evidenceFor(file, old) : { status: 'unread', evidence: '' };
+    return { ...file, ...evidence };
   });
   return coverageResult(rows, issues);
 }
 
 export function saveCoverage(expected, submitted = []) {
   if (!Array.isArray(submitted)) throw Error('coverage must be an array of file evidence');
-  const paths = new Set(expected.files.map(file => file.path));
+  const paths = new Map(expected.files.map(file => [file.path, file]));
   const evidence = new Map();
   for (const row of submitted) {
     if (!paths.has(row?.path) || evidence.has(row.path)) throw Error('Unknown or duplicate coverage path: ' + row?.path);
     if (!statuses.includes(row.status) || typeof row.evidence !== 'string' || !row.evidence.trim()) {
       throw Error('Each coverage path needs a valid status and evidence or a reason');
     }
-    evidence.set(row.path, { status: row.status, evidence: row.evidence });
+    evidence.set(row.path, evidenceFor(paths.get(row.path), row));
   }
-  return coverageResult(expected.files.map(file => ({ ...file, ...evidence.get(file.path) })), expected.issues);
+  return coverageResult(expected.files.map(file => {
+    if (!evidence.has(file.path)) return file;
+    const { inspection, ...prior } = file;
+    return { ...prior, ...evidence.get(file.path) };
+  }), expected.issues);
 }
 
 export function coverageMarkdown(markdown, status, coverage, findings) {
@@ -161,6 +201,11 @@ export function coverageMarkdown(markdown, status, coverage, findings) {
     lines.push('', '## 逐文件评审记录', '');
     for (const file of coverage.files) {
       lines.push('    ' + [file.status, file.change, JSON.stringify(file.path), JSON.stringify(file.evidence)].join('  '));
+      if (file.inspection) {
+        for (const [label, part] of [['内容', file.inspection.content], ['渲染', file.inspection.rendering]]) {
+          lines.push('      ' + [label, part.status, part.scope, part.tool, part.reason].filter(Boolean).map(value => JSON.stringify(value)).join('  '));
+        }
+      } else if (file.requiresInspection) lines.push('      待记录实际内容和渲染检查范围。');
     }
   }
   lines.push('', '## 评审者说明', '', markdown);
