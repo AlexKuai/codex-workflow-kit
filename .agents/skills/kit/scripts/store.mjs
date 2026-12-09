@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { namedCheckStatus, projectChecksView } from './named-checks.mjs';
 import { hostname } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import { snapshot, snapshotRules } from './snapshot.mjs';
@@ -1058,15 +1059,29 @@ function reportHash(report) {
   return digest(json);
 }
 
+function reviewProjectChecks(root, input) {
+  const { projectCheckReview: _storedSummary, ...report } = input;
+  const project = projectChecksView(root);
+  if (project.error) return { ...report, status: 'incomplete', projectCheckReview: { error: project.error } };
+  const status = namedCheckStatus(project.checks, report.namedChecks);
+  if (!project.checks.length) return report;
+  const reported = new Set((report.namedChecks ?? []).map(row => row.name));
+  report.projectCheckReview = { status, missing: project.checks.filter(row => !reported.has(row.name)) };
+  if (status === 'incomplete') report.status = 'incomplete';
+  else if (status === 'failed' && (!report.status || report.status === 'passed')) report.status = 'changes-requested';
+  return report;
+}
+
 export function saveHostReview(root, id, input, validate) {
   const { ticket, ...fields } = input;
   const file = hostReviewReceipt(root, id, ticket);
   const receipt = fs.existsSync(file) ? JSON.parse(readFile(file)) : null;
   if (receipt && (!receipt.ticket || Object.keys(receipt.ticket).some(k => receipt.ticket[k] !== ticket[k]))) throw Error('评审票据已变化');
   if (!receipt && !Object.keys(fields).length) throw Error('此票据尚无待重试的正式报告');
-  let report = validate(Object.keys(fields).length ? fields : receipt.report);
+  const validateResult = fields => reviewProjectChecks(root, validate(fields));
+  let report = validateResult(Object.keys(fields).length ? fields : receipt.report);
   if (receipt) {
-    const stored = validate(receipt.report);
+    const stored = validateResult(receipt.report);
     if (!isDeepStrictEqual(stored, report)) throw Error('重试的正式报告与已暂存内容不同');
     report = stored;
   }
@@ -1074,6 +1089,7 @@ export function saveHostReview(root, id, input, validate) {
 }
 
 export function saveReview(root, id, kind, ticket, report, { hostReceipt } = {}) {
+  if (kind === 'result' && !hostReceipt) report = reviewProjectChecks(root, report);
   requiredText(report.markdown, 'review markdown');
   checkedItems(report.findings, 'finding');
   for (const f of report.findings) {
@@ -1138,7 +1154,18 @@ export function saveReview(root, id, kind, ticket, report, { hostReceipt } = {})
       }
       const scopeNotes = warnings.length ? ['## 任务目标与实际变化', ...warnings,
         report.changeAssessment || '待核对实际变化及交付证据。'].join('\n\n') : '';
-      const notes = [report.markdown, scopeNotes].filter(Boolean).join('\n\n');
+      const checkLines = [];
+      if (report.projectCheckReview) {
+        checkLines.push('## 主会话复核项目检查');
+        if (report.projectCheckReview.error) checkLines.push(report.projectCheckReview.error);
+        else {
+          for (const row of report.namedChecks ?? []) {
+            checkLines.push('    ' + [row.name, JSON.stringify(row.command), row.status, row.exitCode ?? '—', JSON.stringify(row.evidence)].join('  '));
+          }
+          for (const row of report.projectCheckReview.missing) checkLines.push('    缺少复核记录  ' + row.name + '  ' + JSON.stringify(row.command));
+        }
+      }
+      const notes = [report.markdown, scopeNotes, checkLines.join('\n')].filter(Boolean).join('\n\n');
       review.markdown = coverageMarkdown(notes, review.status, review.coverage, review.findings);
     }
     if (hostReceipt) {

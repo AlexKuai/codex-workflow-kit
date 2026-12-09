@@ -55,6 +55,8 @@ async function doctor() {
   if (!issues.length) {
     const { snapshotRules } = await import('./snapshot.mjs');
     report.snapshot = { algorithm: 'sha256', excluded: snapshotRules() };
+    const { projectChecksView } = await import('./named-checks.mjs');
+    report.projectChecks = projectChecksView(root);
   }
   if (Number(process.versions.node.split('.')[0]) < 20) issues.push('需要 Node.js 20+');
   if (!issues.length) {
@@ -77,7 +79,7 @@ async function doctor() {
       report.cliError = e.message;
     }
   }
-  report.ok = !issues.length && !report.cliError;
+  report.ok = !issues.length && !report.cliError && !report.projectChecks?.error;
   report.browserCheck = '由当前会话在验收时实际调用 Playwright MCP';
   return report;
 }
@@ -170,6 +172,7 @@ async function main() {
   const store = await import('./store.mjs');
   const runner = await import('./runner.mjs');
   const questions = await import('./questions.mjs');
+  const { projectChecksView } = await import('./named-checks.mjs');
   const p = readInput(args);
   if (action === 'review-help')
     return { commands: commands.filter((c) => ['review-plan', 'review-result'].includes(c.name)) };
@@ -186,6 +189,7 @@ async function main() {
     const task = store.readTask(root, created.id);
     return {
       ...created,
+      projectChecks: projectChecksView(root),
       taskId: task.id,
       hostSessionId: store.sessionId(),
       title: task.title,
@@ -198,6 +202,7 @@ async function main() {
     if (['help', 'status', 'resume'].includes(action)) {
       return {
         task: null,
+        projectChecks: projectChecksView(root),
         hostSessionId: store.sessionId(),
         tasks: store.taskSummaries(root),
         ...(action === 'help' ? { commands } : {}),
@@ -206,7 +211,7 @@ async function main() {
     }
     fail('当前主会话未绑定任务，请使用 $kit-new <需求描述> 或 $kit-use <任务ID>');
   }
-  if (action === 'plan') return store.continuePlan(root, id, p.focus ?? p.requirement ?? '', p);
+  if (action === 'plan') return { ...store.continuePlan(root, id, p.focus ?? p.requirement ?? '', p), projectChecks: projectChecksView(root) };
   let state = store.readTask(root, id);
   const update = (fn) => store.updateTask(root, id, fn);
   if (action === 'recover-lock') return store.recoverStateLock(root, id);
@@ -214,12 +219,14 @@ async function main() {
   const summary = () => {
     const lastRun = state.runs?.at(-1);
     const { implementation, repair, currentHash, advice } = store.statusGates(root, id, state);
+    const projectChecks = projectChecksView(root);
     const previous = state.resultReview;
     const lastCoverage = previous?.coverageVersion === 1 && Array.isArray(previous.coverage?.files) ? previous.coverage : null;
     const planReview = store.verifiedPlanReviewStatus(root, state, currentHash);
     const resultReview = ['current', 'incomplete'].includes(advice.status) ? state.resultReview.status : advice.status;
     return {
       ...store.taskSummary(state, id, { planReview, resultReview, implementation, repair, advice, live: runner.runIsLive(state.run) }),
+      projectChecks,
       taskId: id,
       hostSessionId: store.sessionId(),
       childThreadId: state.run ? (state.run.threadId ?? null) : (lastRun?.threadId ?? null),
@@ -266,8 +273,9 @@ async function main() {
       stagedReview: store.stagedHostReview(root, state),
       pending: state.questions.filter(q => !q.answer && !q.closed),
       lastDecision: state.questions.filter((q) => !q.closed && !q.runId).at(-1),
-      implementation,
-      repair,
+      implementation: projectChecks.error ? { ok: false, reason: projectChecks.error } : implementation,
+      repair: projectChecks.error ? { ok: false, reason: projectChecks.error } : repair,
+      ...(projectChecks.error && !state.draft && !state.run ? { nextCommand: '$kit-doctor', nextStep: projectChecks.error } : {}),
     };
   };
   if (action === 'help') {
@@ -326,17 +334,17 @@ async function main() {
   }
   if (action === 'checkpoint-plan') return store.checkpointPlan(root, id, p);
   if (action === 'review-notes') return store.checkpointReviewNotes(root, id, p);
-  if (action === 'revise-plan') return store.beginRevision(root, id, p.focus ?? '');
+  if (action === 'revise-plan') return { ...store.beginRevision(root, id, p.focus ?? ''), projectChecks: projectChecksView(root) };
   if (action === 'review') {
     if (state.run || state.draft || unanswered.length) fail('请先 $kit resume');
     if (!state.plan || !state.delivery) fail('该阶段缺少计划或执行结果');
-    return store.beginReview(root, id, 'result', { draft: true, returnDraft: true, focus: p.focus ?? '' });
+    return { ...store.beginReview(root, id, 'result', { draft: true, returnDraft: true, focus: p.focus ?? '' }), projectChecks: projectChecksView(root) };
   }
   if (action === 'save-plan') return store.savePlan(root, id, p, { requireDraft: true });
   if (action === 'save-review') return store.saveHostReview(root, id, p, resultReport);
   if (action === 'restart-review') {
     if (state.draft?.phase !== 'review' || state.run) fail('没有进行中的成果评审');
-    return store.beginReview(root, id, 'result', { draft: true, refresh: true, returnDraft: true });
+    return { ...store.beginReview(root, id, 'result', { draft: true, refresh: true, returnDraft: true }), projectChecks: projectChecksView(root) };
   }
   if (['implement', 'fix', 'review-plan'].includes(action)) {
     return withRunEvents(deps => runner.execute(root, id, action, p, deps));

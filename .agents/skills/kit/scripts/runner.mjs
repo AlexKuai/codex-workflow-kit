@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { beginReview, gate, readTask, saveReview, snapshot, taskDir, Unchanged, updateTask } from './store.mjs';
 import { inspectCodex, readChildTurn, runCodex } from './transport.mjs';
+import { namedCheckStatus, projectChecksView } from './named-checks.mjs';
 import { addQuestions, promptDecisions, submittedAnswers } from './questions.mjs';
 export { addQuestions } from './questions.mjs';
 
@@ -39,6 +40,14 @@ const deliverySchema = record({
   unfinished: list(text),
 });
 
+const deliveryWithChecks = record({
+  ...deliverySchema.properties,
+  namedChecks: list(record({
+    name: text, command: list(text), status: choice('passed', 'failed', 'skipped', 'blocked'),
+    exitCode: { type: ['integer', 'null'] }, evidence: text,
+  })),
+});
+
 export function requireSupportedEffort(effort, supported) {
   if (typeof effort !== 'string' || !effort || !supported?.includes(effort)) {
     throw Error('模型目录未列出该思考强度，请通过 $kit model 核对。');
@@ -71,6 +80,7 @@ function promptFor(action, state, options) {
     fix: '先在当前成果中核实指定问题，只修复本轮选中的范围内问题，重跑相关检查。对所有计划交付项报告当前状态。',
   };
   const payload = {
+    projectChecks: options.projectChecks,
     requirement: state.requirement,
     supplements: state.supplements?.length ? state.supplements : undefined,
     plan: state.plan,
@@ -94,12 +104,19 @@ function promptFor(action, state, options) {
   return [
     instructions[action],
     scopeInstruction,
+    options.projectChecks && (action === 'review-plan'
+      ? '核对计划是否覆盖配置的命名检查。配置错误时记录其影响。'
+      : '在项目根目录按配置的 command 参数独立运行每项检查，遵守当前沙箱、权限和只读约定。namedChecks 逐项原样记录 name、command、实际退出码 exitCode、状态与证据。无法安全运行或没有退出码时用 skipped 或 blocked、null 和具体原因。'),
+    readFileSync(new URL('../references/engineering.md', import.meta.url), 'utf8'),
+    action === 'review-plan'
+      ? '计划会修改代码时，按表逐项对照设计要点和现有源码，核对真实调用方及接口契约。把影响正确性、兼容性或验收的重要缺项和多余抽象写入 findings，并说明影响及阻塞依据。'
+      : '实际改动代码时，遵循计划的设计要点，在 markdown 中解释偏差及影响。沿用项目结构、命名和风格，复用现有逻辑，处理异常路径、资源释放和安全边界。改变行为时新增或更新覆盖该行为的测试，保留原有断言和验收强度。计划有性能预算时实测，在 verification 逐条列出实际运行的检查命令及结果。修复只处理选中缺陷涉及的代码。',
     '你是独立执行者。使用当前工作目录；工作流元数据由主终端保存。不要调用 $kit、修改技能或写 .codex-workflow。按输出 schema 用中文回复。若需用户做决定，优先调用 request_user_input；不可用则报告 blocked 并写出具体问题。',
     action === 'review-plan'
       ? '每个发现写明依据和具体影响。'
       : 'unfinished 仅记录本次子 CLI 尚未完成的职责。后续主会话独立评审和 MCP 验收不属于本轮未完成项。completed 时 unfinished 必须为空，并至少报告一项有证据的检查；partial 或 blocked 需列明原因。',
     JSON.stringify(payload),
-  ].join('\n\n');
+  ].filter(Boolean).join('\n\n');
 }
 
 function saveFile(root, id, filename, value) {
@@ -186,6 +203,14 @@ function completeReport(parsed, state) {
   )
     throw Error('执行报告的完成状态与验证证据矛盾');
   if (parsed.outcome !== 'completed' && !parsed.unfinished.length) throw Error('执行报告缺少未完成原因');
+  const checks = state.run.projectChecks ?? [];
+  const checkStatus = namedCheckStatus(checks, parsed.namedChecks);
+  if (parsed.outcome === 'completed' && checkStatus !== 'passed') {
+    const reason = checkStatus === 'failed' ? '项目命名检查失败。' : '项目命名检查尚未全部验证。';
+    parsed.outcome = 'partial';
+    parsed.unfinished.push(reason);
+    parsed.markdown += '\n\n' + reason;
+  }
 }
 
 function baseline(root, id, run) {
@@ -349,6 +374,8 @@ async function launchStage(root, id, action, options, deps, retry) {
     const check = gate(root, id, action, options, retry ? { ...initial, run: null } : initial, workspaceHash);
     if (!check.ok) throw Error(check.reason);
   }
+  const writeConfig = writing ? projectChecksView(root) : null;
+  if (writeConfig?.error) throw Error(writeConfig.error);
   const catalog = await (deps.inspect ?? inspectCodex)({ cwd: root });
   const hostThreadId = process.env.CODEX_THREAD_ID;
   const saved = initial.model;
@@ -369,6 +396,8 @@ async function launchStage(root, id, action, options, deps, retry) {
     resumeThread = previous.threadId;
   }
   const ticket = writing ? null : beginReview(root, id, 'plan');
+  const configured = writeConfig ?? projectChecksView(root);
+  const hasChecks = configured.checks?.length > 0;
   const launch = readTask(root, id);
   const runId = randomUUID(),
     startedAt = new Date().toISOString();
@@ -409,6 +438,7 @@ async function launchStage(root, id, action, options, deps, retry) {
       focus: options.focus || undefined,
       beforeHash: before.hash,
       beforeFile,
+      projectChecks: hasChecks ? configured.checks : undefined,
       ids: check.ids ?? [],
       reviewToken: action === 'fix' ? initial.resultReview.token : undefined,
       skipReview: options.skipReview === true,
@@ -427,9 +457,10 @@ async function launchStage(root, id, action, options, deps, retry) {
       effort,
       writing: writing && launch.plan.contract.kind !== 'investigate',
       threadId: resumeThread,
-      prompt: promptFor(action, launch, { ...options, ids: run.ids }),
+      prompt: promptFor(action, launch, { ...options, ids: run.ids,
+        projectChecks: hasChecks || configured.error ? configured : undefined }),
       approvalMode: run.approvalMode,
-      schema: writing ? deliverySchema : reviewSchema,
+      schema: writing ? (hasChecks ? deliveryWithChecks : deliverySchema) : reviewSchema,
       signal: deps.signal,
       onThread: async (threadId, details) => {
         owned(root, id, runId, (s) =>

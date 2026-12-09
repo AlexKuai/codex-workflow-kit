@@ -32,6 +32,12 @@
 
 `investigate` 将报告保存在任务记录中。`modify` 交付实际修改，`investigate-and-modify` 先调查再修改；后两类都须填写允许修改的范围。项目内需要新增的文档也是修改。范围和排除项可描述业务边界，评审时结合真实文件判断。旧计划缺少结构化目标时，用 `plan` 补齐后保存新版，再评审或授权写入。
 
+### 工程设计和项目检查
+
+代码任务在正式计划中保留 `## 设计要点`，按[十三项工程维度](engineering.md)记录取舍和可验证的依据。小改动可以每项一行，不适用时写明理由。修订时保留仍然适用的决定。纯文档任务按内容、读者和验收规划；混合任务只对代码部分使用工程维度。
+
+项目可在根目录的 `.codex/kit.json` 中声明命名检查。例如 `{"checks":[{"name":"单元测试","command":["npm","test"]}]}`。每项命令都用独立参数表示。项目有命名检查时，配置和上级目录使用快照能跟踪内容的普通文件及目录。规划或修订时从返回的 `projectChecks.checks` 取名称和原始参数，将它们纳入测试计划。配置错误可从 `status` 或 `doctor` 的 `projectChecks.error` 定位。修正配置后重新核对评审票据。
+
 ### 重新规划前的选择
 
 调用 `plan` 后若返回 `requiresReviewChoice`，保留原输入并展示 `advice.note` 和推荐项。这张卡使用返回的 `choiceKey`，直接展示即可。只新增资料且原有文件未变、或修改型任务受阻且工作区未变时，推荐继续规划。已有部分写入时先核对成果；纯调查的报告也可评审。正在评审时说明放弃的是哪次草稿。选先评就完成该评审，再回显原命令和需求，等用户重发。
@@ -50,7 +56,7 @@
 
 需要分次记录取证时，用 `review-notes` 传完整 `ticket`、`notesRevision`（首次为 0）和 `markdown`。保存返回新版笔记号；`resume` 展示当前票据的笔记。换票后旧笔记保留在 `context` 的 `reviewNotes` 下，引用前应重新取证。只有正式成果评审可用于发起修复。正式报告发布中断或回执丢失时，使用原票据重试 `save-review {"ticket":…}`。状态中的 `stagedReview` 为真表示已有暂存的正式提交。
 
-先调用 `review`，保留本轮 `draft.ticket`。逐项对照 `plan.contract` 的交付 ID、允许或排除的变化、验收和执行报告。遇到 `delivery.contractWarnings`，独立核实调查期间的变化，或修改任务零变更的原因；用 `changeAssessment` 记录实际证据和结论。检查 `draft.coverage.issues`。有交付快照缺失时，即使清单内的文件已全部查完，报告仍须标为 `incomplete`。以 `draft.coverage.files` 为待审清单，核对计划、交付报告、已答问题和上轮发现。关注点决定检查的优先顺序。若用户明确要求仅审部分范围，记录其原话和被排除的路径。
+先调用 `review`，保留本轮 `draft.ticket`。按[交付物取证规则](deliverables.md)核对文档事实、示例、配置、二进制内容及必要的渲染结果。代码按[工程维度](engineering.md)逐项引用源码、调用方、测试或发现编号，写明不适用及仍缺的证据。工程结论、网页场景和文件覆盖共同决定验收结果。逐项对照 `plan.contract` 的交付 ID、允许或排除的变化、验收和执行报告。遇到 `delivery.contractWarnings`，独立核实调查期间的变化，或修改任务零变更的原因；用 `changeAssessment` 记录实际证据和结论。检查 `draft.coverage.issues`。有交付快照缺失时，即使清单内的文件已全部查完，报告仍须标为 `incomplete`。以 `draft.coverage.files` 为待审清单，核对计划、交付报告、已答问题和上轮发现。关注点决定检查的优先顺序。若用户明确要求仅审部分范围，记录其原话和被排除的路径。
 
 - 逐个读完新增和修改的源码、脚本、配置和测试。长文件分段读，文件多时分批检查。结合调用方与测试核对行为、边界和回归风险。删除或类型变化时检查旧行为的替代路径、引用和影响；有可信旧正文时对比。非 Git 项目只有指纹时，明确旧正文缺失及可验证的范围。
 - 为每个文件记录 `path`、`status`、`evidence`。完整审阅填 `reviewed`，证据指出实际检查的符号、行为、测试或引用。抽读填 `partial` 并注明读到哪里，待读填 `unread`，明确限定范围填 `excluded` 并说明原因。二进制和生成物可检查格式、生成源、重建结果或引用，记录实际证据；必要检查做不到时保留待审状态。
@@ -73,6 +79,8 @@
 ```
 
 检查状态为 `passed / failed / blocked / not-applicable`。无网页验收时填 `browser:{required:false,status:"not-applicable",reason:"具体原因",scenarios:[]}`。无法实测时填 `required:true,status:"blocked"` 并写原因。结论为 `passed / changes-requested / incomplete`。发现分类为已确认范围内缺陷 `defect`、环境 `environment`、测试问题 `test`、建议 `suggestion`。最终结论以保存返回的 `status` 为准。文件缺项、抽查、范围限定或清单有缺口时整体验收为 `incomplete`。必要的运行检查未完成也应保存 `incomplete`。同一交付、同一工作区继续未完成的评审时，保留之前确认的缺陷编号。新增问题使用新编号。若复核改变了旧缺陷的结论，沿用原编号，给该条记录加 `reassesses:"R1"`（填它自己的编号），并在 `evidence` 中写明修正依据。旧报告按原文查看；新一轮取证从新草稿开始。票据因文件变化失效时，调用 `restart-review`，在新版本上重新取证后再保存。
+
+项目配置了命名检查时，主会话在自己的权限内按原参数从项目根目录逐项复跑，保留原有断言。将结果随 `save-review` 的 `namedChecks` 数组提交。例如 `{"name":"单元测试","command":["npm","test"],"status":"passed","exitCode":0,"evidence":"执行了 18 项测试，全部通过"}`。失败填写 `failed` 和实际非零退出码；没有退出码时，填写 `blocked` 或 `skipped`、`exitCode:null` 和具体原因。将执行方结果与本次观察分别写明。失败须解释对交付的影响，漏项或无法复核的检查使结论为 `incomplete`。相关命令由负责该阶段的会话执行，runner 只校验配置和记录。
 
 ## 恢复
 

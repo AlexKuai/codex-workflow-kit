@@ -230,3 +230,66 @@ for (const git of [false, true])
     assert.equal(doctor.status, 1);
     assert.deepEqual(JSON.parse(doctor.stdout).packageIssues, ['kit-unlock/SKILL.md']);
   });
+
+test('copied host independently verifies named checks and exposes configuration diagnostics', t => {
+  const root = mkdtempSync(join(tmpdir(), 'kit-review-checks-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const skills = join(root, '.agents', 'skills');
+  copyKit(fileURLToPath(new URL('../.agents/skills/', import.meta.url)), skills);
+  function run(action, input) {
+    return spawnSync(process.execPath, [join(skills, 'kit', 'scripts', 'kit.mjs'), action, '--stdin'], {
+      cwd: root, encoding: 'utf8', input: JSON.stringify(input ?? {}),
+      env: { ...process.env, PATH: '', CODEX_THREAD_ID: 'verification', CODEX_KIT_CHILD: '' },
+    });
+  }
+  function cli(action, input) {
+    const result = run(action, input);
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  }
+  mkdirSync(join(root, '.codex'));
+  const config = join(root, '.codex', 'kit.json');
+  writeFileSync(config, '{"checks":"node --check"}');
+  const doctor = run('doctor');
+  assert.equal(doctor.status, 1);
+  assert.match(JSON.parse(doctor.stdout).projectChecks.error, /checks/);
+  assert.match(cli('status').projectChecks.error, /checks/);
+
+  const name = 'verify example';
+  const command = ['node', 'example file.mjs'];
+  const configured = [{ name, command }];
+  writeFileSync(config, JSON.stringify({ checks: configured }));
+  writeFileSync(join(root, 'example file.mjs'), 'console.log("verified example");');
+  const task = cli('new', { requestId: randomUUID(), requirement: 'Read and verify the example' });
+  assert.deepEqual(task.projectChecks.checks, configured);
+  const { taskId, draftId, baseVersion, draftRevision } = task.draft;
+  cli('save-plan', { taskId, draftId, baseVersion, draftRevision, markdown: 'Run the example.', contract: {
+    kind: 'investigate', deliverables: [{ id: 'D1', description: 'Report the output' }],
+    allowedChanges: [], excludedChanges: [], acceptanceCriteria: ['Confirm the example output'],
+  } });
+  const id = randomUUID(), baseline = snapshot(root);
+  const beforeFile = id + '.before.json', afterFile = id + '-' + randomUUID() + '.after.json';
+  for (const name of [beforeFile, afterFile]) writeFileSync(join(task.taskDir, name), JSON.stringify(baseline));
+  updateTask(root, taskId, state => {
+    state.delivery = { id, planVersion: 1, action: 'implement', beforeFile, afterFile,
+      beforeHash: baseline.hash, afterHash: baseline.hash, namedChecks: [{ name, command, status: 'passed', exitCode: 0, evidence: 'worker only' }] };
+  });
+  const draft = cli('review-result');
+  assert.deepEqual(draft.projectChecks.checks, configured);
+  const report = { status: 'passed', markdown: 'Reviewed the example', findings: [],
+    checks: [{ description: 'Read example', status: 'passed', evidence: 'Checked stdout contract' }],
+    browser: { required: false, status: 'not-applicable', reason: 'CLI example', scenarios: [] } };
+  const missing = cli('save-review', { ...report, ticket: draft.ticket });
+  assert.equal(missing.status, 'incomplete');
+  assert.deepEqual(missing.projectCheckReview.missing, configured);
+  assert.equal(cli('save-review', { ticket: draft.ticket }).token, draft.ticket.token);
+  const failDraft = cli('review');
+  const failure = { name, command, status: 'failed', exitCode: 1, evidence: 'Example exited with a module error' };
+  assert.equal(cli('save-review', { ...report, ticket: failDraft.ticket, namedChecks: [failure] }).status, 'changes-requested');
+  const actual = spawnSync(command[0], command.slice(1), { cwd: root, encoding: 'utf8' });
+  assert.equal(actual.status, 0, actual.stderr);
+  const passed = cli('save-review', { ...report, ticket: cli('review').ticket,
+    namedChecks: [{ name, command, status: 'passed', exitCode: actual.status, evidence: actual.stdout.trim() }] });
+  assert.equal(passed.status, 'passed');
+  assert.match(readFileSync(join(task.taskDir, passed.artifact), 'utf8'), /verified example/);
+});
