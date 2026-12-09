@@ -15,8 +15,10 @@ function fixture(t) {
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const id = createTask(root, 'Inspect changes', 'coverage');
   const dir = taskDir(root, id);
-  savePlan(root, id, { markdown: 'Plan', scope: ['files'], acceptance: ['files inspected'],
-    deliverables: [{ id: 'D1', description: 'Update project files' }] });
+  savePlan(root, id, { markdown: 'Plan', contract: {
+    kind: 'modify', deliverables: [{ id: 'D1', description: 'Update project files' }],
+    allowedChanges: ['files'], excludedChanges: [], acceptanceCriteria: ['files inspected'],
+  } });
   function deliver(change, action = 'implement') {
     const runId = randomUUID();
     const before = snapshot(root);

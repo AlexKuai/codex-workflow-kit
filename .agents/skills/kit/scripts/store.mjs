@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { hostname } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
-import { snapshot } from './snapshot.mjs';
+import { snapshot, snapshotRules } from './snapshot.mjs';
+import { validateContract, renderPlan } from './goal-contract.mjs';
 import { expectedCoverage, saveCoverage, coverageMarkdown } from './coverage.mjs';
 export { snapshot };
 export { snapshotRules } from './snapshot.mjs';
@@ -303,20 +304,168 @@ export function listTasks(root) {
   catch (error) { if (error.code === 'ENOENT') return []; throw error; }
 }
 
+function verifiedDeliverySnapshot(root, state, side) {
+  const d = state.delivery;
+  const file = d[side + 'File'];
+  const prefix = d.id + '-';
+  const suffix = '.after.json';
+  if (!uuid.test(d.id) || typeof file !== 'string' ||
+      (side === 'before' ? file !== d.id + '.before.json' :
+        !(file.startsWith(prefix) && file.endsWith(suffix) && uuid.test(file.slice(prefix.length, -suffix.length))))) {
+    throw Error('交付快照引用无效');
+  }
+  return readSnapshot(root, state.id, file, d[side + 'Hash']);
+}
+
+function readSnapshot(root, id, file, hash) {
+  const saved = JSON.parse(readFile(path.join(taskDir(root, id), file)));
+  if (!Array.isArray(saved.entries) || !Array.isArray(saved.excludedDirectories) || saved.hash !== hash ||
+      digest(JSON.stringify(saved.entries)) !== hash) throw Error('保存的快照指纹无效');
+  return saved;
+}
+
+function executionSource(root, state, workspace) {
+  const d = state.delivery;
+  if (!d || d.planVersion !== state.plan?.version || !['implement', 'fix'].includes(d.action) ||
+      !['modify', 'investigate-and-modify'].includes(state.plan?.contract?.kind) ||
+      !['blocked', 'partial'].includes(d.outcome) || d.changesDetected !== false ||
+      d.error || !d.markdown?.trim() || d.beforeHash !== d.afterHash || workspace.hash !== d.afterHash) return null;
+  const before = verifiedDeliverySnapshot(root, state, 'before');
+  const after = verifiedDeliverySnapshot(root, state, 'after');
+  if ([before, after].some(s => JSON.stringify(s.excludedDirectories) !== JSON.stringify(workspace.excludedDirectories))) {
+    throw Error('执行快照的扫描规则已经变化');
+  }
+  const file = d.artifact;
+  const suffix = '.md';
+  if (typeof file !== 'string' || !(file === d.id + suffix ||
+      (file.startsWith(d.id + '-') && file.endsWith(suffix) && uuid.test(file.slice(d.id.length + 1, -suffix.length))))) {
+    throw Error('执行报告引用无效');
+  }
+  if (readFile(path.join(taskDir(root, state.id), file)) !== d.markdown) throw Error('执行报告已变化');
+  return { sourceKind: 'execution', sourceArtifact: file, deliveryId: d.id };
+}
+
+function reviewedSnapshot(root, state, review) {
+  if (review.coverageVersion !== 1 || !Array.isArray(review.coverage?.files) ||
+      !Array.isArray(review.coverage?.issues) || !Array.isArray(review.findings)) throw Error('成果评审缺少逐文件记录');
+  if (!review.snapshotFile) {
+    // Per-file reports from an earlier installation can use the delivery's
+    // post-run inventory only when it describes exactly the reviewed bytes.
+    if (state.delivery.afterHash !== review.hash) throw Error('旧评审缺少与评审时文件一致的快照');
+    return verifiedDeliverySnapshot(root, state, 'after');
+  }
+  if (!uuid.test(review.token) || review.snapshotFile !== 'review-result-' + review.token + '.snapshot.json') {
+    throw Error('成果评审的快照引用无效');
+  }
+  const saved = readSnapshot(root, state.id, review.snapshotFile, review.hash);
+  if (digest(JSON.stringify(saved.excludedDirectories)) !== review.rulesHash) throw Error('成果评审的扫描规则记录已变化');
+  return saved;
+}
+
+function additionsSince(saved, current) {
+  const entries = new Map(current.entries.map(item => [item.path, item]));
+  for (const entry of saved.entries) {
+    if (JSON.stringify(entries.get(entry.path)) !== JSON.stringify(entry)) return [];
+    entries.delete(entry.path);
+  }
+  return [...entries.values()].filter(entry => entry.type !== 'directory').map(entry => entry.path);
+}
+
+export function resultPlanningAdvice(root, state, getWorkspace = () => snapshot(root)) {
+  const d = state.delivery;
+  const readWorkspace = workspaceReader(() => {
+    const current = getWorkspace();
+    if (!current?.hash || !Array.isArray(current.entries)) throw Error('项目快照不可用');
+    return current;
+  });
+  let workspace;
+  const result = (status, note, recommended, extra = {}) => {
+    const needsChoice = !['current', 'unavailable'].includes(status);
+    const advice = { status, note, recommended, needsChoice, deliveryId: d?.id ?? null, planVersion: state.plan?.version ?? null, ...extra };
+    if (needsChoice) {
+      let scan;
+      try { scan = readWorkspace().hash; }
+      catch (error) { scan = { error: error.message }; }
+      advice.choiceKey = digest(JSON.stringify([state.id, state.revision, advice, scan,
+        state.reviewTickets?.result?.token, state.resultReview?.artifactHash]));
+    }
+    return advice;
+  };
+  if (!d || d.planVersion !== state.plan?.version || ['plan', 'revise-plan'].includes(state.draft?.phase)) {
+    return result('unavailable', '当前计划没有待评审的交付。', 'continue');
+  }
+  if (state.draft?.phase === 'review' || state.reviewTickets?.result) {
+    return result('in-progress', '成果评审尚未保存，可接续原评审。', 'resume');
+  }
+  try { ensureArtifact(root, state, state.plan); }
+  catch (error) { return result('invalid', error.message, 'inspect'); }
+  const review = state.resultReview;
+  const matching = review && review.version === d.planVersion && review.deliveryId === d.id;
+  let baseline;
+  if (matching) {
+    try {
+      ensureArtifact(root, state, review);
+      baseline = reviewedSnapshot(root, state, review);
+    } catch (error) { return result('invalid', error.message, 'review'); }
+  }
+  try { workspace = readWorkspace(); }
+  catch (error) { return result('unknown', '无法扫描项目文件：' + error.message, 'inspect'); }
+  if (!matching) {
+    try {
+      if (executionSource(root, state, workspace)) {
+        return result('none', '执行受阻且没有改动文件，可用 $kit-revise-plan 按执行报告修订计划。', 'continue',
+          { noChanges: true, revisableFromRun: true });
+      }
+    } catch (error) { return result('invalid', error.message, 'inspect'); }
+    return result('none', '当前交付尚未评审。', 'review');
+  }
+  const sameRules = JSON.stringify(baseline.excludedDirectories) === JSON.stringify(workspace.excludedDirectories);
+  if (!sameRules || review.hash !== workspace.hash) {
+    const added = sameRules && review.status === 'passed' && review.coverage.complete ? additionsSince(baseline, workspace) : [];
+    if (added.length) return result('stale', '已评审文件未变，仅新增：' + added.join('、'), 'continue', { onlyAdded: added });
+    return result('stale', '评审后的项目文件或扫描规则已变化。', 'review');
+  }
+  if (!review.coverage.complete || review.status === 'incomplete') return result('incomplete', '当前报告仍有未完成的评审或验收项。', 'review');
+  return result('current', '成果报告与当前计划、交付和项目文件一致。', 'continue');
+}
+
+export function nextCommand(state, verified = {}) {
+  if (state.run || state.draft || pendingQuestions(state) || Object.keys(state.reviewTickets ?? {}).length) return '$kit-resume';
+  if (!state.plan?.contract) return '$kit-plan';
+  if (state.delivery?.planVersion === state.plan.version) {
+    const advice = verified.advice;
+    if (advice?.revisableFromRun) return '$kit-revise-plan';
+    if (verified.repair?.ok) return '$kit-fix';
+    if (advice?.recommended === 'inspect') return '$kit-status';
+    if (advice?.status === 'current' && state.resultReview?.status === 'changes-requested') return '$kit-review-result';
+    if (advice?.recommended === 'continue') return '$kit-plan';
+    return '$kit-review-result';
+  }
+  if (verified.implementation?.ok) return '$kit-implement';
+  if (['blocked', 'changes-requested'].includes(verified.planReview)) return '$kit-revise-plan';
+  return '$kit-review-plan';
+}
+
 function nextStep(state, verified) {
   const pending = state.questions.filter(q => !q.closed && q.answer == null).length;
   if (pending) return '等待回答 ' + pending + ' 个问题';
   if (state.run) return state.run.status === 'interrupted' || verified?.live === false ? '接续中断的运行' : '查看运行状态';
   if (state.draft) return { plan: '继续规划', 'revise-plan': '继续修订计划', review: '继续成果评审' }[state.draft.phase];
   if (!state.plan) return '开始规划';
+  if (!state.plan.contract) return '补充旧计划缺少的任务类型和修改范围';
   if (state.delivery?.planVersion === state.plan.version) {
     const review = state.resultReview;
+    const advice = verified?.advice;
+    if (advice?.revisableFromRun) return advice.note;
+    if (advice?.onlyAdded?.length) return '仅新增文件，可继续当前任务规划';
+    if (advice?.status === 'unknown' || advice?.status === 'invalid') return advice.note;
     if (!review || review.deliveryId !== state.delivery.id) return '交付已就绪，待评审';
     if (verified?.resultReview === 'stale') return '重新评审当前交付';
     if (verified?.resultReview === 'unverified') return '核对成果评审是否仍有效';
     if (review.status === 'passed' && (review.coverageVersion !== 1 || !review.coverage?.complete)) return '重新核对逐文件评审覆盖';
-    if (review.status === 'passed') return verified ? '成果评审已通过' : '核对已通过的成果评审是否仍有效';
+    if (review.status === 'passed') return verified ? '成果评审已通过。自测有新发现可补评；同一任务调整方案可继续规划' : '核对已通过的成果评审是否仍有效';
     if (review.findings.some(f => f.kind === 'defect')) return verified?.repair?.ok ? '按成果评审修复缺陷' : '核对已记录的待修缺陷';
+    if (review.findings.some(f => f.kind === 'environment')) return '恢复环境后重新评审成果';
     return '继续核对成果评审';
   }
   if (!state.planReview) return '评审计划';
@@ -329,22 +478,86 @@ export function taskSummary(state, currentId = null, verified) {
   let stage = 'plan';
   if (state.planReview) stage = 'review-plan';
   if (state.delivery && state.delivery.planVersion === state.plan?.version) stage = state.delivery.action || 'implement';
-  if (state.resultReview && state.resultReview.deliveryId === state.delivery?.id) stage = 'review';
+  if (state.resultReview && state.resultReview.version === state.plan?.version && state.resultReview.deliveryId === state.delivery?.id) stage = 'review';
   stage = state.run?.action || state.draft?.phase || stage;
   return { id: state.id, title: conciseTitle(state.title, state.requirement), stage, current: state.id === currentId,
-    updatedAt: state.updatedAt ?? state.createdAt, nextStep: nextStep(state, verified) };
+    updatedAt: state.updatedAt ?? state.createdAt, nextStep: nextStep(state, verified),
+    ...(verified ? { nextCommand: nextCommand(state, verified) } : {}) };
 }
 
 export function taskSummaries(root, currentId = null) {
-  return listTasks(root).map(id => taskSummary(readTask(root, id), currentId))
+  const getWorkspace = workspaceReader(() => snapshot(root));
+  return listTasks(root).map(id => {
+    const state = readTask(root, id);
+    if (!state.delivery || state.delivery.planVersion !== state.plan?.version) return taskSummary(state, currentId);
+    const verified = statusGates(root, id, state, getWorkspace);
+    return taskSummary(state, currentId, { ...verified, resultReview: verified.advice.status });
+  })
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id));
 }
 
-export function continuePlan(root, id, focus = '') {
-  if (typeof focus !== 'string') throw Error('Planning supplement must be text');
+class Unchanged {
+  constructor(value) { this.value = value; }
+}
+
+export function beginRevision(root, id, focus = '') {
+  if (typeof focus !== 'string') throw Error('Revision focus must be text');
   return updateTask(root, id, state => {
-    if (state.run || (state.draft && state.draft.phase !== 'plan') || Object.keys(state.reviewTickets ?? {}).length) {
-      throw Error('Finish the current run, revision, or review before continuing the plan');
+    if (!state.plan || state.run || state.draft || pendingQuestions(state) || Object.keys(state.reviewTickets ?? {}).length) {
+      throw Error('先完成当前运行、草稿和待答决策，再修订已保存的计划。');
+    }
+    ensureArtifact(root, state, state.plan);
+    const workspace = snapshot(root);
+    const execution = executionSource(root, state, workspace);
+    let source = execution;
+    if (!source) {
+      const review = state.planReview;
+      if (review?.version !== state.plan.version || review.hash !== workspace.hash) {
+        throw Error('需要当前计划的有效评审，或同一计划执行受阻且确认没有改动文件的执行报告。');
+      }
+      ensureArtifact(root, state, review);
+      source = { sourceKind: 'plan-review', sourceArtifact: review.artifact };
+    }
+    return state.draft = { phase: 'revise-plan', taskId: id, draftRevision: state.revision + 1,
+      baseVersion: state.plan.version, focus, ...source };
+  });
+}
+
+export function continuePlan(root, id, focus = '', options = {}) {
+  if (typeof focus !== 'string') throw Error('Planning supplement must be text');
+  // A choice prompt is read-only, including when it races with another host
+  // session. Leave the transaction before updateTask increments the revision.
+  return updateTask(root, id, state => {
+    const ticket = state.reviewTickets?.result;
+    const reviewActive = state.draft?.phase === 'review' || !!ticket;
+    const reviewDecision = q => !q.closed && !q.runId && q.phase === 'review' &&
+      (q.reviewToken ? q.reviewToken === ticket?.token : q.answer == null);
+    if (reviewActive && (!ticket || ticket.deliveryId !== state.delivery?.id || ticket.version !== state.plan?.version ||
+        (state.draft && state.draft.ticket?.token !== ticket.token))) throw Error('成果评审票据已变化，请先核对原评审。');
+    if (state.run || (state.draft && !['review', 'plan'].includes(state.draft.phase)) || state.reviewTickets?.plan ||
+        (state.draft?.phase !== 'plan' && state.questions.some(q => !q.closed && q.answer == null && !(reviewActive && reviewDecision(q))))) {
+      throw Error('Finish the current run, revision, or unanswered decisions before continuing the plan');
+    }
+    const advice = resultPlanningAdvice(root, state);
+    if (options.skipResultReview === true) {
+      if (!advice.needsChoice || options.deliveryId !== advice.deliveryId || options.choiceKey !== advice.choiceKey) {
+        throw Error('规划前的成果评审选择已变化，请重新核对当前交付。');
+      }
+    } else if (advice.needsChoice) {
+      return new Unchanged({ requiresReviewChoice: true, advice });
+    }
+    if (reviewActive) {
+      if (options.skipResultReview !== true) throw Error('放弃正在进行的成果评审需要本次明确选择。');
+      const decisions = state.questions.filter(reviewDecision);
+      state.delivery.abandonedReview = { draft: state.draft, ticket, decisions: structuredClone(decisions) };
+      for (const question of decisions) Object.assign(question, { closed: true, closedReason: 'review-superseded' });
+      state.draft = null;
+      delete state.reviewTickets.result;
+    }
+    if (!state.draft && state.delivery?.planVersion === state.plan?.version && state.delivery) {
+      state.delivery.reviewAtPlanning = { status: advice.status, note: advice.note, skipped: options.skipResultReview === true };
+      const run = state.runs?.findLast(run => run.delivery?.id === state.delivery.id);
+      if (run) run.delivery = state.delivery;
     }
     state.supplements ??= [];
     if (focus.trim()) state.supplements.push(focus);
@@ -375,6 +588,7 @@ export function updateTask(root, id, mutate) {
     const previousRunId = state.run?.id;
     const revision = state.revision;
     const result = mutate(state);
+    if (result instanceof Unchanged) return result.value;
     if (result && typeof result.then === 'function') throw Error('Task state updates must be synchronous');
     if (state.id !== id) throw Error('Cannot change task ID');
     state.revision = revision + 1;
@@ -415,12 +629,12 @@ const pendingQuestions = state => state.questions.some(q => !q.closed && q.answe
 
 export function savePlan(root, id, input, { requireDraft = false } = {}) {
   requiredText(input.markdown, 'plan markdown');
-  checkedItems(input.deliverables, 'deliverable');
-  if (!input.deliverables.length) throw Error('At least one deliverable is required');
-  for (const item of input.deliverables) requiredText(item.description, 'deliverable description');
-  for (const key of ['scope', 'acceptance']) {
-    if (!Array.isArray(input[key]) || !input[key].length) throw Error('Plan requires ' + key);
-    for (const item of input[key]) requiredText(item, key);
+  const contract = validateContract(input.contract);
+  const aliases = { deliverables: contract.deliverables, scope: contract.allowedChanges, acceptance: contract.acceptanceCriteria };
+  for (const [key, value] of Object.entries(aliases)) {
+    if (input[key] !== undefined && JSON.stringify(input[key]) !== JSON.stringify(value)) {
+      throw Error('旧计划字段 ' + key + ' 与结构化任务目标冲突，请核对后保存');
+    }
   }
   return updateTask(root, id, state => {
     if (state.run) throw Error('Complete or recover the active run before replacing its plan');
@@ -439,7 +653,9 @@ export function savePlan(root, id, input, { requireDraft = false } = {}) {
     const version = current + 1;
     const artifact = 'plan-v' + version + '.md';
     const baseline = snapshot(root);
-    const plan = { ...input, version, hash: baseline.hash, artifact, artifactHash: digest(input.markdown), createdAt: now() };
+    const markdown = renderPlan(contract, input.markdown);
+    const plan = { ...input, ...aliases, contract, markdown, version, hash: baseline.hash, artifact,
+      artifactHash: digest(markdown), createdAt: now() };
     atomicWrite(path.join(taskDir(root, id), artifact), plan.markdown);
     state.plans.push(plan);
     state.plan = plan;
@@ -544,11 +760,22 @@ export function saveReview(root, id, kind, ticket, report) {
     const review = { ...report, ...issued, status, artifact, createdAt: now() };
     if (kind === 'result') {
       review.coverage = saveCoverage(coverageFor(root, state, workspace), report.coverage);
+      review.snapshotFile = 'review-result-' + issued.token + '.snapshot.json';
+      review.rulesHash = digest(JSON.stringify(workspace.excludedDirectories));
+      writeJson(path.join(taskDir(root, id), review.snapshotFile), workspace);
       delete review.complete;
       review.findings = continueFindings(state.resultReview, issued, review.findings);
       if (!review.coverage.complete) review.status = 'incomplete';
       else if (review.status === 'passed' && review.findings.some(f => f.kind === 'defect')) review.status = 'changes-requested';
-      review.markdown = coverageMarkdown(report.markdown, review.status, review.coverage, review.findings);
+      const warnings = state.delivery.contractWarnings ?? [];
+      if (report.changeAssessment !== undefined && typeof report.changeAssessment !== 'string') throw Error('changeAssessment 需要提供文字依据');
+      if (warnings.length && review.status === 'passed' && !report.changeAssessment?.trim()) {
+        review.status = 'incomplete';
+      }
+      const scopeNotes = warnings.length ? ['## 任务目标与实际变化', ...warnings,
+        report.changeAssessment || '待核对实际变化及交付证据。'].join('\n\n') : '';
+      const notes = [report.markdown, scopeNotes].filter(Boolean).join('\n\n');
+      review.markdown = coverageMarkdown(notes, review.status, review.coverage, review.findings);
     }
     review.artifactHash = digest(review.markdown);
     atomicWrite(path.join(taskDir(root, id), artifact), review.markdown);
@@ -568,6 +795,8 @@ function evaluateGate(root, state, action, { skipReview = false, ids }, workspac
   if (state.draft || Object.keys(state.reviewTickets).length) return denied('Complete the pending draft or review');
   if (!state.plan) return denied('Save a plan first');
   try {
+    const contract = validateContract(state.plan.contract);
+    if (!state.plan.markdown.startsWith(renderPlan(contract, ''))) return denied('交付目标与保存的计划正文不一致，请重新规划');
     checkOtherWriters(root, state.id);
     ensureArtifact(root, state, state.plan);
     const { version: planVersion } = state.plan;
@@ -591,6 +820,8 @@ function evaluateGate(root, state, action, { skipReview = false, ids }, workspac
     if (!delivery || delivery.planVersion !== planVersion || !review || review.version !== planVersion ||
         review.deliveryId !== delivery.id) return denied('Review the current delivery and workspace');
     ensureArtifact(root, state, review);
+    const baseline = reviewedSnapshot(root, state, review);
+    if (JSON.stringify(baseline.excludedDirectories) !== JSON.stringify(snapshotRules())) return denied('扫描规则已变化，请重新评审成果');
     const defects = review.findings.filter(f => f.kind === 'defect').map(f => f.id);
     const selected = ids ?? defects;
     if (!Array.isArray(selected) || !selected.length || new Set(selected).size !== selected.length ||
@@ -605,21 +836,25 @@ export function gate(root, id, action, options = {}, state = readTask(root, id),
   return evaluateGate(root, state, action, options, workspaceHash);
 }
 
-export function statusGates(root, id, state = readTask(root, id)) {
-  if (state.id !== id) throw Error('Status state belongs to a different task');
-  let currentHash = null;
-  let failure;
-  function workspaceHash() {
+function workspaceReader(read) {
+  let workspace, failure;
+  return () => {
     if (failure) throw failure;
-    try { return currentHash ??= snapshot(root).hash; }
+    try { return workspace ??= read(); }
     catch (error) { failure = error; throw error; }
-  }
+  };
+}
+
+export function statusGates(root, id, state = readTask(root, id), readWorkspace = () => snapshot(root)) {
+  if (state.id !== id) throw Error('Status state belongs to a different task');
+  const getWorkspace = workspaceReader(readWorkspace);
+  let currentHash = null;
+  const workspaceHash = () => currentHash = getWorkspace().hash;
   const implementation = evaluateGate(root, state, 'implement', {}, workspaceHash);
   const repair = evaluateGate(root, state, 'fix', {}, workspaceHash);
-  if (!currentHash && !failure && !state.run && (state.planReview || state.resultReview)) {
-    // A pending decision may block both actions, while the saved verdict still
-    // needs a current fingerprint. An unavailable fingerprint is unverified.
-    try { workspaceHash(); } catch { /* currentHash remains null */ }
+  if (!currentHash && !state.run && (state.planReview || state.resultReview)) {
+    try { workspaceHash(); } catch { /* Report the unverified fingerprint. */ }
   }
-  return { implementation, repair, currentHash };
+  const advice = resultPlanningAdvice(root, state, getWorkspace);
+  return { implementation, repair, currentHash, advice };
 }

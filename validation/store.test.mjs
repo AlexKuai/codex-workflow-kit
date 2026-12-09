@@ -8,8 +8,11 @@ import test from 'node:test';
 import * as store from '../.agents/skills/kit/scripts/store.mjs';
 
 const plan = {
-  markdown: '# Delivery plan', scope: ['src'], acceptance: ['tests pass'],
-  deliverables: [{ id: 'D1', description: 'Implement the change' }],
+  markdown: '# Delivery plan',
+  contract: {
+    kind: 'modify', deliverables: [{ id: 'D1', description: 'Implement the change' }],
+    allowedChanges: ['src'], excludedChanges: [], acceptanceCriteria: ['tests pass'],
+  },
 };
 const clear = { markdown: 'Verified', status: 'passed', findings: [] };
 const finding = { id: 'R1', blocking: true, kind: 'defect', description: 'Missing validation', evidence: 'src/file:20' };
@@ -303,7 +306,8 @@ test('plan revisions, markdown and one-shot review tickets are bound to current 
   const { root, id } = workspace(t);
   const first = store.savePlan(root, id, { ...plan, baseVersion: 0 });
   const dir = store.taskDir(root, id);
-  assert.equal(fs.readFileSync(path.join(dir, first.artifact), 'utf8'), plan.markdown);
+  assert.equal(fs.readFileSync(path.join(dir, first.artifact), 'utf8'), first.markdown);
+  assert.ok(first.markdown.endsWith(plan.markdown));
   assert.equal(store.gate(root, id, 'implement').ok, false);
   assert.equal(store.gate(root, id, 'implement', { skipReview: true }).ok, true);
   const ticket = store.beginReview(root, id, 'plan');

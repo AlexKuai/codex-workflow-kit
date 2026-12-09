@@ -14,8 +14,10 @@ function workspace(t, count) {
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const id = createTask(root, 'Review project files', 'snapshot-test');
   for (let i = 0; i < count; i++) fs.writeFileSync(join(root, i + '.txt'), Buffer.alloc(8192, i % 256));
-  savePlan(root, id, { markdown: 'Review files', scope: ['*.txt'], acceptance: ['contents reviewed'],
-    deliverables: [{ id: 'D1', description: 'Review files' }] });
+  savePlan(root, id, { markdown: 'Review files', contract: {
+    kind: 'modify', deliverables: [{ id: 'D1', description: 'Review files' }],
+    allowedChanges: ['*.txt'], excludedChanges: [], acceptanceCriteria: ['contents reviewed'],
+  } });
   return { root, id };
 }
 

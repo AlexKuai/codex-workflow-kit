@@ -72,7 +72,7 @@ function promptFor(action, state, options) {
     requirement: state.requirement,
     supplements: state.supplements?.length ? state.supplements : undefined,
     plan: state.plan,
-    decisions: state.questions.filter((q) => q.answer),
+    decisions: state.questions.filter((q) => q.answer && !q.closed),
     focus: options.focus || undefined,
     planReview: state.planReview || undefined,
   };
@@ -80,8 +80,17 @@ function promptFor(action, state, options) {
     payload.previousDelivery = state.delivery;
     payload.selectedFindings = state.resultReview.findings.filter((f) => options.ids.includes(f.id));
   }
+  let scopeInstruction;
+  if (action === 'review-plan') {
+    scopeInstruction = '逐条将原始需求、补充要求、已回答决策对应到交付项 ID 和验收要求。在评审正文记录对应关系；遗漏、相互矛盾或越权的条目必须指出。';
+  } else if (state.plan.contract.kind === 'investigate') {
+    scopeInstruction = '这是只读调查。用 markdown 交付完整报告，报告由宿主保存。禁止修改项目文件。';
+  } else {
+    scopeInstruction = '执行 contract 授权的修改，遵守 allowedChanges 和 excludedChanges。计划正文与授权矛盾时报告 blocked。报告应说明实际改动；既有成果已满足要求时，给出无需修改的具体证据。';
+  }
   return [
     instructions[action],
+    scopeInstruction,
     '你是独立执行者。使用当前工作目录；工作流元数据由主终端保存。不要调用 $kit、修改技能或写 .codex-workflow。按输出 schema 用中文回复。若需用户做决定，优先调用 request_user_input；不可用则报告 blocked 并写出具体问题。',
     action === 'review-plan'
       ? '每个发现写明依据和具体影响。'
@@ -129,6 +138,7 @@ export function addQuestions(state, phase, questions, runId = null) {
       throw Error('问题必须有唯一 id 和正文');
     seen.add(q.id);
     const entry = { id: randomUUID(), key: q.id, phase, runId, prompt, options: q.options ?? [], answer: null };
+    if (phase === 'review' && state.reviewTickets?.result) entry.reviewToken = state.reviewTickets.result.token;
     state.questions.push(entry);
     return entry;
   });
@@ -158,7 +168,8 @@ async function ask(root, id, runId, phase, questions, signal, notify) {
 
 function completeReport(parsed, state) {
   validateShape(parsed, deliverySchema);
-  const expected = state.plan.deliverables.map((x) => x.id).sort();
+  // An interrupted execution may belong to a plan saved before structured goals.
+  const expected = (state.plan.contract?.deliverables ?? state.plan.deliverables).map((x) => x.id).sort();
   const actual = parsed.deliverables.map((x) => x.id).sort();
   if (JSON.stringify(expected) !== JSON.stringify(actual)) throw Error('执行报告未逐项覆盖计划交付物');
   if (
@@ -182,8 +193,16 @@ function baseline(root, id, run) {
   return before;
 }
 
-function deliveryRecord(root, id, run, parsed, error, before = baseline(root, id, run), after = snapshot(root)) {
+function deliveryRecord(root, id, run, contract, parsed, error, before = baseline(root, id, run), after = snapshot(root)) {
   const afterFile = saveFile(root, id, run.id + '-' + randomUUID() + '.after.json', after);
+  const changesDetected = before.hash !== after.hash;
+  const contractWarnings = [];
+  const investigationDrift = contract?.kind === 'investigate' && changesDetected;
+  if (investigationDrift) {
+    contractWarnings.push('只读调查期间检测到项目变化。请逐文件核对来源及影响，并记录核验结论。');
+  } else if (contract && contract.kind !== 'investigate' && !changesDetected) {
+    contractWarnings.push('修改任务执行前后的项目快照相同。请独立核对交付项是否已满足，并记录无需修改或尚未交付的证据。');
+  }
   return {
     ...parsed,
     id: run.id,
@@ -196,11 +215,12 @@ function deliveryRecord(root, id, run, parsed, error, before = baseline(root, id
     afterHash: after.hash,
     beforeFile: run.beforeFile,
     afterFile,
-    changesDetected: before.hash !== after.hash,
+    changesDetected,
+    contractWarnings,
     outcome: parsed?.outcome ?? 'blocked',
     error: error || null,
     rawFile: run.rawFile ?? null,
-    status: error ? 'needs-inspection' : 'needs-review',
+    status: error || investigationDrift ? 'needs-inspection' : 'needs-review',
   };
 }
 
@@ -279,7 +299,7 @@ async function recover(root, id, deps, retry) {
         } catch (err) { error = err.message; }
       }
     }
-    const delivery = deliveryRecord(root, id, s.run, parsed, error, before, after);
+    const delivery = deliveryRecord(root, id, s.run, s.plan.contract, parsed, error, before, after);
     if (parsed) delivery.artifact = saveFile(root, id, run.id + '-' + randomUUID() + '.md', parsed.markdown);
     archiveRun(s, delivery, evidence);
     return { action: run.action, delivery, next: 'review', evidence };
@@ -397,7 +417,7 @@ async function launchStage(root, id, action, options, deps, retry) {
       cwd: root,
       model: selected.id,
       effort,
-      writing,
+      writing: writing && launch.plan.contract.kind !== 'investigate',
       threadId: resumeThread,
       prompt: promptFor(action, launch, { ...options, ids: run.ids }),
       approvalMode: run.approvalMode,
@@ -436,7 +456,7 @@ async function launchStage(root, id, action, options, deps, retry) {
     let report;
     if (writing) {
       completeReport(parsed, current);
-      report = deliveryRecord(root, id, current.run, parsed);
+      report = deliveryRecord(root, id, current.run, current.plan.contract, parsed);
       report.artifact = saveFile(root, id, runId + '.md', parsed.markdown);
     } else {
       validateShape(parsed, reviewSchema);

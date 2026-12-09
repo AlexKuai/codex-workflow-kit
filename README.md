@@ -27,9 +27,9 @@
 | --- | --- |
 | `$kit` | 显示本项目的命令、当前绑定任务和建议的下一步。 |
 | `$kit-new <需求描述>` | 根据完整需求命名并创建任务，绑定到当前会话，开始规划与问答。 |
-| `$kit-plan [补充需求或讨论内容]` | 继续当前任务的规划，保存补充需求或重新规划。 |
+| `$kit-plan [补充需求或讨论内容]` | 在当前任务补充需求或换方案。已有交付待核对时，可先评审或明确继续规划。 |
 | `$kit-review-plan [关注点]` | 由独立 Codex CLI 只读评审当前计划，解答待决问题后保存意见。 |
-| `$kit-revise-plan [修改重点]` | 由当前会话根据已保存的计划评审和修改重点修订计划。 |
+| `$kit-revise-plan [修改重点]` | 由当前会话根据计划评审修订计划。修改任务受阻且文件无变化时，可依据执行报告修订。 |
 | `$kit-implement` | 授权独立 CLI 执行当前计划。缺少有效评审时可先评审或明确跳过本次评审。 |
 | `$kit-review-result [关注点或验证要求]` | 由当前会话逐文件评审交付并接续未读项，涉及网页时用 Playwright MCP 验证。 |
 | `$kit-fix [问题编号或修改重点]` | 由独立 CLI 修复当前成果评审中指定的问题。省略参数时修复全部已确认的范围内缺陷。 |
@@ -60,6 +60,18 @@ $kit-review-result 复测上一轮的键盘导航问题
 
 升级后，已有规划草稿可直接接续。正在评审的旧草稿需重新取证；已保存的历史报告仍可查看。对于中断的实现或修复，`$kit-resume` 会自动接续确定尚未派发且文件未变的操作；派发状态不明时会核对子线程和文件证据。升级会更新参与快照的技能文件。若 `$kit-status` 显示旧评审已过期，请在同一任务上重新评审当前版本。先前靠缺省标识建立绑定的任务仍可在 `$kit-list` 中找到，用 `$kit-use` 将其关联到实际主会话。
 
+## 选择交付目标和下一步
+
+| 任务 | 计划中声明的目标 | 执行完成后 |
+| --- | --- | --- |
+| 纯调查，例如定位启动变慢的原因 | `investigate`，允许修改范围为空，列出报告和需要的证据 | 在任务记录里评审报告；若工作区同时发生变化，还要核实该变化。 |
+| 修改，例如补充项目文档 | `modify`，声明允许修改和明确排除的范围 | 核对实际改动和验收条件。受阻且文件未变时可用 `$kit-revise-plan` 根据执行报告修订。 |
+| 调查后修改，例如定位并修复启动回归 | `investigate-and-modify`，同时列出诊断与修改的交付项 | 有部分写入时先用 `$kit-review-result` 核对已经交付的内容。 |
+
+同一任务换方案用 `$kit-plan [补充需求或讨论内容]`。如果上一轮有待核对的成果，Kit 会列出评审状态和本次可选操作。只新增资料且原有文件未变时，可直接选择继续规划。手动测试发现问题时用 `$kit-review-result [复现步骤]`，确认缺陷后再按编号修复；独立需求用 `$kit-new`。
+
+升级前的任务和历史报告仍可查看。旧计划没有结构化交付目标时，在原任务中用 `$kit-plan` 补齐类型、交付项、范围及验收，再执行实现或修复。
+
 ## 成果评审如何接续
 
 `$kit-review-result [关注点或验证要求]` 列出本轮交付的改动文件，并带上同一计划下仍待审的文件。可以先查用户关心的模块，再逐个审阅源码、配置和测试。假如 37 个文件中只完整读了 5 个，报告会记为 `incomplete`，并列出其余 32 个。下次用同一命令接续；已经核实的缺陷可以先用 `$kit-fix` 修复。网页交互另用 Playwright MCP 验证。
@@ -89,10 +101,10 @@ codex resume <Codex主会话ID> --approve-for-me --enable default_mode_request_u
 
 ## 验证与来源
 
-[参考工作流的差距与优先级](validation/WORKFLOW-COMPARISON.md) · [逐文件评审实测](validation/REVIEW-COVERAGE-SMOKE.md)
+[参考工作流的差距与优先级](validation/WORKFLOW-COMPARISON.md) · [逐文件评审实测](validation/REVIEW-COVERAGE-SMOKE.md) · [纯调查交付实测](validation/TASK-CONTRACT-SMOKE.md)
 
 在本仓库运行 `node --test validation/*.test.mjs` 和 `node validation/manifest.mjs`。后者检查技能入口、README 命令表和文件完整性清单；维护者修改命令定义后可执行 `node validation/manifest.mjs --write` 重新生成。现场验收记录见 [validation](validation)。
 
 新版实测覆盖原生会话恢复、命令补全、独立 CLI 同强度执行和网页修复复测。[终端实测](validation/V2-TERMINAL-SMOKE.md) · [完整流程实测](validation/V2-WORKFLOW-SMOKE.md)
 
-设计参考 [chatgpt-claude-workflow-kit](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/tree/8cbd986c1688053bf4363002f72b998818430e97)。交付包附 [MIT 许可证](.agents/skills/kit/LICENSE)。[Codex 技能说明](https://developers.openai.com/codex/skills) · [Codex CLI 参考](https://developers.openai.com/codex/cli/reference)
+设计参考 [chatgpt-claude-workflow-kit](https://github.com/AlexKuai/chatgpt-claude-workflow-kit/tree/69f4470cb0ee1d2e10f23dd9a133187524ab1c7e)。交付包附 [MIT 许可证](.agents/skills/kit/LICENSE)。[Codex 技能说明](https://developers.openai.com/codex/skills) · [Codex CLI 参考](https://developers.openai.com/codex/cli/reference)

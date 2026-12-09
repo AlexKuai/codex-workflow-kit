@@ -6,8 +6,30 @@
 
 1. `new` 输入 `{"requirement":"完整原始需求","title":"简短的任务名","requestId":"本次请求的 UUID"}`。缺需求时先询问。为同一新建操作保留原 JSON，工具失败或回执丢失时重放。返回 `creationReplay:true` 时查看已有进度；若 `boundTaskId` 与返回的 `id` 不同，保留用户后来选的任务，仅说明差异。新创建的草稿从 `baseVersion:0` 开始。后续 `plan` 将 `{"focus":"补充需求或讨论内容"}` 追加到当前任务；也可无参数继续。`revise-plan` 传可选修改重点，逐条交代评审意见的处理方式。写正式计划时保留原始需求和历次补充。
 2. 有分歧时运行 `ask`，例如 `{"questions":[{"id":"audience","question":"谁会看报告？","options":["内部团队","外部客户"]}]}`。无草稿的模型或实施决策还需传发起阶段 `phase`（model / review-plan / implement / fix）。返回的 UUID 用于 `answer {"answers":[{"id":"返回的 UUID","answer":"外部客户"}]}`。子 CLI 的问题已由 runner 保存，直接展示和回答即可。
-3. `save-plan` 原样传回本轮草稿的 `taskId`、`draftRevision`、`baseVersion`，并提供 `markdown`、`deliverables:[{id,description}]`、`scope:[字符串]`、`acceptance:[字符串]`。Markdown 写明目标、交付项 ID、范围与验收的一一对应，修订时逐项交代评审意见。追加需求或回答规划问题后，以返回的新草稿和答案重新形成计划。若保存被拒绝，先核对绑定，使用返回的 `latestDraft`、`decisions` 或 `context` 合并内容，再提交。凭据由主会话传递。
+3. `save-plan` 原样传回本轮草稿的 `taskId`、`draftRevision`、`baseVersion`，并提供 `markdown` 和 `contract`。正文将原始需求、补充和已答决定对应到交付项 ID 与验收方法，目标摘要由 runner 生成，修订时逐项交代评审意见。追加需求或回答规划问题后，以返回的新草稿和答案重新形成计划。若保存被拒绝，先核对绑定，使用返回的 `latestDraft`、`decisions` 或 `context` 合并内容，再提交。凭据由主会话传递。
 4. `model` 无输入时返回可核实的 `hostSettings`、配置候选、任务已保存值及支持的档位。保存示例：`{"model":"<可用模型 ID>","effort":"high","source":"confirmed"}`。从宿主可靠识别时用 `session`。子 CLI 使用原样的模型和档位。宿主值不可用且本会话尚未确认时，用卡片确认配置候选；已切换模型则以新值更新。旧任务可能只保存了上一版的降档值和未绑定宿主的设置，首次使用需重新核实。
+
+### 保存交付目标
+
+例如，调查“设置为何在重启后丢失”时，在 `save-plan` 中传入以下 `contract`。
+
+```json
+{
+  "kind": "investigate",
+  "deliverables": [{"id":"D1","description":"定位丢失设置的原因并提交调查报告"}],
+  "allowedChanges": [],
+  "excludedChanges": ["修改业务文件或本地配置"],
+  "acceptanceCriteria": ["报告指出触发条件、相关代码和可复核的证据"]
+}
+```
+
+`investigate` 将报告保存在任务记录中。`modify` 交付实际修改，`investigate-and-modify` 先调查再修改；后两类都须填写允许修改的范围。项目内需要新增的文档也是修改。范围和排除项可描述业务边界，评审时结合真实文件判断。旧计划缺少结构化目标时，用 `plan` 补齐后保存新版，再评审或授权写入。
+
+### 重新规划前的选择
+
+调用 `plan` 后若返回 `requiresReviewChoice`，保留原输入并展示 `advice.note` 和推荐项。这张卡使用返回的 `choiceKey`，直接展示即可。只新增资料且原有文件未变、或修改型任务受阻且工作区未变时，推荐继续规划。已有部分写入时先核对成果；纯调查的报告也可评审。正在评审时说明放弃的是哪次草稿。选先评就完成该评审，再回显原命令和需求，等用户重发。
+
+明确选择继续规划时，重发原 `focus`，同时传 `skipResultReview:true` 和该建议的 `deliveryId`、`choiceKey`。用户已在本次命令中写明选择时直接办理；流程选择从实际需求中分出。票据或工作区发生变化时展示新建议。取消、超时或空白保留原状态；交互卡片不可用时用编号选项等待回答。
 
 ## 子 CLI 阶段
 
@@ -19,7 +41,7 @@
 
 ## 成果评审
 
-先调用 `review`，保留本轮 `draft.ticket`。检查 `draft.coverage.issues`。有交付快照缺失时，即使清单内的文件已全部查完，报告仍须标为 `incomplete`。以 `draft.coverage.files` 为待审清单，核对计划、交付报告、已答问题和上轮发现。关注点决定检查的优先顺序。若用户明确要求仅审部分范围，记录其原话和被排除的路径。
+先调用 `review`，保留本轮 `draft.ticket`。逐项对照 `plan.contract` 的交付 ID、允许或排除的变化、验收和执行报告。遇到 `delivery.contractWarnings`，独立核实调查期间的变化，或修改任务零变更的原因；用 `changeAssessment` 记录实际证据和结论。检查 `draft.coverage.issues`。有交付快照缺失时，即使清单内的文件已全部查完，报告仍须标为 `incomplete`。以 `draft.coverage.files` 为待审清单，核对计划、交付报告、已答问题和上轮发现。关注点决定检查的优先顺序。若用户明确要求仅审部分范围，记录其原话和被排除的路径。
 
 - 逐个读完新增和修改的源码、脚本、配置和测试。长文件分段读，文件多时分批检查。结合调用方与测试核对行为、边界和回归风险。删除或类型变化时检查旧行为的替代路径、引用和影响；有可信旧正文时对比。非 Git 项目只有指纹时，明确旧正文缺失及可验证的范围。
 - 为每个文件记录 `path`、`status`、`evidence`。完整审阅填 `reviewed`，证据指出实际检查的符号、行为、测试或引用。抽读填 `partial` 并注明读到哪里，待读填 `unread`，明确限定范围填 `excluded` 并说明原因。二进制和生成物可检查格式、生成源、重建结果或引用，记录实际证据；必要检查做不到时保留待审状态。

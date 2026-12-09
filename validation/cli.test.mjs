@@ -15,7 +15,7 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { snapshot, updateTask } from '../.agents/skills/kit/scripts/store.mjs';
+import { beginReview, saveReview, snapshot, updateTask } from '../.agents/skills/kit/scripts/store.mjs';
 import { commands } from '../.agents/skills/kit/scripts/commands.mjs';
 
 function copyKit(source, target) {
@@ -79,9 +79,10 @@ for (const git of [false, true])
     assert.equal(cli('resume').draft.phase, 'plan');
     const plan = {
       markdown: '生成中文问候',
-      deliverables: [{ id: 'D1', description: '问候文件' }],
-      scope: ['hello.txt'],
-      acceptance: ['UTF-8 中文问候'],
+      contract: {
+        kind: 'modify', deliverables: [{ id: 'D1', description: '问候文件' }],
+        allowedChanges: ['hello.txt'], excludedChanges: [], acceptanceCriteria: ['UTF-8 中文问候'],
+      },
       baseVersion: 0,
     };
     const original = task.draft;
@@ -100,12 +101,17 @@ for (const git of [false, true])
     assert.equal(cli('list', {}, 'two').some(row => row.current), false);
     cli('use', { id: task.id });
     cli('save-plan', { ...plan, ...credentials(latest) });
-    assert.equal(cli('status').planVersion, 1);
+    const savedStatus = cli('status');
+    assert.equal(savedStatus.planVersion, 1);
+    assert.deepEqual(savedStatus.contract, plan.contract);
     assert.equal(cli('help').task.hostSessionId, 'one');
     assert.equal(cli('help').task.taskId, task.id);
     assert.equal(cli('status', {}, 'two').task, null);
     cli('use', { id: task.id }, 'two');
     assert.equal(cli('status', {}, 'two').id, task.id);
+    assert.throws(() => cli('revise-plan', { focus: '补充编码' }));
+    const planTicket = beginReview(root, task.id, 'plan');
+    saveReview(root, task.id, 'plan', planTicket, { markdown: '核对问候文件的 UTF-8 编码。', status: 'passed', findings: [] });
     const revision = cli('revise-plan', { focus: '补充编码' });
     cli('save-plan', { ...plan, markdown: '生成 UTF-8 问候', ...credentials(revision) });
     assert.equal(cli('status').planVersion, 2);
@@ -167,6 +173,14 @@ for (const git of [false, true])
     assert.equal(finished.status, 'passed');
     assert.equal(finished.coverage.complete, true);
     assert.equal(cli('status').lastFileReview.remaining, 0);
+    const extra = join(root, 'next-round-input.txt');
+    writeFileSync(extra, '补充资料');
+    const suggestion = cli('$kit-plan', { focus: '参考新增资料' });
+    assert.equal(suggestion.requiresReviewChoice, true);
+    assert.deepEqual(suggestion.advice.onlyAdded, ['next-round-input.txt']);
+    assert.equal(suggestion.advice.recommended, 'continue');
+    assert.equal(cli('status').draft, null);
+    rmSync(extra);
     const mixed = cli('$kit-review-result');
     const browser = { ...pagePassed.browser, status: 'failed', scenarios: [
       { steps: '提交', expected: '已保存', actual: '提示错误', status: 'failed', evidence: '错误提示' },
@@ -181,6 +195,15 @@ for (const git of [false, true])
     const stale = cli('status');
     assert.equal(stale.resultReview, 'stale');
     assert.equal(stale.nextStep, '重新评审当前交付');
+    assert.equal(cli('help').next, stale.nextCommand);
+    assert.equal(stale.nextCommand, '$kit-review-result');
+    const focus = '在原任务中采用用户选定的新方案';
+    const { advice } = cli('$kit-plan', { focus });
+    assert.equal(advice.recommended, 'review');
+    const replanned = cli('$kit-plan', { focus, skipResultReview: true, deliveryId: advice.deliveryId, choiceKey: advice.choiceKey });
+    assert.equal(replanned.phase, 'plan');
+    assert.equal(replanned.taskId, task.id);
+    assert.equal(replanned.focus, focus);
 
     // Partial upgrades must be diagnosed even when only a thin entry is missing.
     rmSync(join(skills, 'kit-unlock', 'SKILL.md'));
