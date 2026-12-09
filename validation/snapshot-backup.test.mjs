@@ -9,7 +9,7 @@ import { createTask, readTask, savePlan, snapshot, statusGates, taskDir } from '
 import { execute, reconcile } from '../.agents/skills/kit/scripts/runner.mjs';
 
 function workspace(t) {
-  const root = fs.mkdtempSync(path.join(tmpdir(), 'kit-backup-'));
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(tmpdir(), 'kit-backup-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const id = createTask(root, 'Edit a note', 'backup-tests');
   const dir = taskDir(root, id);

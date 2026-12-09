@@ -113,7 +113,7 @@ try {
   const { captureSnapshot } = await import(pathToFileURL(path.join(ref.root, '.claude/scripts/file-snapshot.mjs')));
   const { snapshot } = await import(pathToFileURL(path.join(skills, 'kit/scripts/snapshot.mjs')));
   for (const [side, capture] of [['reference', captureSnapshot], ['codex', snapshot]]) {
-    const dir = fs.mkdtempSync(path.join(ref.parent, 'snapshot-'));
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(ref.parent, 'snapshot-')));
     const seed = path.join(dir, 'guide.md');
     fs.writeFileSync(seed, 'baseline');
     const originalOpen = fs.openSync;
