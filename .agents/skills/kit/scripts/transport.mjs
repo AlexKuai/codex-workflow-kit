@@ -173,7 +173,7 @@ class AppServer {
     let timer;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { method, threadId: params?.threadId, resolve, reject });
-      timer = setTimeout(() => {
+      if (timeoutMs !== null) timer = setTimeout(() => {
         const error = new Error('Codex timed out waiting for ' + method);
         if (interrupting) {
           this.pending.delete(id);
@@ -371,7 +371,7 @@ function approvalPolicy(value) {
   return { granular: { ...rule, request_permissions: rule.request_permissions ?? false, skill_approval: rule.skill_approval ?? false } };
 }
 
-async function hostApprovals(server, cwd, mode, writing) {
+async function activeHostContext(server, cwd, writing, requireReadScope) {
   const id = process.env.CODEX_THREAD_ID;
   if (!uuid7.test(id ?? '')) throw approvalBlocked('Cannot verify the active host thread for approval inheritance.');
   const host = await server.request('thread/read', { threadId: id, includeTurns: false }).catch(() => {
@@ -390,10 +390,15 @@ async function hostApprovals(server, cwd, mode, writing) {
   if (!(writing ? ['danger-full-access', 'workspace-write'] : ['danger-full-access', 'workspace-write', 'read-only']).includes(context.sandbox_policy?.type)) {
     throw approvalBlocked('Blocked by the active host sandbox: insufficient access for the requested stage.');
   }
-  if (context.file_system_sandbox_policy != null) {
+  if (requireReadScope || context.file_system_sandbox_policy != null) {
     try { checkHostScope(record, cwd, writing); }
     catch { throw approvalBlocked('The active host filesystem policy does not grant reproducible workspace access.'); }
   }
+  return context;
+}
+
+async function hostApprovals(server, cwd, mode, writing, requireReadScope) {
+  const context = await activeHostContext(server, cwd, writing, requireReadScope);
   const policy = approvalPolicy(context.approval_policy);
   const route = reviewer(context.approvals_reviewer);
   if (!policy || !route || (mode === 'auto' && route !== 'auto_review')) {
@@ -406,6 +411,45 @@ async function hostApprovals(server, cwd, mode, writing) {
     request_permissions: false, skill_approval: false,
   } };
   return { approvalPolicy: effective, approvalsReviewer: route };
+}
+
+// A standalone RPC has no parent turn or approval flow. Verify the active
+// host separately, then narrow its filesystem rights for every invocation.
+export async function withVerificationSandbox(root, cwd, sourceProbe, copyProbe, work, { timeoutMs, signal } = {}) {
+  return withServer({ cwd, timeoutMs, signal }, async (server, info) => {
+    const context = await activeHostContext(server, root, true, true);
+    const { config } = await server.request('config/read', { cwd: root });
+    if (config.sandbox_mode === 'read-only') throw Error('Configured sandbox is read-only.');
+    const entries = context.file_system_sandbox_policy?.entries ?? [];
+    const parent = path.dirname(path.dirname(cwd));
+    const writableTemp = entries.some(e => e.access === 'write' && (
+      (e.path?.type === 'path' && sameWorkspace(e.path.path, parent)) ||
+      (e.path?.type === 'special' && (e.path.value?.kind === 'tmpdir' ||
+        (e.path.value?.kind === 'slash_tmp' && sameWorkspace(parent, '/tmp'))))));
+    if (context.sandbox_policy.type !== 'danger-full-access' && !writableTemp) throw Error('Host does not grant writing the temporary copy.');
+    const sandboxPolicy = { type: 'workspaceWrite', writableRoots: [cwd], networkAccess: false,
+      excludeTmpdirEnvVar: true, excludeSlashTmp: true };
+    const execute = command => server.request('command/exec', { command, cwd, sandboxPolicy,
+      env: { NODE_OPTIONS: null, NODE_PATH: null, TMPDIR: cwd, TEMP: cwd, TMP: cwd, CODEX_KIT_CHILD: '1' },
+      ...(timeoutMs == null ? { disableTimeout: true } : { timeoutMs }) }, timeoutMs ?? null);
+    const proof = await execute([process.execPath, '-e', [
+      "const fs=require('node:fs');",
+      "fs.closeSync(fs.openSync(process.argv[1],'r+'));",
+      "fs.closeSync(fs.openSync(process.argv[2],'r'));",
+      "try { fs.closeSync(fs.openSync(process.argv[2],'r+')); process.exit(2); }",
+      "catch(e) { if (!['EACCES','EPERM','EROFS'].includes(e.code)) throw e; }",
+      "process.stdout.write('copy-writable/source-read-only');",
+    ].join('\n'), copyProbe, sourceProbe]);
+    if (proof.exitCode !== 0 || proof.stdout !== 'copy-writable/source-read-only') throw Error('Native sandbox did not demonstrate a writable copy and read-only source.');
+    async function checkNodeTestChildren() {
+      const result = await execute([process.execPath, '-e', [
+        "const r=require('node:child_process').spawnSync(process.execPath,['-e','process.stdout.write(\"ok\")'],{encoding:'utf8'});",
+        "if(r.error||r.status!==0||r.stdout!=='ok'){process.stderr.write(String(r.error?.code??r.status));process.exit(1)}",
+      ].join('\n')]);
+      if (result.exitCode !== 0 || result.stderr) throw Error('Node test runner child process unavailable in this sandbox: ' + (result.stderr || result.exitCode));
+    }
+    return work(execute, info.userAgent ?? 'Codex app-server', checkNodeTestChildren);
+  });
 }
 
 async function startThread(server, options) {
@@ -426,8 +470,11 @@ async function startThread(server, options) {
   // Shared threads retain the daemon's originator, so persist our own source on creation.
   if (server.channel && !threadId) params.threadSource = clientName;
   const inheritApproval = writing || options.browserReview;
-  if (inheritApproval) Object.assign(params, await hostApprovals(server, cwd, approvalMode, writing));
-  else params.approvalPolicy = 'never';
+  if (inheritApproval) Object.assign(params, await hostApprovals(server, cwd, approvalMode, writing, !!options.preflightReview));
+  else {
+    if (options.preflightReview) await activeHostContext(server, cwd, false, true);
+    params.approvalPolicy = 'never';
+  }
   const started = threadId
     ? await server.request('thread/resume', { ...params, threadId, excludeTurns: true })
     : await server.request('thread/start', params);
@@ -518,6 +565,11 @@ export async function runCodex(options) {
   options = { ...options, cwd: realpathSync.native(options.cwd) };
   return withServer(options, async server => {
     const started = await startThread(server, options);
+    if (options.preflightReview) {
+      options.prompt = await options.preflightReview(command => server.request('command/exec', {
+        command, cwd: started.cwd, sandboxPolicy: started.sandbox, timeoutMs: 15_000,
+      }), started.cwd);
+    }
     const threadId = started.thread.id;
     server.threadId = threadId;
     const details = { model: started.model, effort: started.reasoningEffort ?? options.effort,

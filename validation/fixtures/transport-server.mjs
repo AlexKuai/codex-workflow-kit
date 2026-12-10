@@ -1,6 +1,6 @@
 import { createInterface } from 'node:readline';
 import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { daemonFixture } from './daemon-channel.mjs';
@@ -102,6 +102,15 @@ for await (const line of createInterface({ input: endpoint.input })) {
         tools: scenario === 'leaky' ? { send_mail: {} } : {} }, ...(browser ? [{ name: 'playwright',
         runtimeStatus: scenario === 'native-browser-offline' ? 'failed' : 'notStarted', tools: { browser_snapshot: {} } }] : [])], nextCursor: null });
       break;
+    case 'command/exec': {
+      if (scenario === 'material-denied') reply({ exitCode: 1, stdout: '', stderr: 'KIT_MATERIAL open EPERM' });
+      else {
+        const [bin, ...args] = params.command;
+        const { status: exitCode, stdout, stderr } = spawnSync(bin, args, { cwd: params.cwd, encoding: 'utf8' });
+        reply({ exitCode, stdout, stderr });
+      }
+      break;
+    }
     case 'turn/start':
       if (scenario === 'lost-ack') process.exit(7);
       reply({ turn: { id: turnId } });

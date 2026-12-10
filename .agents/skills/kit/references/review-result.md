@@ -1,6 +1,6 @@
 # 成果评审
 
-主会话等待独立评审回执。中断后用 $kit-resume 接续原线程和票据。
+主会话在派发前用 `verify-check` 为需写文件的已授权测试和 README 示例取得副本实跑回执；按[命名检查](named-checks.md "checks")核对用法。然后等待独立评审回执。中断后用 $kit-resume 接续原线程和票据。
 
 按材料索引分页读完计划、交付、关注点、已答问题、上轮发现和逐文件清单。`plan.markdown` 含发布文本及评审处置，`plan.body` 为方案正文。逐项对照 `plan.contract` 的交付 ID、允许或排除的变化、验收条件和执行报告。遇到 `delivery.contractWarnings`，核实调查中为何发生变更或修改任务为何零变更，在 `changeAssessment` 记录证据和结论。`coverage.issues` 有快照缺口时保留 `incomplete`。关注点决定优先顺序。用户明确限定范围时记录原话和排除的路径。
 
@@ -28,7 +28,7 @@
 
 代码评审中的单项示例：`{"description":"数据与状态","status":"failed","evidence":"counter.mjs:8 每次将计数设为 1，连续点击两次仍为 1，见 R1。" }`。网页应实测却受阻时填 `required:true,status:"blocked"` 并说明原因。
 
-发现分类为范围内缺陷 `defect`、环境 `environment`、测试问题 `test`、建议 `suggestion`。用户明确批准范围内建议时在该项保存 `approval:{inScope:true,userRequest:"批准原话",deliverableId:"D1",scopeEvidence:"对应的允许范围与排除项"}`。普通建议省略此字段，越界需求转入规划。
+范围内缺陷 `defect`、环境 `environment`、测试问题 `test`、建议 `suggestion` 共用唯一编号 `R1`、`R2` 等。用户明确批准范围内建议时填 `approval:{inScope:true,userRequest:"批准原话",deliverableId:"D1",scopeEvidence:"对应的允许范围与排除项"}`。普通建议省略此字段，越界需求转入规划。
 
 按保存的 status 报告结论。同一交付和工作区继续评审时保留原缺陷编号。修复后在 checks 或正文记录已修复编号和复测证据，findings 的 defect 只列本次仍存在的缺陷。新问题用新编号；改变旧缺陷结论时沿用原编号，填 `reassesses:"R1"`（本项编号）并在 evidence 说明依据。旧报告按原文查看。新一轮从新草稿取证；票据因文件变化失效时调用 `restart-review`，在新版本重新取证后保存。
 

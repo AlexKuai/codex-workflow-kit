@@ -22,6 +22,8 @@ export function reviewCheckSections(files, checks = []) {
 
 // Structured output uses nullable fields for optional evidence.
 const text = { type: 'string' };
+const canonicalId = /^R[1-9]\d*$/u;
+const findingId = { type: 'string', pattern: canonicalId.source };
 const choice = (...values) => ({ type: 'string', enum: values });
 const list = items => ({ type: 'array', items });
 const record = properties => ({ type: 'object', properties, required: Object.keys(properties), additionalProperties: false });
@@ -31,8 +33,8 @@ const inspection = record({ status: choice('reviewed', 'partial', 'unread', 'not
   scope: nullable(text), tool: nullable(text), reason: nullable(text) });
 export const resultReviewSchema = record({
   status: choice('passed', 'changes-requested', 'incomplete'), markdown: text,
-  findings: list(record({ id: text, kind: choice('defect', 'test', 'environment', 'suggestion'), blocking: { type: 'boolean' },
-    severity: choice('low', 'medium', 'high', 'critical'), description: text, evidence: text, reassesses: nullable(text), approval: nullable(record({ inScope: { type: 'boolean' },
+  findings: list(record({ id: findingId, kind: choice('defect', 'test', 'environment', 'suggestion'), blocking: { type: 'boolean' },
+    severity: choice('low', 'medium', 'high', 'critical'), description: text, evidence: text, reassesses: nullable(findingId), approval: nullable(record({ inScope: { type: 'boolean' },
       userRequest: text, deliverableId: text, scopeEvidence: text })) })),
   coverage: list(record({ path: text, status: choice('reviewed', 'partial', 'unread', 'excluded'), evidence: text,
     fileRole: choice('code', 'non-code', 'unknown'),
@@ -67,8 +69,8 @@ export function interruptedResultReport(run, observations, root) {
   return resultReviewReport(report, run, observations, root);
 }
 
-export function resultReviewReport(input, run, observations = [], root) {
-  const report = validateReport(input, !!run.reviewMaterials);
+export function resultReviewReport(input, run, observations = [], root, task) {
+  const report = validateReport(structuredClone(input), !!run.reviewMaterials, task);
   if (run.skippedPlanReview) {
     const checks = report.checks.filter(check => check.description === requirementCheck);
     if (checks.length !== 1 || checks[0].status === 'not-applicable') {
@@ -76,6 +78,16 @@ export function resultReviewReport(input, run, observations = [], root) {
       report.checks = [...report.checks.filter(row => row.description !== requirementCheck), check];
       report.status = 'incomplete';
     }
+  }
+  delete report.verificationOutcomes;
+  if (run.verificationOutcomes?.length) {
+    report.verificationOutcomes = structuredClone(run.verificationOutcomes);
+    for (const result of run.verificationOutcomes) {
+      report.checks.push({ description: '副本验证 · ' + result.name, status: result.status,
+        evidence: 'receipt ' + result.receiptHash + '，退出码 ' + (result.exitCode ?? '未知') });
+    }
+    if (run.verificationOutcomes.some(row => row.status === 'blocked')) report.status = 'incomplete';
+    else if (report.status === 'passed' && run.verificationOutcomes.some(row => row.status === 'failed')) report.status = 'changes-requested';
   }
   delete report.reviewerCommandChecks;
   if (run.projectChecks?.length) {
@@ -118,7 +130,39 @@ export function resultReviewReport(input, run, observations = [], root) {
   return report;
 }
 
-function validateReport(report, requireSeverity) {
+function normalizeFindingIds(report, task) {
+  delete report.findingIdRepairs;
+  const submitted = new Set(report.findings.map(f => f.id));
+  if (submitted.size !== report.findings.length) throw Error('成果评审发现编号重复，无法区分对应问题。');
+  // A fix target can outlive the latest review when a later receipt omits a resolved defect.
+  const fix = task?.delivery?.action === 'fix' && task.runs?.findLast(run => run.id === task.delivery.id);
+  const reserved = new Set([...submitted, ...(task?.resultReview?.findings ?? []).map(f => f.id), ...(fix?.ids ?? [])]);
+  let next = 1;
+  const aliases = [];
+  for (const finding of report.findings) {
+    if (typeof finding.id !== 'string') throw Error('发现编号必须为 R 加正整数。');
+    if (finding.reassesses != null && (finding.reassesses !== finding.id || !canonicalId.test(finding.id))) {
+      throw Error('重新认定问题时，id 和 reassesses 必须保留同一个 R 编号。');
+    }
+    if (canonicalId.test(finding.id)) continue;
+    const match = /^[A-Za-z]([1-9]\d*)$/u.exec(finding.id);
+    if (!match) throw Error('发现编号必须为 R 加正整数。');
+    let replacement = 'R' + match[1];
+    if (reserved.has(replacement)) {
+      while (reserved.has('R' + next)) next++;
+      replacement = 'R' + next++;
+    }
+    reserved.add(replacement);
+    aliases.push({ from: finding.id, to: replacement });
+    finding.id = replacement;
+  }
+  if (aliases.length) {
+    report.findingIdRepairs = aliases;
+    report.markdown += '\n\n发现编号对照：' + aliases.map(({ from, to }) => from + ' → ' + to).join('，') + '。';
+  }
+}
+
+function validateReport(report, requireSeverity, task) {
   const nonempty = (s) => typeof s === 'string' && !!s.trim();
   if (
     !['passed', 'changes-requested', 'incomplete'].includes(report.status) ||
@@ -128,9 +172,9 @@ function validateReport(report, requireSeverity) {
     !report.checks.length
   )
     throw Error('成果报告缺少结论、检查记录或发现清单');
+  normalizeFindingIds(report, task);
   for (const f of report.findings)
     if (
-      !/^R[1-9]\d*$/.test(f.id) ||
       !['defect', 'environment', 'test', 'suggestion'].includes(f.kind) ||
       ((requireSeverity || f.severity !== undefined) && !['low', 'medium', 'high', 'critical'].includes(f.severity)) ||
       !nonempty(f.description) ||

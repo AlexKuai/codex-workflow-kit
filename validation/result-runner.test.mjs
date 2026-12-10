@@ -188,6 +188,35 @@ test('a continued reviewer receives its own checkpoint and immutable ticket', as
   assert.equal(recovery.review.status, 'passed');
 });
 
+test('a recovered E1 environment finding keeps its evidence beside the carried R1 defect', async t => {
+  const { root, id } = await delivered(t);
+  const defect = { id: 'R1', kind: 'defect', blocking: true, severity: 'high', description: 'Incorrect output',
+    evidence: 'The note lists the wrong filename.' };
+  await execute(root, id, 'review-result', {}, { inspect, transport: async o => {
+    await o.onThread('first-reviewer', settings);
+    return { threadId: 'first-reviewer', ...settings,
+      text: JSON.stringify({ ...report, status: 'incomplete', findings: [defect] }) };
+  } });
+  await assert.rejects(execute(root, id, 'review-result', {}, { inspect, transport: async o => {
+    await o.onThread('second-reviewer', settings);
+    o.onTurnSending();
+    o.onTurnAcknowledged('second-turn');
+    throw Error('disconnected');
+  } }), /disconnected/);
+  const environment = { id: 'E1', kind: 'environment', blocking: true, severity: 'medium',
+    description: 'The service is unavailable.', evidence: 'Service log E1: startup failed.' };
+  const receipt = { ...report, status: 'incomplete', findings: [environment], checks: [...report.checks,
+    { description: 'Verify service', status: 'blocked', evidence: environment.evidence }] };
+  const recovered = await recoverReview(root, id, { readTurn: async () => ({ status: 'completed',
+    turnId: 'second-turn', text: JSON.stringify(receipt) }), transport: () => assert.fail('unexpected review dispatch') });
+  assert.ok(recovered.review, recovered.evidence?.receiptError);
+  assert.equal(recovered.review.status, 'incomplete');
+  assert.equal(recovered.review.receiptSource, 'child-history');
+  assert.deepEqual(recovered.review.findings, [{ ...environment, id: 'R2' }, defect]);
+  assert.deepEqual(readTask(root, id).resultReview.findingIdRepairs, [{ from: 'E1', to: 'R2' }]);
+  assert.match(recovered.review.markdown, /E1 → R2/);
+});
+
 for (const turnStatus of ['failed', 'interrupted']) {
   test('a native approval refusal and terminal '+turnStatus+' produce an incomplete receipt with the original evidence', async t => {
     const { root, id } = await delivered(t);

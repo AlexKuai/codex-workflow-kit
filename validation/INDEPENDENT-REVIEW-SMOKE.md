@@ -28,3 +28,14 @@
 - 独立线程通读了变更文件 `counter.mjs`，比对前后备份并沿 `index.html:11` 核对调用。它从 README 找到 `node check-counter.mjs`，在项目根目录执行，退出码为 0。它另行断言连续调用的结果，实际得到 `[0,1,1]`，退出码为 1。原生工具记录显示两项命令在 11:10:07 UTC 返回结果，首次 Playwright 导航在 11:10:12 UTC 发起。
 - 同一页面的三次快照记录了初始值 0 和两次点击后的 1、1。正式回执来源为 `child-response`，结论为 `changes-requested`。覆盖清单完整，仅列交付变更 `counter.mjs`。调用方、README 及项目检查为辅助证据。
 - “原始需求逐项核对”记录了计划遗漏的第二次点击及实际交付偏差。R1 定位到 `counter.mjs:2` 的固定返回值，说明第二次起始终停在 1，并指出改为 `current + 1` 后复测两次点击。R2 单独记录现有检查只覆盖首击的缺口。
+
+## 中文材料路径与计数器复核
+
+2026-12-10，Windows、Node.js 22.22.0、Codex CLI 0.175.0。材料探针在含中文和空格的临时项目中使用独立读取器，目标为 `.codex-workflow/tasks/probe/材料.json`。测试文件按 UTF-8 写入，内容为 `{"binding":{},"sections":{"plan":"中文读写验收"}}`，预期 SHA-256 为 `24900fb9168648c01440e687e4b33dd92d0ba091bac8e73ac6a0bef822f146fd`。
+
+- 用 `codex sandbox --cd <项目> --permission-profile :read-only --include-managed-config -- node <读取器> <材料> <指纹> --probe` 运行原生沙箱，再用本机 App Server 的 `command/exec` 传相同参数、项目目录与 `readOnly` 策略。两次均返回预期 SHA-256，退出码 0。
+- 用 `node --test validation/review-materials.test.mjs validation/transport.test.mjs validation/exec-transport.test.mjs` 复验旧路径缺失时的单次回退、拒绝读取、错误指纹及失活宿主。回归注入的 `EPERM` / `EACCES` 不会触发搬运或重试。
+- 在另一个临时项目中以原生宿主运行当前分支的 Kit CLI。任务 `9e987d63-bf8b-44a6-8b84-6cbae4a1b3b3` 通过 `new`、`save-plan`、`implement`、`finish-write` 归档单文件计数器，计划 v1、交付 `completed`。随后调用 `review-result`，指定 `browserRequired:true`、`browserReview:true` 及唯一测试地址 `http://127.0.0.1:3475/`。
+- 主持侧 Playwright MCP 在隔离标签页打开同一交付。02:24:14、02:24:25、02:24:35 UTC 的可访问性快照分别显示初始值 0、首次点击 Add 后的 1、再次点击后的 2。浏览器控制台仅报告站点图标请求返回 404。
+- 本机的外层 Windows 沙箱首次启动 Kit 的 App Server 子进程时返回 `spawn EPERM`。恢复同一原生宿主后，仅对指定的公开 `review-result --input <本任务请求>` 和模型校准命令使用平台的一次性审批。宿主从本轮原生记录核实并保存 `gpt-6.2-astra / high`，正式评审保持只读。
+- 独立运行 `f5346f1e-e9db-48b0-b4f9-0fb1da382a39` 的实际模型与宿主一致。02:28:53、02:29:05、02:29:13 UTC 的三份快照分别记录 0、1、2。子线程完成开页、快照、点击、快照、点击、快照、关页七次 Playwright 调用。`index.html` 登记为已读，覆盖完整，发现 0 条。正式回执来源 `child-response`，成果评审和必需浏览器场景均为 `passed`。报告文件为 `review-result-a4b1cafe-5e56-4bf7-9e49-094b3781e799.md`。

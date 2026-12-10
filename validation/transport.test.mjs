@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inspectCodex, nativeCommand, readChildTurn, runCodex } from '../.agents/skills/kit/scripts/transport.mjs';
+import { preflightReviewMaterials, publishReviewMaterials } from '../.agents/skills/kit/scripts/review-materials.mjs';
 import { fixtureHost } from './fixtures/host-record.mjs';
 
 const fixture = fileURLToPath(new URL('./fixtures/transport-server.mjs', import.meta.url));
@@ -98,6 +99,34 @@ test('review requests read-only isolation, forwards real answers and reads the c
   assert.equal(thread.approvalPolicy, 'never');
   assert.deepEqual(wire.find(m => m.id === 'ask').result, { answers: { flavor: { answers: ['vanilla'] } } });
   assert.deepEqual(wire.find(m => m.method === 'turn/start').params.outputSchema, schema);
+});
+
+for (const mode of ['readable', 'material-denied', 'inactive']) test('indexed review preflight before turn: ' + mode, async t => {
+  const { options, host, messages } = await setup(t, mode);
+  const descriptor = publishReviewMaterials(options.cwd, { id: '临时 项目' }, {}, { plan: 'Review this file' });
+  const file = path.join(options.cwd, descriptor.file);
+  const source = { ...descriptor, file, reader: fileURLToPath(new URL('../.agents/skills/kit/scripts/review-materials.mjs', import.meta.url)) };
+  host.write({ settings: { ...host.context, file_system_sandbox_policy: { kind: 'restricted', entries: [
+    { access: 'read', path: { type: 'special', value: { kind: 'root' } } },
+  ] } }, tail: mode === 'inactive' ? [{ type: 'event_msg', payload: { type: 'task_complete', turn_id: host.context.turn_id } }] : [] });
+  const review = runCodex({ ...options, preflightReview: async execute => {
+    await preflightReviewMaterials(source, file, execute);
+    return options.prompt;
+  } });
+  if (mode === 'readable') await review;
+  else await assert.rejects(review, mode === 'material-denied' ? /open.*EPERM.*kit-resume/ : /active host/);
+  const wire = await messages();
+  const probe = wire.find(message => message.method === 'command/exec');
+  if (mode === 'inactive') assert.equal(probe, undefined);
+  else {
+    assert.deepEqual(probe.params.sandboxPolicy, { type: 'readOnly', writableRoots: [] });
+    assert.equal(probe.params.outputBytesCap, undefined);
+    assert.equal(probe.params.cwd, await realpath(options.cwd));
+    assert.deepEqual(probe.params.command, [process.execPath, source.reader, file, descriptor.sha256, '--probe']);
+  }
+  const turn = wire.findIndex(message => message.method === 'turn/start');
+  if (mode === 'readable') assert.ok(turn > wire.indexOf(probe));
+  else assert.equal(turn, -1);
 });
 
 test('withdrawal suppresses a late callback and only withdraws the matching typed request ID and thread', async t => {

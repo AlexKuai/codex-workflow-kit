@@ -13,8 +13,9 @@ import { projectTransport } from './project-config.mjs';
 import { commandEvidence, matchesCommand, sameCommandWorkspace } from './command-evidence.mjs';
 import { completeReport, deliverySchema, deliveryWithChecks, validateShape } from './delivery-report.mjs';
 import { interruptedResultReport, requirementCheck, resultReviewReport, resultReviewSchema } from './result-review.mjs';
-import { materialBinding, publishReviewMaterials, verifyReviewMaterials } from './review-materials.mjs';
+import { materialBinding, preflightReviewMaterials, publishReviewMaterials, verifyReviewMaterials } from './review-materials.mjs';
 import { projectChecksView } from './named-checks.mjs';
+import { verificationReceipts } from './isolated-verification.mjs';
 import { addQuestions, promptDecisions, submittedAnswers } from './questions.mjs';
 export { addQuestions } from './questions.mjs';
 
@@ -124,6 +125,8 @@ function stagePayload(action, state, options) {
   }
   if (action === 'review-result') {
     const { abandonedReview, ...delivery } = state.delivery;
+    const receipts = verificationReceipts(state, options.ticket?.hash, options.projectChecks?.checks ?? []);
+    if (receipts.length) payload.verifiedChecks = receipts;
     Object.assign(payload, { delivery, skippedPlanReview: state.run.skippedPlanReview, ticket: options.ticket, coverage: state.draft.coverage,
       previousFindings: state.resultReview?.findings, taskDirectory: options.taskDirectory,
       backupReader: { module: new URL('./snapshot-backup.mjs', import.meta.url).href,
@@ -173,9 +176,11 @@ function promptFor(action, state, options) {
     action === 'review-result' && payload.sections.includes('skippedPlanReview') &&
       '本次实施明确跳过计划评审。逐项对照原始需求、补充要求和已答决策，分别核对计划覆盖及实际交付证据。在 checks 中提交一项 description 为「' + requirementCheck +
       '」的检查，evidence 写明各项是否遗漏及依据。发现遗漏记 failed 并列出发现，证据不足记 blocked，全部覆盖记 passed。',
+    action === 'review-result' && payload.sections.includes('verifiedChecks') &&
+      '逐项核验 verifiedChecks 中与当前交付绑定的副本实跑回执。比较命令、断言、实际退出码与输出。已覆盖的步骤直接引用回执，剩余步骤仍须验收；回执不能代替浏览器 MCP 证据。',
     options.projectChecks && (action === 'review-plan'
       ? '核对计划是否覆盖配置的命名检查。配置错误时记录其影响。'
-      : '在项目根目录按配置的 command 参数独立运行每项检查，遵守当前沙箱、权限和只读约定。namedChecks 逐项原样记录 name、command、实际退出码 exitCode、状态与证据。无法安全运行或没有退出码时用 skipped 或 blocked、null 和具体原因。'),
+      : '无对应副本实跑回执时，在项目根目录按配置的 command 参数独立运行检查，遵守当前沙箱、权限和只读约定。namedChecks 逐项原样记录 name、command、实际退出码 exitCode、状态与证据。无法安全运行或没有退出码时用 skipped 或 blocked、null 和具体原因。'),
     '根据实际需求、当前计划和交付物判断范围。涉及代码调查、设计、修改或修复时，先读取以下 UTF-8 文件，按十三项工程维度核对代码部分。纯文档任务按文档目标验收。工程规则文件：' +
       fileURLToPath(new URL('../references/engineering.md', import.meta.url)),
     action === 'review-result' && '涉及文档、示例、配置、二进制或混合交付时，读取交付物取证规则：' +
@@ -441,7 +446,7 @@ export async function recoverReview(root, id, deps = {}) {
       let report;
       if (resultReview) {
         assertReviewerThread(state, run.threadId);
-        const checked = resultReviewReport(parsed, run, observations, root);
+        const checked = resultReviewReport(parsed, run, observations, root, state);
         report = saveReview(root, id, 'result', issued, checked, {
           recoveredRunId: run.id, receiptSource: response === null ? 'child-history' : 'saved-response' });
       } else {
@@ -629,7 +634,16 @@ async function launchStage(root, id, action, options, deps, retry) {
   const exec = transportMode === 'exec';
   if (options.approvalMode !== undefined && !['auto', 'inherit'].includes(options.approvalMode)) throw Error('Unknown Codex approval mode.');
   if (exec && options.approvalMode === 'auto') throw Error('exec 不支持自动审批。需要自动审批时请选择 app-server。');
-  const catalog = await (deps.inspect ?? (exec ? inspectExec : inspectCodex))({ cwd: root, signal: deps.signal });
+  let catalog;
+  try {
+    catalog = await (deps.inspect ?? (exec ? inspectExec : inspectCodex))({ cwd: root, signal: deps.signal });
+  } catch (error) {
+    if (!writing && ['EPERM', 'EACCES'].includes(error.code)) {
+      throw Error('评审派发前探测 ' + transportMode + ' 失败（' + (error.syscall ?? '启动 CLI') + '，' +
+        error.code + '）。请核对启动权限后重试 $kit-' + action + '。', { cause: error });
+    }
+    throw error;
+  }
   const hostThreadId = process.env.CODEX_THREAD_ID;
   const saved = initial.model;
   const confirmedHere = hostThreadId && saved?.hostThreadId === hostThreadId && ['confirmed', 'session'].includes(saved.source);
@@ -727,6 +741,10 @@ async function launchStage(root, id, action, options, deps, retry) {
       const sections = stagePayload(action, s, { ticket, taskDirectory: dir, focus: s.run.focus,
         reviewScope: ticket.reviewScope, reviewRunId: sourceRun?.id, checkpoints: s.run.reviewCheckpoints,
         projectChecks: hasChecks || configured.error ? configured : undefined });
+      if (sections.verifiedChecks?.length) {
+        s.run.verificationOutcomes = sections.verifiedChecks.map(({ name, receiptHash, status, exitCode }) =>
+          ({ name, receiptHash, status, exitCode }));
+      }
       s.run.reviewMaterials = publishReviewMaterials(dir, s.run, ticket, sections);
       reviewPromptInput = reviewInput(dir, s.run, ticket, sections);
     }
@@ -769,6 +787,8 @@ async function launchStage(root, id, action, options, deps, retry) {
         throw Error('原评审线程尚不能接续：' + history.status);
       }
     }
+    const renderPrompt = reviewInput => promptFor(action, launch, { ...options, reviewInput, focus: run.focus,
+      reviewScope: ticket?.reviewScope, ids: run.ids, projectChecks: hasChecks || configured.error ? configured : undefined });
     const result = await (deps.transport ?? (exec ? runExec : runCodex))({
       cwd: root,
       model: selected.id,
@@ -778,8 +798,12 @@ async function launchStage(root, id, action, options, deps, retry) {
       resultReview,
       browserReview: run.browserReview,
       browserOutputDir: run.browserReview ? join(taskDir(root, id), run.id + '.browser') : undefined,
-      prompt: promptFor(action, launch, { ...options, reviewInput: reviewPromptInput, focus: run.focus, reviewScope: ticket?.reviewScope, ids: run.ids,
-        projectChecks: hasChecks || configured.error ? configured : undefined }),
+      prompt: renderPrompt(reviewPromptInput),
+      preflightReview: reviewPromptInput && (async (executeProbe, physicalRoot) => {
+        const projectFile = join(taskDir(physicalRoot, id), run.reviewMaterials.file);
+        const file = await preflightReviewMaterials(reviewPromptInput.materials, projectFile, executeProbe);
+        return renderPrompt({ ...reviewPromptInput, materials: { ...reviewPromptInput.materials, file } });
+      }),
       approvalMode: run.approvalMode,
       schema: resultReview ? resultReviewSchema : writing ? (hasChecks ? deliveryWithChecks : deliverySchema) : planReviewSchema(ticket, run),
       signal: deps.signal,
@@ -857,7 +881,7 @@ async function launchStage(root, id, action, options, deps, retry) {
       report = deliveryRecord(root, id, current.run, current.plan.contract, parsed, null, 'child-response');
       report.artifact = saveFile(root, id, runId + '.md', parsed.markdown);
     } else if (resultReview) {
-      const checked = resultReviewReport(parsed, current.run, current.run.observedItems, root);
+      const checked = resultReviewReport(parsed, current.run, current.run.observedItems, root, current);
       report = saveReview(root, id, 'result', ticket, checked, { receiptSource: 'child-response' });
     } else {
       validateShape(parsed, planReviewSchema(ticket, run));

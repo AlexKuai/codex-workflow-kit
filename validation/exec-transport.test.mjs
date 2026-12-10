@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { inspectExec, requireExecSettings, runExec } from '../.agents/skills/kit/scripts/exec-transport.mjs';
+import { preflightReviewMaterials, publishReviewMaterials } from '../.agents/skills/kit/scripts/review-materials.mjs';
 
 const command = [process.execPath, fileURLToPath(new URL('./fixtures/exec-cli.mjs', import.meta.url))];
 const schema = { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'], additionalProperties: false };
@@ -109,6 +110,26 @@ test('fail closed before dispatch for scope, MCP, auto-approval and resumption',
   await assert.rejects(runExec({ ...opts, threadId:'foreign' }), /专用子线程/);
   await assert.rejects(runExec({ ...opts, approvalMode:'auto' }), /never/);
   assert.equal(sent, 0);
+});
+
+test('exec verifies the indexed material in its native read-only sandbox before sending a turn', async t => {
+  const f = fixture(t, 'ok');
+  const descriptor = publishReviewMaterials(f.cwd, { id: '临时 任务' }, {}, { plan: 'Review this file' });
+  const file = path.join(f.cwd, descriptor.file);
+  const source = { ...descriptor, file, reader: fileURLToPath(new URL('../.agents/skills/kit/scripts/review-materials.mjs', import.meta.url)) };
+  let sent = 0;
+  const options = { ...f.options, onTurnSending: () => sent++, preflightReview: async (execute, cwd) => {
+    assert.equal(cwd, f.cwd);
+    await preflightReviewMaterials(source, file, execute);
+    return f.options.prompt;
+  } };
+  f.host('read-only', true);
+  await assert.rejects(runExec(options), /读写权限/);
+  f.host('read-only');
+  await runExec(options);
+  fs.writeFileSync(file, '{}');
+  await assert.rejects(runExec(options), /SHA-256.*kit-resume/);
+  assert.equal(sent, 1);
 });
 
 for (const mode of ['no-record', 'foreign', 'changed-model']) test('actual settings come only from exact native record: ' + mode, async t => {

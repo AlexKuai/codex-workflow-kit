@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -6,7 +7,12 @@ const args = process.argv.slice(2);
 const flag = name => args[args.indexOf(name) + 1];
 const mode = process.env.KIT_TEST_EXEC;
 const cwd = process.cwd();
-if (args.includes('--version')) {
+if (args[0] === 'sandbox') {
+  if (flag('--cd') !== cwd || flag('--permission-profile') !== ':read-only' || !args.includes('--include-managed-config')) process.exit(2);
+  const [bin, ...argv] = args.slice(args.indexOf('--') + 1);
+  const child = spawnSync(bin, argv, { stdio: 'inherit' });
+  process.exit(child.status ?? 1);
+} else if (args.includes('--version')) {
   console.log('codex-cli-exec 0.174.0');
 } else if (args.includes('list')) {
   console.log(JSON.stringify([{ name: 'fixture', enabled: mode === 'active-mcp' || !args.includes('mcp_servers.fixture.enabled=false') }]));

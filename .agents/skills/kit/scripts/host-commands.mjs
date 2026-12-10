@@ -85,6 +85,66 @@ export function closeCommandWindow(root, run) {
   delete run.commandWindow;
 }
 
+// Existing deliveries include native host timestamps even when the project did
+// not configure named checks. Match only the requested argv, never export the
+// transcript or unrelated commands.
+export function deliveryRanCommands(root, run, commands) {
+  if (run?.executor !== 'host' || (run.answerHostSessionId && run.answerHostSessionId !== run.hostThreadId)) return false;
+  const start = Date.parse(run.startedAt), end = Date.parse(run.finishedAt);
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return false;
+  let fd;
+  try {
+    fd = openSync(sessionFile(run.hostThreadId, true), 'r');
+    let next = 0;
+    let meta;
+    for (const { type, payload } of records(fd, 0, fstatSync(fd).size)) {
+      if (type === 'session_meta') {
+        if (meta || payload.id !== run.hostThreadId || !sameCommandWorkspace(payload.cwd, root)) return false;
+        meta = true;
+      }
+      const item = payload?.item;
+      if (!meta || type !== 'event_msg' || payload.type !== 'item_completed' ||
+          payload.thread_id !== run.hostThreadId || item?.type !== 'CommandExecution' ||
+          !Number.isSafeInteger(payload.started_at_ms) || !Number.isSafeInteger(payload.completed_at_ms) ||
+          payload.started_at_ms < start || payload.completed_at_ms > end || payload.started_at_ms > payload.completed_at_ms ||
+          !sameCommandWorkspace(item.cwd, root) || !['completed', 'failed'].includes(item.status) ||
+          !Number.isSafeInteger(item.exit_code)) continue;
+      if (next < commands.length && matchesCommand({ argv: item.command }, commands[next])) next++;
+    }
+    return next === commands.length;
+  } catch { return false; }
+  finally { if (fd !== undefined) closeSync(fd); }
+}
+
+export function userAuthorizedVerification(root, host, spec) {
+  let fd;
+  try {
+    fd = openSync(sessionFile(host, true), 'r');
+    let active = false, authorized = false, meta = false;
+    for (const { type, payload } of records(fd, 0, fstatSync(fd).size)) {
+      if (type === 'session_meta') {
+        if (meta || payload.id !== host || !sameCommandWorkspace(payload.cwd, root)) return false;
+        meta = true;
+      }
+      if (type !== 'event_msg' || !meta) continue;
+      if (payload.type === 'task_started') { active = true; authorized = false; }
+      if (['task_complete', 'turn_aborted'].includes(payload.type)) active = false;
+      if (!active || payload.type !== 'user_message' || typeof payload.message !== 'string') continue;
+      // An explicitly supplied command specification on its own line. Match
+      // parsed fields, not a substring in tool output or an assistant message.
+      for (const line of payload.message.split(/\r?\n/)) {
+        if (!line.startsWith('kit-verify ')) continue;
+        try {
+          const request = JSON.parse(line.slice('kit-verify '.length));
+          if (request.name === spec.name && JSON.stringify(request.commands ?? [request.command]) === JSON.stringify(spec.commands)) authorized = true;
+        } catch { /* Other lines do not authorize these arguments. */ }
+      }
+    }
+    return active && authorized;
+  } catch { return false; }
+  finally { if (fd !== undefined) closeSync(fd); }
+}
+
 export function hostCommandEvidence(root, run, rows) {
   const windows = [...(run.commandWindows ?? []), readWindow(root, run.commandWindow, run.projectChecks)];
   const { summary, log } = commandEvidence(windows.flatMap(window => window ?? []), run.projectChecks);
