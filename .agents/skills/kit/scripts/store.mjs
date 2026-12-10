@@ -1384,9 +1384,18 @@ function continueFindings(previous, issued, findings, checks, isFix) {
     if (!item && isFix && checks?.some(check => check.description === '复核 ' + defect.id &&
         check.status === 'passed' && typeof check.evidence === 'string' && check.evidence.trim())) continue;
     if (!item) merged.push(defect);
-    else if (item.reassesses !== defect.id &&
+    else if (isFix && item.kind === defect.kind && item.blocking && defect.blocking && item.reassesses == null &&
+        defect.paths?.length && defect.paths.every(path => item.paths?.includes(path)) &&
+        (item.kind === 'environment' || checks?.some(check => check.description === '复核 ' + defect.id &&
+          ['failed', 'blocked'].includes(check.status) && typeof check.evidence === 'string' && check.evidence.trim()))) {
+      // Keep the original obligation open when its explicit recheck failed.
+      // A new description or expanded affected paths can add evidence, but
+      // cannot silently replace the original issue or mark it resolved.
+      merged[merged.indexOf(item)] = { ...item, priorOpenFinding: defect.priorOpenFinding ??
+        { token: previous.token, description: defect.description, evidence: defect.evidence } };
+    } else if (item.reassesses !== defect.id &&
         (item.kind !== defect.kind || item.description !== defect.description || item.blocking !== defect.blocking)) {
-      throw Error(defect.id + ' 已用于已确认缺陷。新问题使用新编号；重新认定该缺陷请标明 reassesses 并写明核验依据。');
+      throw Error(defect.id + ' 已用于此前的' + defect.kind + ' 发现。新问题使用新编号；改变原结论请标明 reassesses 并写明核验依据。');
     }
   }
   return merged;

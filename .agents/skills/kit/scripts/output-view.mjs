@@ -38,7 +38,7 @@ function draftReceipt(draft) {
 
 function planReceipt(plan) {
   if (!plan) return plan;
-  return { ...fields(plan, ['taskId', 'version', 'artifact', 'reviewCarriedOver', 'reviewCarryReason', 'reviewSource', 'stageModel', 'nextStep', 'nextCommand']),
+  return { ...fields(plan, ['taskId', 'version', 'artifact', 'artifactPath', 'reviewCarriedOver', 'reviewCarryReason', 'reviewSource', 'stageModel', 'nextStep', 'nextCommand']),
     dispositionCount: plan.dispositions?.length ?? 0 };
 }
 
@@ -57,7 +57,7 @@ function reportReceipt(report) {
     return item;
   });
   return { ...fields(report, ['taskId', 'id', 'action', 'kind', 'token', 'status', 'outcome', 'planVersion', 'version',
-    'artifact', 'deliveryId', 'hostExecution', 'runId', 'reviewerThreadId', 'receiptSource', 'childExecution', 'changesDetected', 'contractWarnings', 'commandSummary', 'commandLog', 'error', 'threadId', 'model', 'effort', 'stageModel', 'reviewScope', 'unreviewed', 'scopeQuestion', 'approvedSuggestionIds', 'nextStep', 'nextCommand']),
+    'artifact', 'artifactPath', 'deliveryId', 'hostExecution', 'runId', 'reviewerThreadId', 'receiptSource', 'childExecution', 'changesDetected', 'contractWarnings', 'commandSummary', 'commandLog', 'error', 'threadId', 'model', 'effort', 'stageModel', 'reviewScope', 'unreviewed', 'scopeQuestion', 'approvedSuggestionIds', 'nextStep', 'nextCommand']),
     changedFiles: report.changedFiles?.slice(0, 10), changedFileCount: report.changedFiles?.length,
     kitFilesChanged: report.kitFilesChanged?.slice(0, 10) ?? report.kitFilesChanged, kitFilesChangedCount: report.kitFilesChanged?.length,
     conclusion: preview(report.markdown),

@@ -365,3 +365,36 @@ test('symlink retargets and executable-bit-only changes appear as review obligat
   if (process.platform !== 'win32') expected.push(['script', 'permissions-changed']);
   assert.deepEqual(draft().coverage.files.map(f => [f.path, f.change]), expected);
 });
+
+test('ongoing environment failure may expand evidence for the same blocked paths after a fix', t => {
+  const { deliver, write, draft, save } = fixture(t);
+  deliver(() => write('guide.md', 'first'));
+  const issue = { id: 'R2', kind: 'environment', blocking: true, description: 'examples need a writable copy',
+    paths: ['guide.md'], evidence: 'read-only runner' };
+  const first = save(draft(), { status: 'incomplete', findings: [issue], coverage: [reviewed('guide.md')] });
+  deliver(() => write('guide.md', 'second'), 'fix');
+  const next = draft();
+  const expanded = { ...issue, description: 'example and suite still need an isolated run', paths: ['guide.md', 'tests.mjs'] };
+  assert.throws(() => save(next, { status: 'incomplete', findings: [{ ...expanded, paths: ['unrelated'] }] }), /reassesses/);
+  const saved = save(next, { status: 'incomplete', findings: [expanded], coverage: [reviewed('guide.md')] });
+  assert.equal(saved.status, 'incomplete');
+  assert.equal(saved.findings[0].id, 'R2');
+  assert.deepEqual(saved.findings[0].priorOpenFinding,
+    { token: first.token, description: issue.description, evidence: issue.evidence });
+});
+
+test('an explicit blocked recheck can update a still-open defect without closing or replacing its original basis', t => {
+  const { deliver, write, draft, save } = fixture(t);
+  deliver(() => write('a.txt', 'wrong'));
+  const original = { ...defect, paths: ['a.txt'] };
+  const first = save(draft(), { status: 'changes-requested', findings: [original], coverage: [reviewed('a.txt')] });
+  deliver(() => write('a.txt', 'candidate fix'), 'fix');
+  const next = draft();
+  const updated = { ...original, description: 'Correction is present but its verification remains blocked.' };
+  const report = { status: 'incomplete', findings: [updated], coverage: [reviewed('a.txt')] };
+  assert.throws(() => save(next, report), /reassesses/);
+  const saved = save(next, { ...report, checks: [{ description: '复核 R1', status: 'blocked', evidence: 'Cannot run the specified test.' }] });
+  assert.equal(saved.findings[0].blocking, true);
+  assert.equal(saved.findings[0].priorOpenFinding.token, first.token);
+  assert.equal(saved.findings[0].priorOpenFinding.description, original.description);
+});

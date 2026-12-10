@@ -35,6 +35,7 @@ test('long plan revisions transmit one paragraph and retain the original decisio
   const paragraphs = Array.from({ length: 720 }, (_, i) => '步骤 ' + (i + 1) + '：读取原列，按映射写入中文数据，并验证输出顺序。');
   const markdown = paragraphs.join('\n');
   const initial = call('save-plan', { ...credentials(answered.draft), markdown, contract });
+  assert.equal(initial.value.artifactPath, join(first.taskDir, initial.value.artifact));
   const finding = { id: 'R1', kind: 'suggestion', blocking: false, description: '补充验证', evidence: '核对导出顺序' };
   const review = saveReview(root, first.taskId, 'plan', beginReview(root, first.taskId, 'plan'),
     { status: 'passed', markdown: '检查导出规则。', findings: [finding] });

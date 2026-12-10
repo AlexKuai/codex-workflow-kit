@@ -152,6 +152,8 @@ codex resume <Codex主会话ID> --approve-for-me --enable default_mode_request_u
 
 ## 在副本运行会生成文件的检查
 
+主会话可在 `finish-write` 的 `report.verificationRequests` 登记需写文件的检查。例如 `[{"name":"库存回放","command":["node","examples/replay.mjs"],"expectedOutput":["库存 10"]}]`。到 `$kit-review-result` 时，Kit 在派发只读评审前核对授权并准备副本回执。授权来自当前交付匹配的实际命令记录、命名检查或用户原话。缺少授权时保留待验证项。相同输入和环境下，自动准备可复用已有的阻塞或失败记录，修复环境后可显式调用 `verify-check` 重试。
+
 成果评审前，主会话从项目根调用 `node .agents/skills/kit/scripts/kit.mjs verify-check --stdin`，在标准输入传入当前交付 ID、名称和逐项 argv。例如运行项目现有的示例脚本，可提交 `{"deliveryId":"当前交付 ID","name":"库存回放","command":["node","examples/replay.mjs"],"expectedOutput":["库存 10"]}`。多个命令使用 `commands` 二维数组，按顺序在同一个新副本中执行，前一步生成的文件对下一步可见。`expectedOutput` 按步骤排列，`null` 表示只检查退出码。字符串与该步完整标准输出匹配，允许 CRLF 与 LF 的差异及一个末尾换行。任一步失败即停止。选择已明确授权的准备、导入、重放、断言或测试命令。评审者应核对断言覆盖的具体要求。
 
 Kit 接受交付开始时已捕获且仍匹配当前配置的命名检查，也能在当前交付的主会话原生执行记录中查找完全匹配的已运行命令。若确实需要新增授权，用户可在当前主会话单独一行写入 `kit-verify {"name":"库存回放","command":["node","examples/replay.mjs"]}`，多步时用 `commands`。只读评审的材料会列出每步的退出码、输出摘录和指纹。
@@ -161,6 +163,8 @@ Kit 接受交付开始时已捕获且仍匹配当前配置的命名检查，也�
 相同交付、输入、命令、断言和环境下，重复调用可直接返回已通过的回执，标记为 `reused:true`。需要重新实跑时，在请求中加 `"force":true`。失败和受阻的检查可以在恢复环境后重试。
 
 ## 验证与来源
+
+库存 CLI 任务的三对实测记录了普通 Codex 与 Kit 的交付质量、耗时、Token 用量和未完成复核的原因。[库存任务对照实测](validation/STOCK-RETEST.md)
 
 独立浏览器评审的实测记录包括正式报告、等待审批时断开连接后的恢复，以及真实测试与离线测试分别覆盖的场景。[独立评审验收记录](validation/INDEPENDENT-REVIEW-SMOKE.md)
 
