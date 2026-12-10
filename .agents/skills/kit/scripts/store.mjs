@@ -9,6 +9,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { rulesDigest, snapshot, snapshotFingerprint, snapshotPolicy } from './snapshot.mjs';
 import { editBody, draftCredentials, matchesDraft, savePayload, confirmReplay } from './plan-drafts.mjs';
 import { validateContract, renderPlan } from './goal-contract.mjs';
+import { mergeCopyChecks } from './copy-requirements.mjs';
 import { editablePlanBody, mergePlanDecisions, renderPlanDecisions, assessReviewCarry, planLineDelta, planReportStatus, repeatedPlanDisputes } from './plan-decisions.mjs';
 import { expectedCoverage, saveCoverage, coverageMarkdown, scanScope } from './coverage.mjs';
 import { action, formatNextMessage } from './next-actions.mjs';
@@ -990,7 +991,8 @@ export function continuePlan(root, id, focus = '', options = {}) {
     if (reviewActive) {
       if (options.skipResultReview !== true) throw Error('放弃正在进行的成果评审需要本次明确选择。');
       const decisions = state.questions.filter(reviewDecision);
-      state.delivery.abandonedReview = { draft: state.draft, ticket, decisions: structuredClone(decisions) };
+      state.delivery.abandonedReview = { draft: state.draft, ticket, decisions: structuredClone(decisions),
+        ...(ticket.copyChecks?.length && { previousReviewToken: state.resultReview?.token ?? null }) };
       for (const question of decisions) Object.assign(question, { closed: true, closedReason: 'review-superseded' });
       state.draft = null;
       delete state.reviewTickets.result;
@@ -1452,9 +1454,23 @@ function coverageFor(root, state, workspace, ticket, focus) {
   return coverage;
 }
 
-export function beginReview(root, id, kind, { draft = false, focus = '', reviewScope, freshReviewRunId, refresh = false, returnDraft = false, fromPlan, browserRequired = false, browserReview = false, hostReview = false } = {}) {
+function copyChecksFor(state, target, changes) {
+  const checks = state.plan.contract?.requiredCopyChecks ?? [];
+  const abandoned = state.delivery.abandonedReview;
+  // Replanning can be cancelled after archiving the active review. Restore its
+  // obligations unless a newer review has since been saved for the delivery.
+  const archivedTicket = abandoned?.previousReviewToken === (state.resultReview?.token ?? null) && abandoned.ticket;
+  const previous = [state.reviewTickets.result, archivedTicket, state.resultReview].find(record => record?.version === target.version &&
+    record.deliveryId === target.deliveryId && record.copyChecks);
+  return mergeCopyChecks(previous?.copyChecks ?? checks, changes);
+}
+
+export function beginReview(root, id, kind, { draft = false, focus = '', reviewScope, freshReviewRunId, refresh = false, returnDraft = false, fromPlan, browserRequired = false, browserReview = false, hostReview = false, copyChecks, expectedTicket, expectedDeliveryId } = {}) {
   return updateTask(root, id, state => {
     if (state.run) throw Error('Complete or recover the active run before opening a review');
+    if ((expectedTicket !== undefined && !isDeepStrictEqual(expectedTicket, state.draft?.ticket ?? null)) ||
+        (expectedDeliveryId !== undefined && expectedDeliveryId !== state.delivery?.id)) throw Error('评审票据或交付已变化，请核对当前交付。');
+    if (copyChecks !== undefined && !(kind === 'result' && draft && hostReview)) throw Error('仅主会话成果评审可以绑定副本验收要求。');
     if (freshReviewRunId !== undefined) {
       const previous = state.runs?.at(-1);
       if (kind !== 'plan' || !previous || previous.id !== freshReviewRunId || previous.action !== 'review-plan' ||
@@ -1469,6 +1485,7 @@ export function beginReview(root, id, kind, { draft = false, focus = '', reviewS
         throw Error('规划选择已变化，请重发原规划命令。');
       }
       if (state.draft?.phase === 'review' && !refresh) {
+        if (copyChecks !== undefined) amendReviewCopyChecks(root, state, state.draft.ticket, copyChecks);
         state.draft.returnToPlan = fromPlan.command;
         return state.draft;
       }
@@ -1492,6 +1509,8 @@ export function beginReview(root, id, kind, { draft = false, focus = '', reviewS
       const previous = state.resultReview;
       const priorTicket = refresh && state.draft.ticket;
       ticket.coverageVersion = 1;
+      const checks = copyChecksFor(state, target, copyChecks);
+      if (checks.length) ticket.copyChecks = checks;
       if (hostReview) {
         if (!draft) throw Error('主会话成果评审需要草稿。');
         Object.assign(ticket, reviewHostBinding(root, state));
@@ -1524,6 +1543,31 @@ export function beginReview(root, id, kind, { draft = false, focus = '', reviewS
       ...(state.delivery?.commandLog && { commandLog: state.delivery.commandLog }) };
     return returnDraft ? state.draft : ticket;
   });
+}
+
+function amendReviewCopyChecks(root, state, ticket, changes) {
+  const issued = state.reviewTickets.result;
+  if (state.run || state.draft?.phase !== 'review' || !issued?.hostThreadId ||
+      !isDeepStrictEqual(issued, ticket) || !isDeepStrictEqual(issued, state.draft.ticket) ||
+      !currentReviewHost(root, state, issued) || issued.version !== state.plan?.version ||
+      issued.deliveryId !== state.delivery?.id || state.delivery.planVersion !== issued.version) {
+    throw Error('副本验收的评审票据或任务绑定已变化，请核对当前草稿。');
+  }
+  const workspace = snapshot(root);
+  if (workspace.hash !== issued.hash || rulesDigest(workspace) !== issued.rulesHash) {
+    throw Error('工作区或扫描规则已变化，请用 restart-review 重新评审。');
+  }
+  const checks = copyChecksFor(state, issued, changes);
+  if (isDeepStrictEqual(checks, issued.copyChecks ?? [])) return false;
+  if (stagedHostReview(root, state)) throw Error('此票据已有暂存报告，请先恢复报告或使用 restart-review。');
+  issued.copyChecks = checks;
+  state.draft.ticket = issued;
+  return true;
+}
+
+export function updateReviewCopyChecks(root, id, ticket, changes) {
+  return updateTask(root, id, state => amendReviewCopyChecks(root, state, ticket, changes)
+    ? state.draft : new Unchanged(state.draft));
 }
 
 export function currentReviewHost(root, state, ticket) {
@@ -1576,7 +1620,7 @@ export function checkpointReviewNotes(root, id, { ticket, notesRevision, markdow
     const issued = state.draft?.ticket;
     if (issued?.hostThreadId && !currentReviewHost(root, state, issued)) throw Error('主会话或任务绑定已变化，请用 restart-review 重新取证。');
     if (state.run || state.draft?.phase !== 'review' || !issued || !ticket ||
-        Object.keys(issued).some(key => issued[key] !== ticket[key]) || snapshot(root).hash !== issued.hash) {
+        !isDeepStrictEqual(issued, ticket) || snapshot(root).hash !== issued.hash) {
       throw Error('评审来源已变化，请重新核对当前票据。');
     }
     state.reviewNotes ??= {};
@@ -1632,7 +1676,7 @@ export function saveHostReview(root, id, input, validate) {
   const { ticket, ...fields } = input;
   const file = hostReviewReceipt(root, id, ticket);
   const receipt = fs.existsSync(file) ? JSON.parse(readFile(file)) : null;
-  if (receipt && (!receipt.ticket || Object.keys(receipt.ticket).some(k => receipt.ticket[k] !== ticket[k]))) throw Error('评审票据已变化');
+  if (receipt && !isDeepStrictEqual(receipt.ticket, ticket)) throw Error('评审票据已变化');
   if (!receipt && !Object.keys(fields).length) throw Error('此票据尚无待重试的正式报告');
   const validateResult = fields => reviewProjectChecks(root, validate(fields), !!ticket.hostThreadId);
   if (ticket.hostThreadId && receipt) {
@@ -1698,8 +1742,8 @@ function reviewMutation(root, id, kind, ticket, report, { hostReceipt, recovered
       if (state.run || !previous || previous.token !== ticket.token || previous.version !== state.plan?.version ||
           previous.deliveryId !== state.delivery?.id || previous.hash !== ticket.hash || previous.hash !== snapshot(root).hash ||
           previous.submissionHash !== reportHash(report)) throw Error('成果评审票据或重试内容已变化');
-      for (const key of ['taskId','kind','version','deliveryId','coverageVersion','rulesHash']) {
-        if (ticket[key] !== previous[key]) throw Error('无效的成果评审票据');
+      for (const key of ['taskId','kind','version','deliveryId','coverageVersion','rulesHash','copyChecks']) {
+        if (!isDeepStrictEqual(ticket[key], previous[key])) throw Error('无效的成果评审票据');
       }
       ensureArtifact(root, state, previous);
       reviewedSnapshot(root, state, previous);
@@ -1726,7 +1770,7 @@ function reviewMutation(root, id, kind, ticket, report, { hostReceipt, recovered
     }
     const target = subject(state, kind);
     const issued = archive ? ticket : state.reviewTickets[kind];
-    if (!issued || !ticket || Object.keys(issued).some(k => issued[k] !== ticket[k]) ||
+    if (!issued || !ticket || !isDeepStrictEqual(issued, ticket) ||
         issued.version !== target.version || issued.deliveryId !== target.deliveryId) throw Error('Review ticket expired or superseded');
     ensureArtifact(root, state, state.plan);
     if (kind === 'result' && issued.coverageVersion !== 1) throw Error('重新开始成果评审以生成逐文件清单（restart-review）。');

@@ -3,12 +3,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { reviewerFixture, textReview } from './fixtures/reviewer.mjs';
 import { resultReviewReport } from '../.agents/skills/kit/scripts/result-review.mjs';
 import { fixtureHost } from './fixtures/host-record.mjs';
-import { createTask, readTask, savePlan, updateTask } from '../.agents/skills/kit/scripts/store.mjs';
+import { createTask, readTask, reportHash, savePlan, taskDir, updateTask } from '../.agents/skills/kit/scripts/store.mjs';
+import { prepareTaskSnapshot } from '../.agents/skills/kit/scripts/snapshot-backup.mjs';
 import { snapshot } from '../.agents/skills/kit/scripts/snapshot.mjs';
 import { verificationReceipts, verifyCheck, verifyDeliveryRequests } from '../.agents/skills/kit/scripts/isolated-verification.mjs';
 
@@ -62,8 +64,16 @@ function fixture(t, configured = false) {
   return { root, id, hash, checks, input, sandbox, host };
 }
 
-function declare(root, id, requests) {
+function selectChecks(root, id, specs) {
+  updateTask(root, id, state => {
+    state.draft = { phase: 'review', ticket: { kind: 'result', version: state.plan.version, deliveryId: state.delivery.id,
+      hash: state.delivery.afterHash, copyChecks: specs.map((spec, i) => ({ id: 'C' + (i + 1), requirement: spec.name, spec })) } };
+  });
+}
+
+function selectDeclared(root, id, requests) {
   updateTask(root, id, state => Object.assign(state.delivery, { executor: 'host', verificationRequests: requests }));
+  selectChecks(root, id, requests);
 }
 
 function archivedWriter({ root, id, host, input }, requests) {
@@ -80,8 +90,56 @@ function archivedWriter({ root, id, host, input }, requests) {
     state.runs = [{ ...writer, hostThreadId: host.id, model: 'm', actualModel: 'm', effort: 'high', actualEffort: 'high',
       receiptSource: 'child-history', delivery: state.delivery }];
   });
+  selectChecks(root, id, requests);
   return child;
 }
+
+test('writer suggestions and historical authorization gaps do not dispatch or gate a review', async t => {
+  const { root, id, hash, input, host, sandbox } = fixture(t);
+  const suggested = { name: input.name, commands, expectedOutput: input.expectedOutput };
+  const unauthorized = { name: 'other', commands: [['node', 'other.mjs']], expectedOutput: [] };
+  fs.appendFileSync(host.file, JSON.stringify({ type: 'event_msg', payload: { type: 'user_message',
+    message: 'kit-verify ' + JSON.stringify(suggested) } }) + '\n');
+  updateTask(root, id, state => {
+    state.delivery.verificationRequests = [suggested, unauthorized];
+    state.missingVerificationAuthorizations = [{ deliveryId: 'delivery', workspaceHash: hash, requestHash: reportHash(unauthorized) }];
+  });
+  await verifyDeliveryRequests(root, id, readTask(root, id), { sandbox });
+  assert.deepEqual(verificationReceipts(readTask(root, id), hash), []);
+  assert.equal(readTask(root, id).verifications?.length ?? 0, 0);
+});
+
+test('required evidence can be bound without writer suggestions and unbound requirements remain incomplete', async t => {
+  const { root, id, hash, input, sandbox } = fixture(t);
+  const spec = { name: input.name, commands, expectedOutput: input.expectedOutput };
+  selectChecks(root, id, [spec]);
+  updateTask(root, id, state => state.draft.ticket.copyChecks.push({ id: 'C2', requirement: 'Read back the saved file' }));
+  await verifyDeliveryRequests(root, id, readTask(root, id), { sandbox });
+  const outcomes = verificationReceipts(readTask(root, id), hash);
+  assert.deepEqual(outcomes.map(item => item.status), ['passed', 'blocked']);
+  assert.equal(outcomes[1].requirementId, 'C2');
+  assert.equal(outcomes[1].name, 'Read back the saved file');
+  const report = resultReviewReport(textReview(), { verificationOutcomes: outcomes });
+  assert.equal(report.status, 'incomplete');
+  assert.equal(report.verificationOutcomes[1].authorizationLine, undefined);
+});
+
+test('deselecting a writer suggestion removes its sandbox blocker but preserves an observed failure', async t => {
+  const { root, id, hash, input, sandbox } = fixture(t);
+  const failed = { name: input.name, commands, expectedOutput: [null, 'wrong'] };
+  const blocked = { ...failed, name: 'unavailable sandbox' };
+  selectDeclared(root, id, [failed, blocked]);
+  await verifyCheck(root, id, { ...failed, deliveryId: 'delivery' }, { sandbox });
+  await verifyCheck(root, id, { ...blocked, deliveryId: 'delivery' }, { sandbox: () => { throw Error('sandbox unavailable'); } });
+  selectChecks(root, id, []);
+  // A later attempt that could not launch has no result to supersede the failure.
+  await verifyCheck(root, id, { ...failed, deliveryId: 'delivery', force: true },
+    { sandbox: () => { throw Error('sandbox unavailable on retry'); } });
+  const outcomes = verificationReceipts(readTask(root, id), hash);
+  assert.deepEqual(outcomes.map(item => item.status), ['failed']);
+  assert.equal(resultReviewReport(textReview(), { verificationOutcomes: outcomes }).status, 'changes-requested');
+  assert.ok(readTask(root, id).verifications.some(item => item.reason === 'sandbox unavailable on retry'));
+});
 
 test('archived requests share one writer journal read and independently execute in fresh copies', async t => {
   const f = fixture(t);
@@ -101,6 +159,54 @@ test('archived requests share one writer journal read and independently execute 
   assert.equal(fs.existsSync(path.join(root, 'stock.json')), false);
   await verifyDeliveryRequests(root, id, readTask(root, id), { sandbox: () => assert.fail('fresh receipt already exists') });
   assert.deepEqual(verificationReceipts(readTask(root, id), hash), receipts);
+});
+
+test('a selected command omitted by the child can use its exact original journal sequence', async t => {
+  const f = fixture(t);
+  const { root, id, hash, input, sandbox } = f;
+  archivedWriter(f, []);
+  selectChecks(root, id, [{ name: input.name, commands, expectedOutput: input.expectedOutput }]);
+  await verifyDeliveryRequests(root, id, readTask(root, id), { sandbox });
+  const [receipt] = verificationReceipts(readTask(root, id), hash);
+  assert.equal(receipt.authorization, 'delivery-journal');
+  assert.equal(receipt.status, 'passed');
+});
+
+test('a Kit upgrade keeps an archived failure outstanding until the exact check is rerun', async t => {
+  const { root, id, input, sandbox } = fixture(t);
+  const source = fileURLToPath(new URL('../.agents/skills/', import.meta.url));
+  const skills = path.join(root, '.agents', 'skills');
+  fs.cpSync(source, skills, { recursive: true });
+  const guide = 'kit/references/named-checks.md', manifestPath = path.join(skills, 'kit/manifest.json');
+  const oldGuide = 'Prior Kit guide.\n', oldManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  oldManifest.files[guide] = createHash('sha256').update(oldGuide).digest('hex');
+  fs.writeFileSync(path.join(skills, guide), oldGuide);
+  fs.writeFileSync(manifestPath, JSON.stringify(oldManifest));
+  const before = prepareTaskSnapshot(root, id).publish(), afterFile = randomUUID() + '-' + randomUUID() + '.after.json';
+  fs.writeFileSync(path.join(taskDir(root, id), afterFile), JSON.stringify(before));
+  const spec = { name: input.name, commands, expectedOutput: input.expectedOutput };
+  updateTask(root, id, state => Object.assign(state.delivery, { afterHash: before.hash, afterFile, verificationRequests: [spec] }));
+  const failed = await verifyCheck(root, id, input, { sandbox: (_root, _cwd, _src, _probe, run) =>
+    run(async () => ({ exitCode: 5, stdout: '', stderr: 'inventory check failed' }), 'fixture') });
+  assert.equal(failed.status, 'failed');
+  const otherAssertion = { ...input, expectedOutput: [] };
+  await verifyCheck(root, id, otherAssertion, { sandbox });
+
+  fs.cpSync(source, skills, { recursive: true });
+  const hash = snapshot(root).hash;
+  assert.notEqual(hash, before.hash);
+  const archived = verificationReceipts(readTask(root, id), hash, [], root);
+  assert.equal(archived.length, 1);
+  assert.equal(archived[0].previousReceiptHash, failed.receiptHash);
+  assert.equal(archived[0].status, 'blocked');
+  assert.match(archived[0].reason, /失败/);
+  assert.equal(archived[0].steps, undefined);
+  const other = await verifyCheck(root, id, otherAssertion, { sandbox });
+  assert.deepEqual(verificationReceipts(readTask(root, id), hash, [], root), [...archived, other]);
+  const retried = await verifyCheck(root, id, input, { sandbox });
+  assert.equal(retried.status, 'passed');
+  assert.equal(retried.workspaceHash, hash);
+  assert.deepEqual(verificationReceipts(readTask(root, id), hash, [], root), [other, retried]);
 });
 
 test('explicit verify-check can recover only registered assertions from the original independent write turn', async t => {
@@ -132,6 +238,7 @@ test('only attributable native child commands authorize automatic replay in a ve
     state.runs[0] = { id: state.delivery.id, action: 'implement', hostThreadId: 'host', threadId: 'worker',
       model: 'm', actualModel: 'm', effort: 'high', actualEffort: 'high' };
   });
+  selectChecks(root, id, [spec]);
   await verifyDeliveryRequests(root, id, readTask(root, id), { sandbox: () => assert.fail('unverified child cannot authorize replay') });
   assert.equal(verificationReceipts(readTask(root, id), hash)[0].status, 'blocked');
   updateTask(root, id, state => { state.runs[0].receiptSource = 'child-response'; });
@@ -145,7 +252,7 @@ test('only attributable native child commands authorize automatic replay in a ve
 test('review preflight runs journal-authorized steps with assertions and reuses the same receipt', async t => {
   const { root, id, hash, input, sandbox } = fixture(t);
   const spec = { name: input.name, commands: input.commands, expectedOutput: input.expectedOutput };
-  declare(root, id, [spec]);
+  selectDeclared(root, id, [spec]);
   let attempts = 0;
   const options = { sandbox: (...args) => { attempts++; return sandbox(...args); } };
   await verifyDeliveryRequests(root, id, readTask(root, id), options);
@@ -168,7 +275,7 @@ test('an unobserved step cannot borrow a named check or self-authorize from the 
   const { root, id, hash, input, checks, host, sandbox } = fixture(t, true);
   const extra = ['node', 'inventory.mjs', 'fail'];
   const spec = { name: 'inventory', commands: [commands[0], extra], expectedOutput: [] };
-  declare(root, id, [spec]);
+  selectDeclared(root, id, [spec]);
   fs.appendFileSync(host.file, JSON.stringify({ type: 'event_msg', payload: { type: 'agent_message',
     message: 'kit-verify ' + JSON.stringify(spec) } }) + '\n');
   await verifyDeliveryRequests(root, id, readTask(root, id), { sandbox: () => assert.fail('unauthorized sandbox launch') });
@@ -192,6 +299,7 @@ test('a preflight skipped for invalid configuration does not diagnose missing co
   const hash = snapshot(root).hash;
   const request = { name: input.name, commands, expectedOutput: input.expectedOutput };
   updateTask(root, id, state => Object.assign(state.delivery, { afterHash: hash, verificationRequests: [request] }));
+  selectChecks(root, id, [request]);
   await verifyDeliveryRequests(root, id, readTask(root, id), { sandbox: () => assert.fail('invalid configuration') });
   const [pending] = verificationReceipts(readTask(root, id), hash, [], root);
   assert.equal(pending.source, 'verification-request');
@@ -204,7 +312,7 @@ test('a stale user-authorized receipt exposes the authorization needed to run it
   const { root, id, host, hash, sandbox } = fixture(t);
   const command = ['node', '-e', 'console.log(7)'];
   const spec = { name: 'print seven', commands: [command], expectedOutput: ['7'] };
-  declare(root, id, [spec]);
+  selectDeclared(root, id, [spec]);
   const authorizationLine = 'kit-verify ' + JSON.stringify({ name: spec.name, command });
   const event = payload => fs.appendFileSync(host.file, JSON.stringify({ type: 'event_msg', payload }) + '\n');
   event({ type: 'user_message', message: authorizationLine });
@@ -236,7 +344,7 @@ test('a stale user-authorized receipt exposes the authorization needed to run it
 test('the automatic verifier keeps the original environment blocker and an explicit retry replaces it', async t => {
   const { root, id, hash, checks, sandbox } = fixture(t, true);
   const spec = { name: 'inventory', commands: [commands[0]], expectedOutput: [] };
-  declare(root, id, [spec]);
+  selectDeclared(root, id, [spec]);
   let attempts = 0;
   const options = { sandbox: () => { attempts++; throw Error('copy sandbox denied'); } };
   await verifyDeliveryRequests(root, id, readTask(root, id), options);
@@ -282,7 +390,8 @@ for (const action of ['review-result', 'resume']) {
     const { taskId, draft } = cli('new', { requestId: 'suite', requirement: 'Run the configured suite' });
     cli('save-plan', { taskId, baseVersion: 0, draftId: draft.draftId, draftRevision: draft.draftRevision, markdown: 'Run suite.',
       contract: { kind: 'investigate', deliverables: [{ id: 'D1', description: 'Suite result' }],
-        allowedChanges: [], excludedChanges: [], acceptanceCriteria: ['Observe the exit code'] } });
+        allowedChanges: [], excludedChanges: [], acceptanceCriteria: ['Observe the exit code'],
+        requiredCopyChecks: [{ id: 'C1', requirement: 'Run the configured suite in a fresh copy' }] } });
     const namedChecks = [{ ...check, status: 'passed', exitCode: 0, evidence: 'Author reported a passed suite.' }];
     reviewer.write({ outcome: 'completed', markdown: 'Suite inspected.',
       deliverables: [{ id: 'D1', status: 'completed', evidence: 'Inspected project' }], unfinished: [], namedChecks,
@@ -291,7 +400,7 @@ for (const action of ['review-result', 'resume']) {
     assert.equal(cli('implement', { skipReview: true }).outcome, 'completed');
     if (action === 'resume') cli('review-result');
     const report = { ...textReview(), namedChecks, checks: [{ description: '原始需求逐项核对', status: 'passed', evidence: 'The suite was requested.' }] };
-    const result = cli(action);
+    const result = cli(action, { copyChecks: [{ id: 'C1', name: 'suite', commands: [check.command] }] });
     const opened = action === 'resume' ? result.recovery.review : result;
     const saved = cli('save-review', { ticket: opened.ticket, ...report });
     const [receipt] = readTask(root, taskId).verifications;
@@ -312,7 +421,7 @@ for (const action of ['review-result', 'resume']) {
 test('equal names with different assertions keep independent receipts and outcomes', async t => {
   const { root, id, hash, input, sandbox } = fixture(t);
   const spec = { name: 'replay', commands: input.commands, expectedOutput: [null, '10'] };
-  declare(root, id, [spec, { ...spec, expectedOutput: [null, 'unexpected'] }]);
+  selectDeclared(root, id, [spec, { ...spec, expectedOutput: [null, 'unexpected'] }]);
   await verifyDeliveryRequests(root, id, readTask(root, id), { sandbox });
   const receipts = verificationReceipts(readTask(root, id), hash);
   assert.deepEqual(receipts.map(item => [item.name, item.expectedOutput[1], item.status]), [

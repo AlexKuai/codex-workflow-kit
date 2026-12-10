@@ -315,7 +315,7 @@ const noteReport = {
   verification: [{ description: 'read note', status: 'passed', evidence: 'note.txt' }],
 };
 
-for (const interrupted of [false, true]) test('writer archive attributes native argv when App Server serializes PowerShell, interrupted=' + interrupted, async t => {
+for (const interrupted of [false, true]) test('writer archive defers native argv lookup for advisory PowerShell checks, interrupted=' + interrupted, async t => {
   const { root, id, inspect } = configuredTask(t);
   const home = mkdtempSync(join(tmpdir(), 'kit-writer-home-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
@@ -351,8 +351,8 @@ for (const interrupted of [false, true]) test('writer archive attributes native 
   } else delivery = await running;
   const archived = readTask(root, id).runs.at(-1);
   assert.equal(archived.receiptSource, interrupted ? 'child-history' : 'child-response');
-  assert.deepEqual(delivery.verifiedRequestCommands, [[argv]]);
-  assert.deepEqual(archived.delivery.verifiedRequestCommands, [[argv]]);
+  assert.deepEqual(delivery.verifiedRequestCommands, []);
+  assert.deepEqual(archived.delivery.verifiedRequestCommands, []);
 });
 
 for (const interrupted of [false, true]) test('observed command failures survive through the review entry, interrupted=' + interrupted, async t => {

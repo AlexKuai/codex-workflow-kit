@@ -1,10 +1,10 @@
 # 成果评审
 
-主会话运行 `review-result --compact`，传用户原话 `focus`，需要网页验收时传 `browserRequired:true`。保留返回的完整 `ticket`。若已恢复正式回执，直接报告结果。把 `detail` 和 `start,count` 传给 `context --compact` 分页读文件清单，正式计划的有效正文用 `{"section":"plan-lines","start":1,"count":20}` 分页读取。需求、交付报告、已答决定和上轮发现按需取回。核对写入线程回执、写前写后快照及实际文件。票据过期时 `restart-review` 重新取证。
+运行 `review-result --compact`，传原话 `focus`，网页验收传 `browserRequired:true`。保留返回的完整 `ticket`。恢复正式回执后报告结果。将 `detail` 和 `start,count` 传给 `context --compact` 分页读文件清单，计划正文用 `{"section":"plan-lines","start":1,"count":20}` 分页读取。按需取需求、决定和旧发现。核对交付回执、前后快照及实物。票据过期时 `restart-review` 重新取证。
 
 ## 核对交付
 
-- 按 `plan.contract` 的交付 ID、范围和验收条件检查。用 `changeAssessment` 解释 `delivery.contractWarnings`。跳过计划评审时在 checks 的「原始需求逐项核对」中对照原始需求、补充、已答决定、计划和实际交付，记录偏差及证据。
+- 按 `plan.contract` 逐项直接验收，文档核对实物与必要渲染。写入报告的 `verificationRequests` 仅供参考。计划、用户指定副本或必要测试会改项目时，传 `copyChecks`。用 `changeAssessment` 解释 `delivery.contractWarnings`。跳过计划评审时在 checks 的「原始需求逐项核对」中对照原始需求、补充、已答决定、计划和实际交付，记录偏差及证据。
 - 代码、脚本和配置先审源码、调用方和测试。查询项目 README、脚本和 CI，选择相关测试、构建、类型检查或 lint。确认只读模式，避开自动格式化和快照更新。工作目录和参数相同的命令只运行一次，各命名项引用结果。checks 记录命令、工作目录、退出码和证据。必要检查受阻填 blocked 并标为 incomplete。写入型测试、示例或项目命名检查按[副本与命名检查](named-checks.md "checks")核对。等本批项目检查结束或确认受阻，再发起首次 Playwright 调用。
 - 首轮或 `coverage.recheck.mode=full` 通读全部变动。按文件分段核对源码、调用方、测试与旧行为。`incremental` 核对指定路径、待审项与旧发现，发现新关联或影响不明时回到全量。删除或类型变化须查替代路径和引用。可用 `beforeBackup`、`afterBackup` 核对历史原文，扫描范围变化时读[快照规则](snapshots.md "snapshot")。
 - coverage 只登记清单内文件。按实际用途填 `fileRole`，执行或供程序读取的源码、配置、测试填 `code`，读者使用的文档、图表填 `non-code`，待查填 `unknown`。通读填 `reviewed` 并给出具体符号、行为或引用证据。抽读填 `partial` 并写进度，未读填 `unread`。用户限定范围时保留原话，将未审路径标为 `excluded` 并说明原因。已读行 `relatedPaths` 列支持结论的相对路径，无依赖填 `[]`，未知填 `null`。发现的 `paths` 列出受影响路径，未知填 `null`。

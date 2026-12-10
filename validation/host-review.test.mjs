@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { createTask, readTask, savePlan, saveReview, snapshot, taskDir, updateTask, useTask } from '../.agents/skills/kit/scripts/store.mjs';
 import { openHostReview, submitHostReview } from '../.agents/skills/kit/scripts/host-review.mjs';
+import { compactOutput, contextView } from '../.agents/skills/kit/scripts/output-view.mjs';
 import { fixtureHost } from './fixtures/host-record.mjs';
 import { observeHost } from './fixtures/host-observations.mjs';
 import { textReview } from './fixtures/reviewer.mjs';
@@ -80,6 +81,45 @@ test('a declared named check needs the matching host command or verified copy', 
   assert.equal(failed.projectCheckReview.evidence[0].reviewerObserved.verification, 'conflict');
 });
 
+test('a writer suggestion stays available while direct host evidence completes a named project check', async t => {
+  const check = { name: 'inspect', command: ['node', '--version'] };
+  const { root, id, host, dir } = project(t, [check]);
+  const suggestion = { name: 'replay', commands: [['node', 'replay.mjs', 'x'.repeat(3000)]], expectedOutput: ['42'] };
+  updateTask(root, id, state => { state.delivery.verificationRequests = [suggestion]; });
+  const draft = await openHostReview(root, id);
+  const compact = compactOutput('review-result', draft);
+  assert.deepEqual(draft.verificationOutcomes, []);
+  assert.equal(compact.writerSuggestionCount, 1);
+  assert.doesNotMatch(JSON.stringify(compact), /x{3000}/);
+  assert.deepEqual(contextView(readTask(root, id), dir, compact.writerSuggestionsDetail).items, [suggestion]);
+  assert.match(compact.nextStep, /save-review/);
+  observeHost(host, { type: 'command', argv: check.command, cwd: root, exitCode: 0 });
+  const saved = submitHostReview(root, id, { ticket: draft.ticket, ...textReview(),
+    namedChecks: [{ ...check, status: 'passed', exitCode: 0, evidence: 'Observed the project check.' }] });
+  assert.equal(saved.status, 'passed');
+  assert.equal(saved.projectCheckReview.evidence[0].reviewerObserved.ran, 1);
+  assert.equal(saved.verificationOutcomes, undefined);
+});
+
+test('an explicit outstanding copy requirement is visible on reopen and keeps partial evidence incomplete', async t => {
+  const { root, id } = project(t);
+  const original = await openHostReview(root, id);
+  const entry = { id: 'C1', requirement: 'Reproduce the export from a clean checkout.' };
+  const updated = await openHostReview(root, id, { ticket: original.ticket, copyChecks: [entry] });
+  assert.deepEqual(updated.ticket.copyChecks, [entry]);
+  assert.throws(() => submitHostReview(root, id, { ticket: original.ticket, ...textReview() }));
+  const reopened = await openHostReview(root, id);
+  const outcome = compactOutput('review-result', reopened).verificationOutcomes[0];
+  assert.equal(outcome.requirementId, entry.id);
+  assert.equal(outcome.requirement, entry.requirement);
+  assert.equal(outcome.status, 'blocked');
+  assert.equal(outcome.authorizationLine, undefined);
+  const saved = submitHostReview(root, id, { ticket: reopened.ticket, ...textReview(),
+    verificationOutcomes: [{ name: entry.requirement, status: 'passed' }] });
+  assert.equal(saved.status, 'incomplete');
+  assert.deepEqual(compactOutput('save-review', saved).verificationOutcomes, [outcome]);
+});
+
 test('an active or archived child cannot submit host evidence and a new host must start a fresh window', async t => {
   const { root, id, host } = project(t);
   const { ticket } = await openHostReview(root, id);
@@ -112,6 +152,8 @@ test('resume replays a staged validated host submission after publication was in
   });
   assert.throws(() => submitHostReview(root, id, { ticket, ...textReview() }), /failed publication/);
   interrupted.mock.restore();
+  await assert.rejects(openHostReview(root, id, { copyChecks: [{ id: 'C1', requirement: 'Repeat in a clean copy.' }] }));
+  assert.equal(readTask(root, id).resultReview, null);
   const saved = await openHostReview(root, id);
   assert.equal(saved.receiptSource, 'host-review');
   assert.equal(saved.token, ticket.token);

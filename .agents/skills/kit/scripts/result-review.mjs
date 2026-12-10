@@ -10,6 +10,10 @@ function excerpt(value) {
 export function verificationOutcome(receipt) {
   const { name, status, receiptHash, exitCode, authorization } = receipt;
   const outcome = { name, status, receiptHash, exitCode };
+  if (receipt.requirementId !== undefined) {
+    outcome.requirementId = receipt.requirementId;
+    outcome.requirement = receipt.requirement;
+  }
   if (authorization !== undefined) outcome.authorization = authorization;
   if (receipt.reason) outcome.reason = receipt.reason;
   else if (status === 'failed' && receipt.steps?.length) {

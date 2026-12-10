@@ -16,7 +16,7 @@
 
 ### 保存交付目标
 
-例如，调查“设置为何在重启后丢失”时，在 `save-plan` 中传入以下 `contract`。
+调查任务的 `contract` 示例：
 
 ```json
 {
@@ -28,7 +28,7 @@
 }
 ```
 
-`investigate` 将报告保存在任务记录中。`modify` 交付实际修改，`investigate-and-modify` 先调查再修改；后两类都须填写允许修改的范围。项目内需要新增的文档也是修改。范围和排除项可描述业务边界，评审时结合真实文件判断。
+`investigate` 把报告存入任务记录。`modify`、`investigate-and-modify` 须填修改范围，含新增文档；后者先调查再修改。范围和排除项可描述业务边界，评审时核对实际文件。要求在干净副本复现时登记 `requiredCopyChecks:[{"id":"C1","requirement":"从空缓存重放"}]`，评审时绑定命令。
 
 用户要求取消本次规划或修订时，将当前 `taskId`、`draftId`、`draftRevision`、`baseVersion` 传给 `plan-cancel`。回执保留原计划和评审，草稿中的补充与问答只作历史记录。
 

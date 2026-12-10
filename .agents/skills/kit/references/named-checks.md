@@ -4,4 +4,4 @@
 
 评审对照写入报告、实际命令记录和本轮复跑。`namedChecks` 按原名与 argv 填 name、command、status、实测 exitCode 和 evidence。阻塞或跳过填 null 和原因。缺观察注明未证实，冲突列双方结果，缺必要证据记 incomplete。
 
-写入报告用 `verificationRequests` 登记 argv 和逐步 `expectedOutput`。评审先核对本次命名配置、实际命令记录与已有授权。仅缺授权时请用户在本会话消息中独占一行发送完整 `authorizationLine`（`kit-verify` 加 JSON），其他行可补充说明。已运行则报告步骤、实际错误或输出差异。环境恢复后用 `verify-check` 重试。同交付、环境、命令及断言下可复用，强制重跑传 `force:true`。回执 `detail` 交给 `context --compact` 看证据。
+成果评审传 `copyChecks:[{"id":"C1","requirement":"从空缓存重放","name":"库存回放","commands":[["node","replay.mjs"]],"expectedOutput":["库存 10"]}]`。沿用计划 ID，新要求随交付保存。按需查写入建议。缺授权先核对命名配置与实际命令，再请用户按回执独占一行发送 `authorizationLine`。核对每步退出码与断言；同交付、环境、命令与断言可复用。环境恢复用 `verify-check` 重试，强制重跑传 `force:true`。
