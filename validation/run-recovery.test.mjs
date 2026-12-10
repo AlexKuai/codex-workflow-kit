@@ -353,3 +353,34 @@ test('exec recovery keeps the original transport and requires independently veri
   assert.equal(recovered.delivery.childExecution.status, 'blocked');
   assert.equal(readTask(root, id).runs.at(-1).actualModel, null);
 });
+
+test('a saved empty plan receipt can recover only the verified completed turn', async t => {
+  const { root, id } = task(t);
+  await assert.rejects(execute(root, id, 'review-plan', {}, { inspect, transport: async o => {
+    await o.onThread('reviewer', settings);
+    o.onTurnSending();
+    o.onTurnAcknowledged('exact-turn');
+    o.onTurnCompleted({ turnId:'exact-turn', status:'completed' });
+    return { ...reply, text:'' };
+  } }), { code:'KIT_EMPTY_PLAN_RECEIPT' });
+  const fromHistory = turnId => recoverReview(root, id, {
+    readTurn: async () => ({ status:'completed', turnId, text:reply.text }),
+    transport: () => assert.fail('unexpected dispatch'),
+  });
+  assert.equal((await fromHistory('other-turn')).next, 'inspect');
+  const recovered = await fromHistory('exact-turn');
+  assert.equal(recovered.review.receiptSource, 'child-history');
+  assert.deepEqual(recovered.review.receiptEvidence.repairs, []);
+});
+
+test('normal review dispatch preserves the original fenced receipt and rejects untrusted fields', async t => {
+  const { root, id } = task(t);
+  const submit = text => execute(root, id, 'review-plan', {}, { inspect, transport: async o => {
+    await o.onThread('reviewer', settings);
+    return { ...reply, text };
+  } });
+  const result = await submit('```json\n'+reply.text+'\n```');
+  assert.deepEqual(result.receiptEvidence.repairs, ['json-fence']);
+  assert.equal(readTask(root,id).runs.at(-1).rawHash, result.receiptEvidence.rawHash);
+  await assert.rejects(submit(JSON.stringify({...review, extra:'unexpected'})), {code:'KIT_INVALID_PLAN_SHAPE'});
+});

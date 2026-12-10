@@ -63,7 +63,8 @@ function reportReceipt(report) {
     return item;
   });
   return { ...fields(report, ['taskId', 'id', 'action', 'kind', 'token', 'status', 'outcome', 'planVersion', 'version',
-    'artifact', 'artifactPath', 'deliveryId', 'hostExecution', 'runId', 'reviewerThreadId', 'receiptSource', 'childExecution', 'changesDetected', 'contractWarnings', 'commandSummary', 'commandLog', 'error', 'threadId', 'model', 'effort', 'stageModel', 'reviewScope', 'unreviewed', 'scopeQuestion', 'approvedSuggestionIds', 'nextStep', 'nextCommand']),
+    'artifact', 'artifactPath', 'deliveryId', 'hostExecution', 'receiptStatus', 'newRunStarted', 'freshReviewRunId', 'runId', 'reviewerThreadId', 'receiptSource', 'receiptEvidence', 'childExecution', 'changesDetected', 'contractWarnings', 'commandSummary', 'commandLog', 'error', 'threadId', 'model', 'effort', 'stageModel', 'reviewScope', 'unreviewed', 'scopeQuestion', 'approvedSuggestionIds', 'nextStep', 'nextCommand']),
+    ...(report.freshReviewRunId && { focus: report.focus ?? '' }),
     changedFiles: report.changedFiles?.slice(0, 10), changedFileCount: report.changedFiles?.length,
     kitFilesChanged: report.kitFilesChanged?.slice(0, 10) ?? report.kitFilesChanged, kitFilesChangedCount: report.kitFilesChanged?.length,
     conclusion: preview(report.markdown),
@@ -123,6 +124,7 @@ function compactStatus(value) {
 }
 
 export function compactOutput(action, value) {
+  if ((action === 'review-plan' || action === 'implement') && value.newRunStarted === false && !value.artifact) return value;
   switch (action) {
     case 'help': return value.task ? { ...value, task: compactStatus(value.task) } : value;
     case 'resume':

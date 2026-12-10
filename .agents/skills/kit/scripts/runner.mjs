@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { beginReview, childExecution, gate, planInputHash, planReviewDelta, readSnapshot, readTask, runView, saveReview, snapshot, taskDir, Unchanged, updateTask, verifiedChild } from './store.mjs';
+import { beginReview, childExecution, gate, planInputHash, planReviewDelta, readSnapshot, readTask, tryRecoverArchivedPlanReview, runView, saveReview, snapshot, taskDir, Unchanged, updateTask, verifiedChild } from './store.mjs';
 import { prepareTaskSnapshot } from './snapshot-backup.mjs';
 import { installedFiles, installationChanges } from './package-files.mjs';
 import { rulesDigest } from './snapshot.mjs';
@@ -11,42 +11,17 @@ import { inspectCodex, readChildTurn, runCodex } from './transport.mjs';
 import { inspectExec, requireExecSettings, runExec } from './exec-transport.mjs';
 import { projectTransport } from './project-config.mjs';
 import { commandEvidence, matchesCommand, sameCommandWorkspace, verifyCheckObservations } from './command-evidence.mjs';
-import { completeReport, declaredVerificationRequests, deliveryWithChecks, validateShape, writerSchema } from './delivery-report.mjs';
+import { completeReport, declaredVerificationRequests, deliveryWithChecks, writerSchema } from './delivery-report.mjs';
 import { observedPaths } from './coverage.mjs';
 import { interruptedResultReport, requirementCheck, resultReviewReport, resultReviewSchema } from './result-review.mjs';
 import { materialBinding, preflightReviewMaterials, publishReviewMaterials, verifyReviewMaterials } from './review-materials.mjs';
 import { projectChecksView } from './named-checks.mjs';
 import { verificationReceipts } from './isolated-verification.mjs';
 import { addQuestions, promptDecisions, submittedAnswers } from './questions.mjs';
+import { parsePlanReceipt } from './plan-receipt.mjs';
+import { planReviewSchema, validatePlanReceipt, planReceiptErrorCode } from './plan-review-schema.mjs';
 export { addQuestions } from './questions.mjs';
 
-const text = { type: 'string' };
-const list = (items) => ({ type: 'array', items });
-const choice = (...values) => ({ type: 'string', enum: values });
-const record = (properties) => ({
-  type: 'object',
-  additionalProperties: false,
-  properties,
-  required: Object.keys(properties),
-});
-const finding = record({
-  id: text,
-  kind: choice('defect', 'suggestion', 'environment', 'test'),
-  blocking: { type: 'boolean' },
-  description: text,
-  evidence: text,
-});
-function planReviewSchema(ticket, run) {
-  const item = run.reviewMaterials ? record({ ...finding.properties, severity: choice('low', 'medium', 'high', 'critical'),
-    ...(run.planReviewProtocol === 2 && { blockingBasis: list(record({ requirement: text, failureScenario: text, closesWhen: text })) }) }) : finding;
-  const reviewSchema = record({
-    status: choice('passed', 'changes-requested', 'blocked'),
-    markdown: text,
-    findings: list(item),
-  });
-  return ticket?.reviewScope === 'partial' ? record({ ...reviewSchema.properties,
-    status: choice('passed', 'changes-requested', 'blocked', 'incomplete'), unreviewed: list(text) }) : reviewSchema;
-}
 export function requireSupportedEffort(effort, supported) {
   if (typeof effort !== 'string' || !effort || !supported?.includes(effort)) {
     throw Error('模型目录未列出该思考强度，请通过 $kit model 核对。');
@@ -463,6 +438,13 @@ export async function recapRun(root, id, { runId } = {}, deps = {}) {
     artifact: run.delivery?.artifact ?? state.reviews?.find(review => review.token === (run.resultReviewTicket?.token ?? run.planReviewToken))?.artifact ?? null };
 }
 
+function readPlanReport(raw, ticket, run) {
+  const { report, repairs } = parsePlanReceipt(raw);
+  validatePlanReceipt(report, ticket, run);
+  const rawHash = createHash('sha256').update(raw).digest('hex');
+  return { report, receiptEvidence: { rawHash, repairs } };
+}
+
 function finishReview(root, id, run, report, evidence) {
   return owned(root, id, run.id, s => {
     (s.runs ??= []).push({ ...s.run, status: 'completed', finishedAt: new Date().toISOString(), recovery: evidence });
@@ -506,26 +488,38 @@ export async function recoverReview(root, id, deps = {}) {
     ['completed', 'failed', 'interrupted'].includes(run.turnCompleted.status) && history.status === 'unavailable';
   const approvalInterrupted = resultReview && run.browserReview && (run.lastApprovalBlock || run.pendingApprovals?.length);
   const observations = resultReview ? recoverReviewObservations(run, matches ? history.observations ?? [] : [], root) : [];
+  if (!resultReview && matches && history.status === 'completed' && !history.text && !response) {
+    evidence.receiptError = '计划评审回执为空。';
+    evidence.receiptErrorCode = 'KIT_EMPTY_PLAN_RECEIPT';
+  }
   const receipt = response ?? (matches && history.status === 'completed' ? history.text : null);
-  if (receipt && verifiedChild(run) && !['failed', 'interrupted'].includes(run.turnCompleted?.status) &&
+  if (typeof receipt === 'string' && verifiedChild(run) && !['failed', 'interrupted'].includes(run.turnCompleted?.status) &&
       !(['failed', 'interrupted'].includes(history.status) && matches) && !(history.status === 'completed' && !matches)) {
     try {
       verifyReviewMaterials(taskDir(root, id), run, issued);
-      const parsed = JSON.parse(receipt);
       let report;
       if (resultReview) {
         assertReviewerThread(state, run.threadId);
-        const checked = resultReviewReport(parsed, run, observations, root, state);
+        const checked = resultReviewReport(JSON.parse(receipt), run, observations, root, state);
         report = saveReview(root, id, 'result', issued, checked, {
           recoveredRunId: run.id, receiptSource: response === null ? 'child-history' : 'saved-response' });
       } else {
-        validateShape(parsed, planReviewSchema(issued, run));
-        report = saveReview(root, id, 'plan', issued, parsed, { recoveredRunId: run.id,
-          receiptSource: response === null ? 'child-history' : 'saved-response' });
+        let parsed, source = response === null ? 'child-history' : 'saved-response';
+        try { parsed = readPlanReport(receipt, issued, run); }
+        catch (error) {
+          if (!['KIT_INVALID_PLAN_RECEIPT', 'KIT_EMPTY_PLAN_RECEIPT'].includes(error.code) ||
+              !run.turnId || history.turnId !== run.turnId || history.status !== 'completed' ||
+              !history.text || history.text === receipt) throw error;
+          parsed = readPlanReport(history.text, issued, run);
+          source = 'child-history';
+        }
+        report = saveReview(root, id, 'plan', issued, parsed.report, { recoveredRunId: run.id,
+          receiptSource: source, receiptEvidence: parsed.receiptEvidence });
       }
       return finishReview(root, id, run, report, evidence);
     } catch (error) {
       evidence.receiptError = error.message;
+      if (error.code) evidence.receiptErrorCode = error.code;
     }
   }
   if (approvalInterrupted && terminal && verifiedChild(run)) {
@@ -646,6 +640,23 @@ export function resumeWrite(root, id, deps = {}) {
 }
 
 export async function execute(root, id, action, options = {}, deps = {}) {
+  if (action === 'review-plan' && !options.resumeReviewRunId) {
+    const state = readTask(root, id);
+    if (state.run || state.draft || state.questions.some(q => !q.closed && q.answer == null)) {
+      throw Error('请先用 $kit-resume 继续当前运行、草稿或待答问题。');
+    }
+    if (options.freshReview !== undefined && typeof options.freshReview !== 'boolean') throw Error('freshReview 必须是布尔值');
+    if (options.freshReview === true) {
+      const latestId = state.runs?.at(-1)?.id;
+      if (!latestId || options.freshReviewRunId !== latestId) throw Error('原评审运行已变化，请重新查看恢复结果。');
+    } else {
+      const archived = tryRecoverArchivedPlanReview(root, id, options);
+      if (archived?.report) return { ...archived.report, newRunStarted: false, freshReviewRunId: archived.report.runId };
+      if (archived) return { receiptStatus: 'requires-fresh-review', newRunStarted: false,
+        reason: archived.reason, runId: archived.runId, freshReviewRunId: archived.runId,
+        nextCommand: '$kit-review-plan', nextStep: '请确认是否按原范围重新评审。' };
+    }
+  }
   if (action === 'review-result' && options.restart) {
     const { run } = readTask(root, id);
     if (run) {
@@ -733,7 +744,8 @@ async function launchStage(root, id, action, options, deps, retry) {
         fromPlan: options.fromPlan, focus: options.focus, browserRequired: options.browserRequired === true, browserReview: options.browserReview === true });
       ticket = draft.ticket;
     } else if (resultReview) ticket = initial.draft.ticket;
-    else ticket = retry ? initial.reviewTickets.plan : beginReview(root, id, 'plan', { focus: options.focus, reviewScope: options.reviewScope });
+    else ticket = retry ? initial.reviewTickets.plan : beginReview(root, id, 'plan', { focus: options.focus, reviewScope: options.reviewScope,
+      freshReviewRunId: options.freshReview === true ? options.freshReviewRunId : undefined });
   }
   if (!writing && !ticket) throw Error('缺少原评审票据，请先核对中断记录。');
   const configured = writeConfig ?? projectChecksView(root);
@@ -788,7 +800,7 @@ async function launchStage(root, id, action, options, deps, retry) {
       resumedThreadId: resumeThread,
       threadId: resumeThread,
       planReviewToken: action === 'review-plan' ? ticket.token : undefined,
-      ...(action === 'review-plan' && { planReviewProtocol: 2, planInputHash: planInputHash(s) }),
+      ...(action === 'review-plan' && { planReviewProtocol: 2, planReviewTicket: ticket, planInputHash: planInputHash(s) }),
       resultReviewTicket: resultReview ? ticket : undefined,
       ...(resultReview && { resultReviewMode: s.draft.coverage.recheck?.mode ?? 'full' }),
       browserRequired: resultReview ? ticket.browserRequired : undefined,
@@ -956,8 +968,9 @@ async function launchStage(root, id, action, options, deps, retry) {
     if (!result.model || !result.effort || result.model !== selected.id || result.effort !== effort) {
       throw Error('子线程实际模型或思考强度与主会话不一致，已保留原始报告。');
     }
-    const current = readTask(root, id),
-      parsed = JSON.parse(result.text);
+    const current = readTask(root, id);
+    const planReceipt = action === 'review-plan' ? readPlanReport(result.text, ticket, current.run) : null;
+    const parsed = planReceipt ? planReceipt.report : JSON.parse(result.text);
     if (!writing) verifyReviewMaterials(taskDir(root, id), run, ticket);
     let report;
     if (writing) {
@@ -968,8 +981,8 @@ async function launchStage(root, id, action, options, deps, retry) {
       const checked = resultReviewReport(parsed, current.run, current.run.observedItems, root, current);
       report = saveReview(root, id, 'result', ticket, checked, { receiptSource: 'child-response' });
     } else {
-      validateShape(parsed, planReviewSchema(ticket, run));
-      report = saveReview(root, id, 'plan', ticket, parsed, { receiptSource: 'child-response' });
+      report = saveReview(root, id, 'plan', ticket, parsed, {
+        receiptSource: 'child-response', receiptEvidence: planReceipt.receiptEvidence });
     }
     owned(root, id, runId, (s) => {
       if (writing) {
@@ -986,11 +999,19 @@ async function launchStage(root, id, action, options, deps, retry) {
     owned(root, id, runId, (s) => {
       s.run.status = 'interrupted';
       s.run.error = e.message;
+      if (action === 'review-plan') {
+        const code = e.code ?? planReceiptErrorCode(s.run);
+        if (['KIT_INVALID_PLAN_RECEIPT', 'KIT_INVALID_PLAN_SHAPE', 'KIT_EMPTY_PLAN_RECEIPT'].includes(code)) s.run.receiptErrorCode = code;
+      }
       if (e.code === 'KIT_APPROVAL_BLOCKED' && !s.run.lastApprovalBlock) {
         s.run.lastApprovalBlock = { kind: 'policy', status: 'blocked', reason: e.message, at: new Date().toISOString() };
       }
       closeRunQuestions(s, runId);
     });
-    throw Error(e.message + '；请用 $kit resume 核对本次运行。', { cause: e });
+    const code = e.code ?? planReceiptErrorCode({ action, error: e.message });
+    const receiptStatus = ['KIT_INVALID_PLAN_RECEIPT', 'KIT_INVALID_PLAN_SHAPE'].includes(code) ? 'invalid-reply' :
+      code === 'KIT_EMPTY_PLAN_RECEIPT' ? 'no-final-reply' : undefined;
+    throw Object.assign(Error(e.message + '。运行 ' + runId + '，请用 $kit-resume 核对。', { cause: e }),
+      { runId, code, receiptStatus, archived: false });
   }
 }

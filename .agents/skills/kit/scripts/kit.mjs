@@ -7,6 +7,7 @@ import { resolve, join } from 'node:path';
 
 const root = fileURLToPath(new URL('../../../../', import.meta.url));
 const pkg = fileURLToPath(new URL('../', import.meta.url));
+const freshReviewText = '重新独立评审';
 const out = (value, compact) => process.stdout.write(JSON.stringify(value, null, compact ? undefined : 2) + '\n');
 const fail = (message) => {
   throw Error(message);
@@ -159,6 +160,23 @@ async function withRunEvents(start, readCurrentRun) {
   }
 }
 
+async function planReviewReceipt(state) {
+  if (!state.plan) return;
+  const matches = run => run?.action === 'review-plan' && run.planVersion === state.plan.version;
+  const run = matches(state.run) ? state.run : state.runs?.findLast(matches);
+  if (!run) return;
+  const archived = run.id !== state.run?.id;
+  const details = { runId: run.id, planVersion: run.planVersion, archived };
+  const report = state.reviews.findLast(review => review.kind === 'plan' && review.version === run.planVersion &&
+    review.token === run.planReviewToken && review.runId === run.id);
+  if (report) return { ...details, receiptStatus: 'recorded', message: '计划评审报告已正式入库。', artifact: report.artifact };
+  const { planReceiptErrorCode } = await import('./plan-review-schema.mjs');
+  const code = planReceiptErrorCode(run);
+  const suffix = archived ? '运行已归档。' : '运行尚未归档。';
+  if (code === 'KIT_EMPTY_PLAN_RECEIPT') return { ...details, receiptStatus: 'no-final-reply', message: '未收到最终回复。' + suffix };
+  if (code === 'KIT_INVALID_PLAN_RECEIPT') return { ...details, receiptStatus: 'invalid-reply', message: '最终回复格式错误。' + suffix };
+}
+
 async function main(action, args, views) {
   if (process.env.CODEX_KIT_CHILD === '1') fail('工作流命令由主会话运行');
   const { commands } = await import('./commands.mjs');
@@ -228,6 +246,7 @@ async function main(action, args, views) {
     const previous = state.resultReview;
     const lastCoverage = previous?.coverageVersion === 1 && Array.isArray(previous.coverage?.files) ? previous.coverage : null;
     const planReview = store.verifiedPlanReviewStatus(root, state, currentHash);
+    const pending = questions.questionView(state).pending;
     const resultReview = ['current', 'incomplete'].includes(advice.status) ? state.resultReview.status : advice.status;
     const task = store.taskSummary(state, id, { planReview, resultReview, implementation, repair, retry, skipAllowed, advice, live });
     const nextError = configError || (['$kit-review-plan', '$kit-implement', '$kit-fix'].includes(task.nextCommand) && transport.error);
@@ -260,6 +279,7 @@ async function main(action, args, views) {
           }
         : null,
       planReview,
+      planReviewReceipt: await planReviewReceipt(state),
       resultReview,
       lastFileReview: lastCoverage ? {
         deliveryId: state.resultReview.deliveryId,
@@ -299,11 +319,12 @@ async function main(action, args, views) {
       run: state.run ? { ...store.runView(state.run), live } : null,
       draft: state.draft ?? null,
       reviewCheckpoints: state.run?.reviewCheckpoints ?? [],
-      pending: state.questions.filter(q => !q.answer && !q.closed),
+      pending,
+      ...(pending.length && { decisionStatus: 'waiting-for-answer' }),
       lastDecision: state.questions.filter((q) => !q.closed && !q.runId).at(-1),
       implementation: configError ? { ok: false, reason: configError } : implementation,
       repair: configError ? { ok: false, reason: configError } : repair,
-      ...(nextError && !state.draft && !state.run ? { nextCommand: '$kit-doctor', nextStep: nextError } : {}),
+      ...(nextError && !pending.length && !state.draft && !state.run ? { nextCommand: '$kit-doctor', nextStep: nextError } : {}),
     };
   };
   if (action === 'help') {
@@ -432,7 +453,9 @@ async function main(action, args, views) {
     state = store.readTask(root, id);
     const { nextStep, nextCommand, pending } = await summary();
     const scopeQuestion = report.scopeQuestionId && pending.find(q => q.id === report.scopeQuestionId);
-    return { ...report, taskId: id, nextStep, nextCommand,
+    return { ...report, taskId: id, nextCommand,
+      nextStep: report.freshReviewRunId ? nextStep + ' 需要新的独立意见时输入 $kit-review-plan ' + freshReviewText + '。' : nextStep,
+      ...(report.kind === 'plan' && report.artifact && report.runId && { receiptStatus: 'recorded' }),
       ...(report.artifact && { artifactPath: join(store.taskDir(root, id), report.artifact) }),
       ...(scopeQuestion && { scopeQuestion }) };
   }
@@ -441,8 +464,27 @@ async function main(action, args, views) {
     const opened = await hostReview.openHostReview(root, id, { ...p, restart: action === 'restart-review' });
     return opened.artifact ? stageReceipt(opened) : opened;
   }
+  if (action === 'implement' || action === 'review-plan') {
+    const { pending } = questions.questionView(state);
+    if (pending.length) {
+      const run = state.run;
+      return { taskId: id, action, runId: run?.id ?? null, receiptStatus: 'waiting-for-answer', newRunStarted: false,
+        pending, ...(run && { answerHostSessionId: run.answerHostSessionId ?? run.hostThreadId }),
+        nextStep: run ? '原运行等待作答。由负责问答的会话按原题 UUID 保存回答，然后继续等待该运行。' :
+          '等待用户作答。按原题 UUID 展示题目和选项，保存真实回答后按选择继续。' };
+    }
+  }
   if (['implement', 'fix', 'review-plan'].includes(action)) {
-    return stageReceipt(await withRunEvents(deps => runner.execute(root, id, action, p, deps), () => store.readTask(root, id).run));
+    let options = p;
+    if (action === 'review-plan' && args[0] === '--text' && p.focus.trim() === freshReviewText) {
+      const previous = state.runs?.at(-1);
+      options = previous?.action === 'review-plan' && previous.planVersion === state.plan?.version
+        ? { focus: previous.focus, reviewScope: previous.reviewScope, freshReview: true, freshReviewRunId: previous.id }
+        : {};
+    }
+    const result = await withRunEvents(deps => runner.execute(root, id, action, options, deps), () => store.readTask(root, id).run);
+    if (result.receiptStatus === 'requires-fresh-review') return { ...result, taskId: id };
+    return stageReceipt(result);
   }
   fail('未知操作 ' + action);
 }
@@ -468,6 +510,7 @@ try {
   }
 } catch (e) {
   const error = views ? views.compactError(e) : { error: e.message, latestDraft: e.latestDraft, decisions: e.decisions };
+  if (e.receiptStatus) Object.assign(error, { code: e.code, runId: e.runId, receiptStatus: e.receiptStatus, archived: e.archived });
   process.stderr.write(JSON.stringify(error) + '\n');
   process.exitCode = 1;
 }
