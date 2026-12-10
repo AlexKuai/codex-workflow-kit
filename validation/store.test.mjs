@@ -82,6 +82,46 @@ test('creation replay preserves the deliberate selection of a later task', t => 
   assert.notEqual(anotherSession.id, a.id);
 });
 
+test('legacy UUID reservations and readable names coexist across binding and recovery', t => {
+  const { root, id: readable } = workspace(t);
+  const legacy = '8024677b-bb6b-461b-af69-849ac7b19bbb';
+  const hash = value => createHash('sha256').update(value).digest('hex');
+  const requestId = 'before-upgrade', requirement = 'Historical task';
+  const binding = { id: null, requests: { [hash(requestId)]: {
+    id: legacy, requirementHash: hash(requirement), title: 'Original title', selection: null, complete: false,
+  } } };
+  fs.writeFileSync(path.join(root, '.codex-workflow', 'sessions', hash('old') + '.json'), JSON.stringify(binding));
+  const replay = () => store.createPlanningTask(root, requirement, { requestId, suggestedTask: 'new-title' }, 'old');
+  assert.equal(replay().id, legacy);
+  const draft = store.readTask(root, legacy).draft;
+  assert.equal(store.activeTask(root, 'old'), legacy);
+  assert.deepEqual(store.listTasks(root), [legacy, readable].sort());
+  assert.deepEqual(store.taskSummaries(root, legacy).map(row => row.title).sort(), ['Original title', 'Validate the form']);
+  store.useTask(root, readable, 'old');
+  assert.equal(replay().boundTaskId, readable);
+  store.useTask(root, legacy, 'old');
+  assert.equal(store.continuePlan(root, legacy, 'Continue after upgrade').draftId, draft.draftId);
+  assert.equal(path.basename(store.taskDir(root, legacy)), legacy);
+});
+
+test('explicit names are portable path segments and suffixes fit the length limit', t => {
+  const { root, id } = workspace(t);
+  for (const suggestedTask of ['../outside', 'a/b', 'a\\b', 'a--b', 'bad.', '-lead', 'aux', 'con',
+    'nul', 'prn', 'com1', 'lpt9', 'A', 'a'.repeat(65), '8024677b-bb6b-461b-af69-849ac7b19bbb']) {
+    assert.throws(() => store.createPlanningTask(root, 'Task', { requestId: 'bad', suggestedTask }, 'one'), /suggestedTask/);
+  }
+  assert.deepEqual(store.listTasks(root), [id]);
+  const base = 'a'.repeat(62) + '-b';
+  const create = requestId => store.createPlanningTask(root, '中文需求', { requestId, suggestedTask: base }, 'one');
+  assert.equal(create('first').id, base);
+  assert.equal(create('second').id, 'a'.repeat(62) + '-2');
+  const occupied = path.join(root, '.codex-workflow', 'tasks', 'meeting-notes');
+  fs.writeFileSync(occupied, 'Keep this file');
+  assert.equal(store.createTask(root, 'Meeting notes', 'one'), 'meeting-notes-2');
+  assert.ok(!store.listTasks(root).includes('meeting-notes'));
+  assert.equal(fs.readFileSync(occupied, 'utf8'), 'Keep this file');
+});
+
 test('legacy task records and real thread bindings remain selectable and continuable', t => {
   const { root, id } = workspace(t);
   const directory = store.taskDir(root, id);
@@ -134,23 +174,25 @@ test('legacy result draft requires fresh browser evidence', t => {
   assert.equal(store.saveReview(root, id, 'result', fresh, clear).token, fresh.token);
 });
 
-test('concurrent identical creation requests publish and bind exactly one task', async t => {
+test('concurrent requests reuse their own publications and suffix names across sessions', async t => {
   const { root } = workspace(t);
   const moduleUrl = new URL('../.agents/skills/kit/scripts/store.mjs', import.meta.url).href;
   const code = `import {createPlanningTask} from ${JSON.stringify(moduleUrl)};
-    console.log(JSON.stringify(createPlanningTask(process.argv[1],'concurrent',{requestId:'one'},'replays')));`;
-  const create = () => new Promise((resolve,reject) => {
-    const child = spawn(process.execPath, ['--input-type=module','-e',code,root]);
+    console.log(JSON.stringify(createPlanningTask(process.argv[1],'concurrent',{requestId:'one',suggestedTask:'review-forms'},process.argv[2])));`;
+  const create = session => new Promise((resolve,reject) => {
+    const child = spawn(process.execPath, ['--input-type=module','-e',code,root,session]);
     let output = '',errors = '';
     child.stdout.on('data', part => { output += part; });
     child.stderr.on('data', part => { errors += part; });
     child.on('error', reject);
     child.on('close', status => status ? reject(Error(errors)) : resolve(JSON.parse(output)));
   });
-  const results = await Promise.all([create(),create(),create(),create()]);
-  assert.equal(new Set(results.map(r => r.id)).size, 1);
-  assert.equal(results.filter(r => !r.creationReplay).length, 1);
-  assert.equal(store.listTasks(root).length, 2);
+  const sessions = ['alpha', 'beta', 'alpha', 'gamma'];
+  const results = await Promise.all(sessions.map(create));
+  assert.equal(results[0].id, results[2].id);
+  assert.deepEqual([...new Set(results.map(r => r.id))].sort(), ['review-forms', 'review-forms-2', 'review-forms-3']);
+  assert.equal(results.filter(r => !r.creationReplay).length, 3);
+  results.forEach((result, i) => assert.equal(store.activeTask(root, sessions[i]), result.id));
 });
 
 test('a crash between publication and binding can replay without overwriting a later selection', t => {
@@ -169,7 +211,8 @@ test('a crash between publication and binding can replay without overwriting a l
     const result = spawnSync(process.execPath,['--input-type=module','-e',code,root,session]);
     assert.equal(result.status, 73, String(result.stderr));
     if (chooseOther) store.useTask(root, id, session);
-    const replay = store.createPlanningTask(root,'Interrupted',{requestId:'retry'},session);
+    const replay = store.createPlanningTask(root,'Interrupted',{requestId:'retry', suggestedTask:'changed-on-retry'},session);
+    assert.equal(replay.id, chooseOther ? 'interrupted-2' : 'interrupted');
     assert.equal(replay.creationReplay, true);
     assert.equal(replay.boundTaskId, chooseOther ? id : replay.id);
     assert.equal(store.activeTask(root, session), replay.boundTaskId);
@@ -180,7 +223,7 @@ test('a crash between publication and binding can replay without overwriting a l
 test('plan continuation preserves full supplements, questions, previous plans and task identity', t => {
   const { root } = workspace(t);
   const requirement = '长需求'.repeat(40);
-  const { id } = store.createPlanningTask(root, requirement, { requestId: 'new-plan' }, 'writer');
+  const { id } = store.createPlanningTask(root, requirement, { requestId: 'new-plan', suggestedTask: 'continue-original-plan' }, 'writer');
   store.updateTask(root,id,s=>{s.draft.notes='existing draft';s.questions.push({id:'Q1',answer:'yes'});});
   const first = 'Detailed supplement\nPreserve all lines.  ';
   store.continuePlan(root, id, first);

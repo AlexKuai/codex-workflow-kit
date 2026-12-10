@@ -56,7 +56,7 @@ $kit-fix 优先修复键盘导航
 $kit-review-result 复测上一轮的键盘导航问题
 ```
 
-用 `$kit-new` 可在同一会话创建第二个任务。用 `$kit-list` 查找名称和 ID，再用 `$kit-use <任务ID>` 切回。用 `$kit-plan` 继续当前任务。
+用 `$kit-new` 可在同一会话创建第二个任务。Kit 会同时生成标题和英文短名。例如「重新设计 AKI 汇报 PPT」的任务目录可以是 `.codex-workflow/tasks/redesign-aki-slides/`，用 `$kit-use redesign-aki-slides` 即可切回。独立新建的同名任务依次加 `-2`、`-3`，同一次创建重试会沿用原 ID。补充需求后 ID 固定。用 `$kit-list` 可以查看新旧任务的标题和完整 ID。已有任务继续用原 UUID、目录和会话绑定。用 `$kit-plan` 继续当前任务。
 
 ## 选择交付目标和下一步
 
