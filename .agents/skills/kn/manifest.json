@@ -1,0 +1,33 @@
+{
+  "skills": [
+    "kn",
+    "kn-fix",
+    "kn-implement",
+    "kn-plan",
+    "kn-review"
+  ],
+  "files": {
+    "kn/SKILL.md": "6f660d249f1ed618f7a5597c30871996b0e416d6fafc1e24e4d49f262efe1784",
+    "kn/agents/openai.yaml": "5ff0eefdb2b46cfc6e3a12b4ecdd0aa00038b3b23caca3367eed7b2e06a7ef61",
+    "kn/references/browser.md": "2f3846c9e1e2572412e4eb03e1457936ed361921599ff0dde043a5e0d0de2fb3",
+    "kn/references/delivery.md": "757b3b2e4017e1eeb683c20ca8b5315680e16495433d7c8ff731bb2fe77edbaf",
+    "kn/references/protocol.md": "8d66cea4a750d8f68d326f2e864f8fb0950100014d489734febe76650824674e",
+    "kn/references/questions.md": "dbdfe2f09ea136f1d35f01e0578c4518bf2e48b7c2d6624e34c1d9986349a5c5",
+    "kn/references/review.md": "44745a37516a426627cc9fe7dd7086e16e83e4e11f379ff82636c8f54413926e",
+    "kn/references/sources.md": "35b2a8b95abe769664e14e38a8072890a846f07ba00239fdad628abac363cfb7",
+    "kn/scripts/check-copy.mjs": "15b06d876f5837e453bc3fead0b395c0b8894a9eaae9921e244e41d9ce960fab",
+    "kn/scripts/kn.mjs": "74f044877bfcd55a21ba2bbcec3a838d7441f1080878e40400f3184e0a9d61ef",
+    "kn/scripts/observations.mjs": "faa53b3ab2f2d24cb6e0f6e353614cd4df7a3c19c3bc9a40597818d1bb066996",
+    "kn/scripts/project.mjs": "3756135b5cddbd04e3f26a55b11a24142d99f1e0041695f95eba2c7af538608f",
+    "kn/scripts/review.mjs": "e7a675de13feaacaa177c6227d1aa58c13a6f7e1a84eb80c9ed8e8f98cf1f69e",
+    "kn/scripts/workflow.mjs": "2a9b08e71c2ff490d087285405fd9a1dae66b0000a78fab65e0692b95d1699db",
+    "kn-fix/SKILL.md": "7e9079b67a3462c3205ab02d8f71fc4cae678bf6c233018483e87620d2af4844",
+    "kn-fix/agents/openai.yaml": "ea72008184a8422a41afc75687d4e0b1579d422a611cbb5e1b9368ca7e7a8967",
+    "kn-implement/SKILL.md": "af70aaf72838549722f426a29ddf81d37b540b57f001f745617dc48aeec71f4d",
+    "kn-implement/agents/openai.yaml": "ea470a434b34e23f5cad370531dbbacef3b2e8f69acc95b5b3f370b1994fdcae",
+    "kn-plan/SKILL.md": "ab65bea9eb02c6693d0c70d0a046fc256aec998f7e51e1ecc920fe30e99feecf",
+    "kn-plan/agents/openai.yaml": "7c9528cadcb0321d2db54392eaf427819ecd290ef4967be97f04f36046a44fd8",
+    "kn-review/SKILL.md": "49d3ed7e9005c3870a77cb631523dde44e3b368461a0f0b3ebef25385b1f2462",
+    "kn-review/agents/openai.yaml": "70ca250c2978acb24959e16b26c3049b9850c9f0441291055f293093db0aff09"
+  }
+}

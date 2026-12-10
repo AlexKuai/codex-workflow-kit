@@ -1,0 +1,6 @@
+interface:
+  display_name: "KN 代码任务"
+  short_description: "查询项目代码任务，切换任务绑定并接续当前阶段或查看下一步"
+  default_prompt: "用 $kn 查看当前任务和下一步。"
+policy:
+  allow_implicit_invocation: false
