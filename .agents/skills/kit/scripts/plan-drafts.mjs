@@ -33,6 +33,16 @@ export function savePayload(input) {
   const { taskId, draftRevision, baseVersion, draftId, fromDraft, ...payload } = input;
   if (fromDraft !== undefined && typeof fromDraft !== 'boolean') throw Error('fromDraft 必须为布尔值');
   if (fromDraft && payload.markdown !== undefined) throw Error('fromDraft 与内联 markdown 只能选择一项');
+  if (payload.awaitingInput !== undefined) {
+    const material = payload.awaitingInput;
+    const hasText = value => typeof value === 'string' && value.trim().length > 0;
+    if (!hasText(material?.request) || !hasText(material?.howToProvide) ||
+        (material.alternative !== undefined && !hasText(material.alternative))) {
+      throw Error('awaitingInput 需要 request 与 howToProvide 两段文字，可附 alternative');
+    }
+    payload.awaitingInput = { request: material.request, howToProvide: material.howToProvide,
+      ...(material.alternative !== undefined && { alternative: material.alternative }) };
+  }
   return payload;
 }
 

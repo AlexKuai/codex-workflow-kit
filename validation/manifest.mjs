@@ -38,7 +38,7 @@ function walk(relative) {
 // Each sibling is a standalone entry. Link a shared reference at the point
 // where it is needed, so that opening a short command costs one short read.
 const instructions = {
-  new: '缺需求时询问。根据原文拟中文标题和英文短名，调用 `new`，传 `{"requirement":"原始需求","title":"短标题","suggestedTask":"redesign-aki-slides","requestId":"本次请求的 UUID"}`。短名用小写字母、数字和连字符，最多 64 字符，避开设备名。用返回的 `id`。重试复用原 JSON。`creationReplay:true` 时核对进度，保留后来选择的 `boundTaskId`。新草稿从 `baseVersion:0` 开始，按[规划和修订](../kit/references/planning.md)保存初版。',
+  new: '缺需求时询问。按原文拟中文标题、英文短名，调用 `new` 传 `{"requirement":"原始需求","title":"短标题","suggestedTask":"redesign-aki-slides","requestId":"本次请求的 UUID"}`。短名限小写字母、数字和连字符，最长 64 字符，避开设备名。用返回的 `id`，重试复用原 JSON。`creationReplay:true` 时核对进度，保留后选的 `boundTaskId`。新草稿从 `baseVersion:0` 开始，按[规划和修订](../kit/references/planning.md)保存初版。`$kit-new` 只表示创建任务，下一步取保存回执。',
   plan: '调用 `plan`，将补充原文传入 `focus`，无补充时可直接继续。返回 `requiresReviewChoice` 时读取[重新规划前的选择](../kit/references/plan-choice.md "review-choice")，保留本次 `choiceKey`。取得草稿后按[规划和修订](../kit/references/planning.md)保存本次方案。',
   'revise-plan': "调用 `revise-plan`，传可选 `focus`。主会话按[规划和修订](../kit/references/planning.md)局部更新有效方案，另存每项意见的决定和理由。",
   'review-plan': '按[独立 CLI](../kit/references/child.md)运行 `review-plan`，用 `focus` 传用户原话。按用户意图传 `reviewScope:"full"`（完整评审，可加重点）或 `"partial"`（明确只查子集）。局部报告在 `unreviewed` 列出未审范围，完整实施前重审。有 `pending` 或 `scopeQuestion` 就按[问答](../kit/references/questions.md "questions")重开原卡并保存回答。遇 `requires-fresh-review` 展示运行 ID 和原因。恢复成功时报告入库结论及重评命令。用户要求重新独立评审时，用 `--text 重新独立评审` 派发；有原回执也可沿用其 `reviewScope`、`focus`，传 `freshReview:true` 和返回的 `freshReviewRunId`。向用户逐项给出编号、失败情形和具体关闭条件，报告链接直接用 `artifactPath`。',

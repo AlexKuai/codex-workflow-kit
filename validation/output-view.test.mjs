@@ -94,6 +94,9 @@ test('stage entries reopen the same unanswered choice and run only after the rea
       assert.equal(result.receiptStatus, 'waiting-for-answer');
       assert.equal(result.runId, null);
       assert.equal(result.newRunStarted, false);
+      assert.equal(result.nextActions[0].kind, 'answer');
+      assert.equal(result.nextActions[0].command, null);
+      assert.equal(result.nextMessage, call('status').value.nextMessage);
     }
     assert.deepEqual(readFileSync(stateFile), before);
     call('answer', { answers: [{ id: q.id, optionNumber }] });
@@ -136,6 +139,12 @@ test('explicit independent re-review starts a new run with the recovered scope a
   assert.equal(recovered.focus, request.focus);
   assert.equal(recovered.reviewScope, request.reviewScope);
   assert.match(recovered.nextStep, /\$kit-review-plan 重新独立评审/);
+  assert.equal(recovered.nextActions.at(-1).command, '$kit-review-plan 重新独立评审');
+  assert.ok(recovered.nextMessage.includes(recovered.nextActions.at(-1).command));
+  const waited = call('wait', { runId: previous.runId }).value;
+  assert.equal(waited.event, 'finished');
+  assert.deepEqual(waited.nextActions, waited.report.nextActions);
+  assert.equal(waited.nextMessage, call('status').value.nextMessage);
 
   const fresh = call('review-plan', '重新独立评审').value;
   assert.notEqual(fresh.runId, previous.runId);
@@ -252,6 +261,41 @@ test('installed status and poll expose pending native approval scopes and the sa
     assert.equal(run.childExecution.status, 'waiting-approval');
     assert.deepEqual(run.approvalCommand, ['codex', 'resume', '--remote', 'unix://', 'child-thread']);
   }
+  for (const compact of [true, false]) {
+    const wait = call('wait', { runId: 'run' }, compact).value;
+    assert.equal(wait.event, 'approval');
+    assert.equal(wait.nextActions[0].kind, 'approval');
+    assert.equal(wait.nextActions[0].command, wait.approvalCommand.join(' '));
+    assert.equal(wait.nextMessage, call('status', {}, compact).value.nextMessage);
+  }
+});
+
+test('configuration diagnostics replace blocked stage choices in receipts and status', t => {
+  const { root, call } = install(t);
+  const task = call('new', { requestId: 'invalid-checks', requirement: 'Write a note' }).value;
+  const plan = { ...credentials(task.draft), markdown: 'Write the note.', contract,
+    awaitingInput: { request: 'Provide the source note', howToProvide: 'Paste it in the current conversation' } };
+  call('save-plan', plan);
+  mkdirSync(join(root, '.codex'), { recursive: true });
+  writeFileSync(join(root, '.codex', 'kit.json'), '{"checks":"invalid"}');
+  for (const compact of [true, false]) {
+    const saved = call('save-plan', plan, compact).value;
+    assert.equal(saved.nextCommand, '$kit-doctor');
+    assert.deepEqual(saved.nextActions.map(item => item.command), ['$kit-doctor']);
+    assert.match(saved.nextMessage, /\$kit-doctor/);
+    assert.doesNotMatch(saved.nextMessage, /\$kit-(review-plan|implement)/);
+    assert.equal(call('status', {}, compact).value.nextMessage, saved.nextMessage);
+  }
+  writeFileSync(join(root, '.codex', 'kit.json'), '{"transport":"invalid"}');
+  const status = call('status').value;
+  assert.equal(status.nextActions[0].kind, 'provide-input');
+  assert.equal(status.nextActions.at(-1).command, '$kit-doctor');
+  assert.doesNotMatch(status.nextMessage, /\$kit-(review-plan|implement)/);
+  const revised = call('plan', { focus: 'Use the note supplied in chat.' }).value;
+  const saved = call('save-plan', { ...credentials(revised), markdown: 'Use the supplied note.', contract }).value;
+  assert.equal(saved.nextActions[0].command, '$kit-doctor');
+  assert.ok(saved.nextActions.some(item => item.kind === 'plan'));
+  assert.doesNotMatch(saved.nextMessage, /\$kit-(review-plan|implement)/);
 });
 
 test('a large active review keeps its ticket, warnings, pending question and complete details on demand', t => {

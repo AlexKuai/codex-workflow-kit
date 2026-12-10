@@ -11,6 +11,7 @@ import { editBody, draftCredentials, matchesDraft, savePayload, confirmReplay } 
 import { validateContract, renderPlan } from './goal-contract.mjs';
 import { editablePlanBody, mergePlanDecisions, renderPlanDecisions, assessReviewCarry, planLineDelta, planReportStatus, repeatedPlanDisputes } from './plan-decisions.mjs';
 import { expectedCoverage, saveCoverage, coverageMarkdown, scanScope } from './coverage.mjs';
+import { action, formatNextMessage } from './next-actions.mjs';
 import { reviewCheckSections } from './result-review.mjs';
 import { addQuestions, promptDecisions } from './questions.mjs';
 import { parsePlanReceipt } from './plan-receipt.mjs';
@@ -639,83 +640,146 @@ export function resultPlanningAdvice(root, state, getWorkspace = () => snapshot(
   return result('current', '成果报告与当前计划、交付和项目文件一致。', 'continue');
 }
 
+const reviewPlan = (label = '评审当前计划', condition) => action('review-plan', '$kit-review-plan', label,
+  '独立评审会核对计划并给出实施或修订意见', condition);
+const reviewResult = (label = '评审本次交付', condition) => action('review-result', '$kit-review-result', label,
+  '主会话核对实际文件、交付目标和验证证据，保存成果评审', condition);
+const planAgain = (condition = '希望在同一任务中调整方案') => action('plan', '$kit-plan <补充需求>', '调整当前任务的计划',
+  '带入补充需求并打开规划草稿', condition);
+const inspect = (label, condition) => action('status', '$kit-status', label, '查看当前任务的状态、证据和可用操作', condition);
+const resume = (label, outcome) => action('resume', '$kit-resume', label, outcome);
+
+function repairActions(verified, numbered) {
+  const actions = [];
+  const { repair, approvedRepair } = verified;
+  if (repair?.ok && repair.ids?.length) {
+    const command = numbered ? '$kit-fix ' + repair.ids[0] : '$kit-fix';
+    actions.push(action('fix', command, numbered ? '先修已确认的缺陷 ' + repair.ids[0] : '修复已确认缺陷 ' + repair.ids.join('、'),
+      '按当前评审修复选定缺陷，修复后用 $kit-review-result 复核'));
+  }
+  if (approvedRepair?.ok && approvedRepair.ids?.length) {
+    const id = approvedRepair.ids[0];
+    actions.push(action('fix', '$kit-fix ' + id, '处理范围内建议 ' + id,
+      '仅处理指定的已批准建议，完成后重新评审', '希望采纳这条已批准的建议'));
+  }
+  return actions;
+}
+
+function pendingCoverage(review) {
+  const files = review.coverage?.files ?? [];
+  const unread = files.filter(file => file.status !== 'reviewed').length;
+  const unclassified = files.filter(file => file.status === 'reviewed' && file.fileRole === 'unknown').length;
+  const blocked = reviewCheckSections(files, review.checks).engineering.filter(check => check.status === 'blocked').length;
+  const pending = [];
+  if (unread) pending.push(unread + ' 个文件待补读');
+  if (unclassified) pending.push(unclassified + ' 个已读文件待确认用途');
+  if (blocked) pending.push(blocked + ' 项工程维度待补评');
+  if (pending.length) return '继续成果评审，还有 ' + pending.join('，');
+  return review.findings?.some(f => f.kind === 'environment') ? '恢复环境后继续成果评审' : '继续核对尚未完成的成果评审';
+}
+
 function deliveryGuidance(state, verified) {
   const { delivery, resultReview: review } = state;
-  const { advice, repair, retry } = verified;
-  if (advice?.revisableFromRun) return ['$kit-revise-plan', advice.note];
+  const { advice, retry } = verified;
+  if (advice?.revisableFromRun) return [action('revise-plan', '$kit-revise-plan', '根据执行报告修订计划',
+    '将本次未产生文件改动的原因带入修订草稿'), reviewResult('核对本次执行报告和工作区')];
   if (advice?.recommended === 'inspect') {
-    const retryHint = advice.confirmedFailure && retry?.ok ? '排除原因后，可明确要求 $kit-implement 重试本次实现。' : '';
-    return ['$kit-status', advice.note + retryHint];
+    const actions = [inspect(advice.note)];
+    if (advice.confirmedFailure && retry?.ok) actions.push(action('implement', '$kit-implement', '重试本次实现',
+      '核对原交付后重新执行当前计划', '已排除失败原因并明确选择重试'));
+    return actions;
   }
-  if (advice?.onlyAdded?.length) return ['$kit-plan', '仅新增文件，可继续当前任务规划'];
-  if (advice?.status === 'invalid') return ['$kit-review-result', advice.note];
-  if (advice?.status === 'stale') return ['$kit-review-result', '重新评审当前交付'];
+  if (advice?.onlyAdded?.length) return [planAgain('仅新增文件且要继续规划，按提示确认继续'), reviewResult('评审新增文件')];
+  if (advice?.status === 'invalid' || advice?.status === 'stale') return [reviewResult('重新评审当前交付', advice.note)];
   if (!review || review.deliveryId !== delivery.id || review.version !== delivery.planVersion) {
-    if (delivery.error) {
-      if (delivery.changesDetected === true) return ['$kit-review-result', '执行异常且文件有改动。先核对错误与实际文件，再评审已有改动。'];
-      return ['$kit-review-result', '先核对原始回执和实际交付，再评审成果。'];
-    }
-    return ['$kit-review-result', '评审本次交付。自测发现问题可用 $kit-review-result <复现步骤>，想换方案可用 $kit-plan <新方案>。'];
+    const label = delivery.error ? '核对执行异常、原始回执和实际文件，评审已有交付' : '评审本次交付';
+    return [reviewResult(label), planAgain('要换方案，并明确选择跳过本次成果评审')];
   }
-  if (advice?.status === 'incomplete') {
-    const files = review.coverage?.files ?? [];
-    const unread = files.filter(file => file.status !== 'reviewed').length;
-    const unclassified = files.filter(file => file.status === 'reviewed' && file.fileRole === 'unknown').length;
-    const blocked = reviewCheckSections(files, review.checks).engineering.filter(check => check.status === 'blocked').length;
-    const pending = [];
-    if (unread) pending.push(unread + ' 个文件待补读');
-    if (unclassified) pending.push(unclassified + ' 个已读文件待确认用途');
-    if (blocked) pending.push(blocked + ' 项工程维度待补评');
-    if (pending.length) {
-      const ids = repair?.ids ?? [];
-      const alternate = ids.length ? '已确认缺陷 ' + ids.join('、') + '，若要先修可用 $kit-fix ' + ids[0] + '。' : '';
-      return ['$kit-review-result', '还有 ' + pending.join('，') + '，继续成果评审。' + alternate];
-    }
-  }
-  if (repair?.ok) return ['$kit-fix', '按成果评审修复缺陷，修复后用 $kit-review-result 复核。'];
+  const repairs = repairActions(verified, advice?.status === 'incomplete');
+  if (advice?.status === 'incomplete') return [reviewResult(pendingCoverage(review)), ...repairs];
   if (advice?.status === 'current' && review.status === 'passed') {
-    const approved = review.approvedSuggestionIds ?? [];
-    const fix = approved.length ? '已批准的范围内建议可用 $kit-fix ' + approved[0] + ' 指定处理。' : '';
-    return ['$kit-plan', '本轮可以结束。' + fix + '范围内微调或自测问题用 $kit-review-result <具体内容>，同一任务换方案用 $kit-plan <补充需求>，独立需求用 $kit-new <需求>。'];
+    return [action('finish', null, '结束本轮任务', '本轮交付已通过成果评审，可在此结束'), ...repairs,
+      action('review-result', '$kit-review-result <具体内容>', '复核自测问题或范围内微调',
+        '按补充的复现步骤或要求重新核对交付', '发现了需要复核的具体问题'),
+      planAgain(), action('new', '$kit-new <需求>', '新建独立任务', '创建新任务并进入规划', '有独立的新需求')];
   }
-  if (review.findings?.some(f => f.kind === 'environment')) return ['$kit-review-result', '恢复环境后重新评审成果'];
-  return ['$kit-review-result', '继续核对成果评审'];
+  if (repairs.length) return [...repairs, reviewResult('补充或重新核对成果评审')];
+  if (review.findings?.some(f => f.kind === 'environment')) return [reviewResult('恢复环境后重新评审成果', '环境已恢复')];
+  return [reviewResult('继续核对成果评审')];
 }
 
 function nextGuidance(state, verified = {}) {
   const pending = state.questions.filter(q => !q.closed && q.answer == null).length;
-  if (pending) return ['$kit-resume', '等待回答 ' + pending + ' 个问题'];
-  if (state.run?.executor === 'host') return ['$kit-resume', '接续主会话写入，核对已改文件并保存交付报告。'];
-  if (state.run) return ['$kit-resume', state.run.status === 'interrupted' || verified.live === false ? '接续中断的运行' : '查看运行状态'];
-  if (state.draft) return ['$kit-resume', { plan: '继续规划', 'revise-plan': '继续修订计划', review: '继续成果评审' }[state.draft.phase]];
-  if (Object.keys(state.reviewTickets ?? {}).length) return ['$kit-resume', '继续未完成的评审'];
-  if (!state.plan?.contract) return ['$kit-plan', state.plan ? '补充旧计划缺少的任务类型和修改范围' : '开始规划'];
+  if (pending) return [action('answer', null, '等待回答 ' + pending + ' 个问题', '在原问题卡片作答后继续当前阶段'),
+    resume('重新打开待答问题', '恢复原问题和选项')];
+  if (state.run?.pendingApprovals?.some(item => item.status === 'pending')) {
+    const command = runView(state.run).approvalCommand?.join(' ') ?? null;
+    return [action('approval', command, '处理当前运行的待审批请求', '在原审批界面查看请求并选择允许或拒绝'),
+      resume('核对审批后的运行', '查看原运行的回执与进度')];
+  }
+  if (state.run?.executor === 'host') return [resume('接续主会话写入', '核对已改文件并保存本次交付报告')];
+  if (state.run) {
+    const interrupted = state.run.status === 'interrupted' || verified.live === false;
+    return [resume(interrupted ? '接续中断的运行' : '查看运行状态',
+      interrupted ? '核对原运行回执、进程和实际文件改动后继续' : '查看原运行的进度与待处理事项')];
+  }
+  if (state.draft) {
+    const label = { plan: '继续规划', 'revise-plan': '继续修订计划', review: '继续成果评审' }[state.draft.phase] ?? '继续当前草稿';
+    return [resume(label, '恢复已保存的草稿并从上次进度继续')];
+  }
+  if (Object.keys(state.reviewTickets ?? {}).length) return [resume('继续未完成的评审', '接续当前评审票据并保存结论')];
+  if (!state.plan?.contract) return [action('plan', '$kit-plan', state.plan ? '补充旧计划的任务类型和修改范围' : '开始规划',
+    '在当前任务中打开规划草稿')];
   if (state.delivery?.planVersion === state.plan.version) {
-    const [command, step] = deliveryGuidance(state, verified);
+    const actions = deliveryGuidance(state, verified);
     const review = state.resultReview;
     if (review?.returnToPlan && review.deliveryId === state.delivery.id && ['current', 'incomplete'].includes(verified.advice?.status)) {
-      const fix = verified.repair?.ok || review.approvedSuggestionIds?.length
-        ? '若要先修旧成果，可按编号用 $kit-fix 修复并复核，再重发原命令。' : '';
-      const replan = verified.advice.needsChoice ? '重发以下命令并选择继续规划' : '直接重发以下命令';
-      return [command, step + '\n' + fix + replan + '将进入新规划，遗留问题随新计划处理，旧成果不能再单独修复。\n' + review.returnToPlan];
+      const condition = actions.some(item => item.kind === 'fix') ? '若要先修旧成果，须修复并复核后再重发原命令' : '希望继续原来的规划';
+      const outcome = (verified.advice.needsChoice ? '选择继续规划后' : '重发后') + '打开新规划，旧成果不能再单独修复';
+      return [...actions.filter(item => item.kind !== 'plan'), action('plan', review.returnToPlan, '重发原规划命令', outcome, condition)];
     }
-    return [command, step];
+    return actions;
   }
-  if (!verified.planReview && state.planReview?.status === 'passed') return ['$kit-status', '核对计划评审是否仍有效'];
-  if (verified.implementation?.ok) return ['$kit-implement', '按已评审计划实现'];
+  if (!verified.planReview && state.planReview?.status === 'passed') return [inspect('核对计划评审是否仍有效')];
+
   if (verified.planReview === 'blocked' && state.planReview?.findings.some(item => item.kind === 'environment' && item.blocking) &&
       !state.planReview.findings.some(item => item.kind !== 'environment' && item.blocking)) {
-    return ['$kit-review-plan', '恢复评审所需环境后重新核验当前计划'];
+    return [reviewPlan('恢复评审所需环境后重新核验当前计划', '环境已恢复')];
   }
-  if (['blocked', 'changes-requested'].includes(verified.planReview)) return ['$kit-revise-plan', '根据评审修订计划'];
-  if (verified.planReview === 'incomplete') return ['$kit-review-plan', '补齐未审范围并重新评审完整计划'];
-  const step = state.planReview ? '重新评审当前计划' : '评审计划';
-  return ['$kit-review-plan', step + '，可用 $kit-review-plan [关注点]。' +
-    (verified.skipAllowed ? '也可输入 $kit-implement，选择先评审或本次跳过。' : '')];
+  if (['blocked', 'changes-requested'].includes(verified.planReview)) return [action('revise-plan', '$kit-revise-plan',
+    '根据评审修订计划', '打开修订草稿，逐项处理阻塞意见并保存新版本，再次评审'), planAgain()];
+  if (verified.planReview === 'incomplete') return [reviewPlan('补齐未审范围并重新评审完整计划')];
+  if (verified.planReview === 'passed' && !verified.implementation?.ok) {
+    return [inspect('核对阻碍实施的原因', verified.implementation?.reason)];
+  }
+  const input = state.plan.awaitingInput;
+  const actions = [];
+  if (input) {
+    actions.push(action('provide-input', null, input.request,
+      input.howToProvide + '。主会话将材料纳入当前任务并更新计划'));
+    if (input.alternative) actions.push(action('alternative-input', null, '采用替代方式',
+      input.alternative + '。主会话据此核对仍需补充的材料', '暂时无法直接提供所需材料'));
+  }
+  if (verified.implementation?.ok) {
+    actions.push(action('implement', '$kit-implement', '按已评审计划实现', '执行当前版本计划并保存交付报告',
+      input ? '所需材料已补齐，更新后的计划仍具备实施条件' : undefined));
+  } else {
+    actions.push(reviewPlan(state.planReview ? '重新评审当前计划' : '评审当前计划'));
+    if (verified.skipAllowed) actions.push(action('implement', '$kit-implement', '直接进入实现选择',
+      '选择「本次跳过」后按当前计划执行并保存交付报告',
+      input ? '已提供所需材料，且明确选择本次跳过计划评审' : '已决定本次跳过计划评审'));
+  }
+  actions.push(planAgain('需要补充或修改已保存的计划'));
+  return actions;
+}
+
+function legacyCommand(actions) {
+  if (actions[0].kind === 'finish') return '$kit-plan';
+  return actions.find(item => item.command)?.command.split(/\s/u)[0] ?? null;
 }
 
 export function nextCommand(state, verified) {
-  return nextGuidance(state, verified)[0];
+  return legacyCommand(nextGuidance(state, verified));
 }
 
 export function verifiedChild(run) {
@@ -774,20 +838,38 @@ export function taskSummary(state, currentId = null, verified) {
   const run = activeWrite ? state.run : delivery && state.runs?.findLast(r => r.id === delivery.id);
   const execution = childExecution(run, delivery);
   const host = hostExecution(run, delivery);
-  const [command, step] = nextGuidance(state, verified);
+  const actions = nextGuidance(state, verified);
+  const command = legacyCommand(actions);
+  let step = actions[0].label;
+  if (actions.length > 1 && actions[0].kind !== 'answer') step = formatNextMessage(actions).replaceAll('\n', ' ');
+  const replay = state.resultReview?.returnToPlan;
+  if (replay && actions.at(-1).command === replay) step += '\n' + replay;
+  const nextMessage = formatNextMessage(actions);
   return { id: state.id, title: conciseTitle(state.title, state.requirement), stage, current: state.id === currentId,
     ...(host && { hostExecution: host }), ...(execution && { childExecution: execution }),
     updatedAt: state.updatedAt ?? state.createdAt, nextStep: step,
-    ...(verified ? { nextCommand: command } : {}) };
+    ...(verified ? { nextCommand: command } : {}), nextActions: actions, nextMessage };
 }
 
 export function taskSummaries(root, currentId = null) {
   const getWorkspace = workspaceReader(() => snapshot(root));
   return listTasks(root).map(id => {
     const state = readTask(root, id);
-    if (!state.delivery || state.delivery.planVersion !== state.plan?.version) return taskSummary(state, currentId);
-    const verified = statusGates(root, id, state, getWorkspace);
-    return taskSummary(state, currentId, { ...verified, planReview: verifiedPlanReviewStatus(root, state, verified.currentHash) });
+    let verified;
+    if (id === currentId && state.delivery && state.delivery.planVersion === state.plan?.version) {
+      verified = statusGates(root, id, state, getWorkspace);
+      verified.planReview = verifiedPlanReviewStatus(root, state, verified.currentHash);
+    }
+    const row = taskSummary(state, currentId, verified);
+    if (!verified || !row.current) {
+      const actions = row.current ? [inspect('核对当前任务的可选操作')] : [
+        action('use', '$kit-use ' + id, '选择此任务', '切换到此任务，再输入 $kit-status 查看当前可选操作')];
+      row.nextActions = actions;
+      row.nextMessage = formatNextMessage(actions);
+      row.nextStep = row.nextMessage;
+      row.nextCommand = actions[0].command;
+    }
+    return row;
   })
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id));
 }
@@ -1993,5 +2075,9 @@ export function statusGates(root, id, state = readTask(root, id), readWorkspace 
   const retry = delivery?.error && delivery.action === 'implement' && delivery.changesDetected === false
     ? evaluateGate(root, state, 'implement', { retryDeliveryId: delivery.id, skipReview: true }, workspaceHash) : null;
   const skipAllowed = !delivery && !implementation.ok && evaluateGate(root, state, 'implement', { skipReview: true }, workspaceHash).ok;
-  return { implementation, repair, retry, skipAllowed, currentHash, advice, specificProjectOutputs: scanned?.specificProjectOutputs ?? null };
+  const approved = state.resultReview?.approvedSuggestionIds;
+  const approvedRepair = approved?.length ? evaluateGate(root, state, 'fix', {
+    ids: approved, reviewToken: state.resultReview.token,
+  }, workspaceHash) : null;
+  return { implementation, repair, approvedRepair, retry, skipAllowed, currentHash, advice, specificProjectOutputs: scanned?.specificProjectOutputs ?? null };
 }

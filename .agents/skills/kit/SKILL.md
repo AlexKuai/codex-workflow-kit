@@ -5,7 +5,7 @@ description: 项目级 Codex 工作流。用 $kit 查看帮助，或通过 $kit 
 
 # Codex 工作流 Kit
 
-裸 `$kit` 按[调用协议](references/protocol.md)运行 `help --compact`，展示命令、参数、当前绑定和建议的下一步。
+裸 `$kit` 按[调用协议](references/protocol.md)运行 `help --compact`，展示命令、参数、当前绑定及回执原文 `nextMessage`。
 
 使用 `$kit 阶段 [参数]` 时，只读取该阶段对应的入口并保留参数全文。旧写法 `$kit review` 对应 `review-result`。
 
