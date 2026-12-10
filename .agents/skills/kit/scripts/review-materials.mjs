@@ -65,6 +65,7 @@ export function verifyReviewMaterials(dir, run, ticket) {
       Object.keys(expected).some(key => material.binding?.[key] !== expected[key])) {
     throw Error('评审材料与本轮票据、交付、计划或工作区不符');
   }
+  return material.sections;
 }
 
 // A single paged read covers the ordinary review handoff. Original fields,

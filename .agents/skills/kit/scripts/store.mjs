@@ -13,6 +13,9 @@ import { editablePlanBody, mergePlanDecisions, renderPlanDecisions, assessReview
 import { expectedCoverage, saveCoverage, coverageMarkdown, scanScope } from './coverage.mjs';
 import { reviewCheckSections } from './result-review.mjs';
 import { addQuestions, promptDecisions } from './questions.mjs';
+import { parsePlanReceipt } from './plan-receipt.mjs';
+import { validatePlanReceipt } from './plan-review-schema.mjs';
+import { verifyReviewMaterials } from './review-materials.mjs';
 import { renderQuestionHistory } from './question-history.mjs';
 export { snapshot };
 export { snapshotRules } from './snapshot.mjs';
@@ -90,11 +93,11 @@ function retryBusy(operation, file, timeoutMs, action) {
   }
 }
 
-function readFile(file) {
-  return retryBusy('read', file, 1500, () => readVerifiedFile(file));
+function readFile(file, encoding = 'utf8') {
+  return retryBusy('read', file, 1500, () => readVerifiedFile(file, encoding));
 }
 
-function readVerifiedFile(file) {
+function readVerifiedFile(file, encoding) {
   for (let attempt = 0; attempt < 8; attempt++) {
     const prior = fs.lstatSync(file, { bigint: true });
     // An atomic replacement may unlink this inode while lstat is collecting its metadata.
@@ -103,7 +106,7 @@ function readVerifiedFile(file) {
     const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
     try {
       const opened = fs.fstatSync(fd, { bigint: true });
-      if (opened.isFile() && opened.dev === prior.dev && opened.ino === prior.ino) return fs.readFileSync(fd, 'utf8');
+      if (opened.isFile() && opened.dev === prior.dev && opened.ino === prior.ino) return fs.readFileSync(fd, encoding);
       // Another writer may have published a complete replacement between
       // lstat and open. Validate the new directory entry before reading it.
     } finally { fs.closeSync(fd); }
@@ -1362,9 +1365,14 @@ function coverageFor(root, state, workspace, ticket, focus) {
   return coverage;
 }
 
-export function beginReview(root, id, kind, { draft = false, focus = '', reviewScope, refresh = false, returnDraft = false, fromPlan, browserRequired = false, browserReview = false, hostReview = false } = {}) {
+export function beginReview(root, id, kind, { draft = false, focus = '', reviewScope, freshReviewRunId, refresh = false, returnDraft = false, fromPlan, browserRequired = false, browserReview = false, hostReview = false } = {}) {
   return updateTask(root, id, state => {
     if (state.run) throw Error('Complete or recover the active run before opening a review');
+    if (freshReviewRunId !== undefined) {
+      const previous = state.runs?.at(-1);
+      if (kind !== 'plan' || !previous || previous.id !== freshReviewRunId || previous.action !== 'review-plan' ||
+          previous.planVersion !== state.plan?.version) throw Error('原评审运行已变化，请重新查看恢复结果。');
+    }
     if (draft && kind !== 'result') throw Error('Only the result review has a host review draft');
     if (refresh && !(draft && state.draft?.phase === 'review')) throw Error('No result review draft to refresh');
     if (fromPlan !== undefined) {
@@ -1573,7 +1581,11 @@ function verifyResultReviewer(state, ticket, receiptSource, report) {
   }
 }
 
-export function saveReview(root, id, kind, ticket, report, { hostReceipt, recoveredRunId, receiptSource, inputHash } = {}) {
+export function saveReview(root, id, kind, ticket, report, options = {}) {
+  return updateTask(root, id, reviewMutation(root, id, kind, ticket, report, options));
+}
+
+function reviewMutation(root, id, kind, ticket, report, { hostReceipt, recoveredRunId, receiptSource, inputHash, receiptEvidence }, archive) {
   if (kind === 'result' && !hostReceipt) report = reviewProjectChecks(root, report);
   requiredText(report.markdown, 'review markdown');
   checkedItems(report.findings, 'finding');
@@ -1591,7 +1603,7 @@ export function saveReview(root, id, kind, ticket, report, { hostReceipt, recove
     throw Error('Invalid review status: ' + status);
   }
   if (status === 'passed' && blocking) throw Error('Passed review conflicts with its findings');
-  return updateTask(root, id, state => {
+  return state => {
     if (kind === 'result' && ticket?.hostThreadId && (!hostReceipt || state.run || receiptSource ||
         !currentReviewHost(root, state, ticket))) throw Error('主会话或任务绑定已变化，请用 restart-review 重新取证。');
     if (hostReceipt && !state.draft) {
@@ -1614,7 +1626,7 @@ export function saveReview(root, id, kind, ticket, report, { hostReceipt, recove
     if (state.draft && !(kind === 'result' && state.draft.phase === 'review' && state.draft.ticket?.token === ticket?.token)) {
       throw Error('Review does not match the active draft');
     }
-    const run = state.run;
+    const run = archive?.run ?? state.run;
     if (recoveredRunId !== undefined && (!run || run.id !== recoveredRunId ||
         run.action !== 'review-' + kind || (kind === 'plan' && run.planReviewToken && run.planReviewToken !== ticket?.token))) {
       throw Error('待恢复的评审运行或票据已变化');
@@ -1626,7 +1638,7 @@ export function saveReview(root, id, kind, ticket, report, { hostReceipt, recove
       verifyResultReviewer(state, ticket, receiptSource, report);
     }
     const target = subject(state, kind);
-    const issued = state.reviewTickets[kind];
+    const issued = archive ? ticket : state.reviewTickets[kind];
     if (!issued || !ticket || Object.keys(issued).some(k => issued[k] !== ticket[k]) ||
         issued.version !== target.version || issued.deliveryId !== target.deliveryId) throw Error('Review ticket expired or superseded');
     ensureArtifact(root, state, state.plan);
@@ -1651,15 +1663,17 @@ export function saveReview(root, id, kind, ticket, report, { hostReceipt, recove
         throw Error('计划评审须提交绑定本轮票据的独立子线程回执。');
       }
       Object.assign(review, { runId: run.id, reviewerThreadId: run.threadId, receiptSource });
+      if (receiptEvidence) review.receiptEvidence = receiptEvidence;
       const answered = state.questions.filter(q => q.runId === run.id && q.submittedAt && !q.closed);
-      const decisions = [...promptDecisions(state), ...answered].flatMap(q => [q.prompt, ...[q.answer].flat()]);
+      const inputs = archive?.inputs ?? state;
+      const decisions = [...promptDecisions(inputs), ...answered].flatMap(q => [q.prompt, ...[q.answer].flat()]);
       review.status = planReportStatus(report, [state.requirement, ...(state.supplements ?? []), ...decisions]);
       for (const item of review.findings.filter(f => f.blocking)) {
         const [basis] = item.blockingBasis;
         review.markdown += '\n\n' + item.id + ' · 要求：' + basis.requirement + '\n\n失败场景：' + basis.failureScenario +
           '\n\n证据：' + item.evidence + '\n\n关闭条件：' + basis.closesWhen;
       }
-      if (planInputHash(state) !== run.planInputHash) throw Error('用户要求或决策在评审期间发生变化，请重新核验。');
+      if (planInputHash(inputs) !== run.planInputHash) throw Error('用户要求或决策在评审期间发生变化，请重新核验。');
       review.planInputHash = planInputHash({ ...state, planReview: review });
       review.planArtifactHash = state.plan.artifactHash;
       if (issued.reviewScope === 'full') recordPlanDispute(state, review);
@@ -1745,7 +1759,150 @@ export function saveReview(root, id, kind, ticket, report, { hostReceipt, recove
     delete state.reviewTickets[kind];
     if (kind === 'result') state.draft = null;
     return review;
+  };
+}
+
+function completedArchivedReviewTurn(run) {
+  if (run.dispatch !== 'acknowledged' || !run.turnId) return false;
+  const { turnCompleted, recovery } = run;
+  if (recovery?.turnId && recovery.turnId !== run.turnId) return false;
+  if (['failed', 'interrupted', 'inProgress'].includes(recovery?.threadStatus)) return false;
+  if (!turnCompleted) return recovery?.threadStatus === 'completed' && recovery.turnId === run.turnId;
+  // exec verifies the turn ID in its native journal after reporting completion.
+  return turnCompleted.status === 'completed' && (turnCompleted.turnId === run.turnId ||
+    (run.transport === 'exec' && turnCompleted.turnId === undefined));
+}
+
+function selectedReviewRoute(state, q) {
+  if (!Array.isArray(q.options) || q.options.length !== 2 ||
+      [q.header, q.context, q.explanation, q.impact].some(value => value !== undefined)) return false;
+  const [first, second] = q.options;
+  if (q.key === 'review-choice' && q.prompt === '实施前先评审？' && q.answer === '先评审' && second === '本次跳过') {
+    return first === q.answer || isDeepStrictEqual(first, { label: q.answer, description: '读取当前计划' });
+  }
+  // A legacy gate may include details about the missing review and describe
+  // the implementation scope in its unselected option.
+  const version = state.plan.version;
+  const skip = '跳过本次计划评审门禁，直接实施 v' + version;
+  const introduction = '当前 plan-v' + version + ' 尚未在 Kit 中正式入库有效计划评审';
+  if (q.key !== 'skip_plan_review_v' + version || second !== '先重新执行 $kit-review-plan 取得正式入库评审' ||
+      q.answer !== second || typeof first !== 'string' || !first.startsWith(skip) ||
+      !/^(?:（[^（）\r\n]+）)?$/u.test(first.slice(skip.length)) || !q.prompt?.startsWith(introduction)) return false;
+  return /^(?:（[^（）\r\n]+）)?。请选择跳过本次计划评审门禁直接进入[^。！？，；\r\n]*实施，还是先重新执行计划评审？$/u.test(q.prompt.slice(introduction.length));
+}
+
+// A routing answer entered after the turn was archived chooses how to continue.
+// The reviewer never saw it. All other decisions must match the original inputs.
+function archivedPlanInputs(state, run) {
+  if (planInputHash(state) === run.planInputHash) return { inputs: state };
+  const candidates = state.questions.filter(q => {
+    const scope = q.scope;
+    const created = Date.parse(q.createdAt);
+    const history = q.history?.length === 1 && q.history[0];
+    return !q.closed && q.phase === 'implement' && q.runId === null && q.reviewToken === null &&
+      scope?.phase === 'implement' && scope.runId === null && scope.baseVersion === state.plan.version &&
+      scope.reviewToken === null && scope.draftId === null && scope.deliveryId === null &&
+      created > Date.parse(run.finishedAt) && history?.previous === null && history.answer === q.answer &&
+      Date.parse(history.at) >= created && selectedReviewRoute(state, q);
   });
+  if (candidates.length !== 1) return { inputs: state };
+  const [route] = candidates;
+  return { inputs: { ...state, questions: state.questions.filter(q => q !== route) }, navigationQuestionId: route.id };
+}
+
+function archivedPlanTicket(root, state, run, inputs) {
+  if (!uuid.test(run.id) || !uuid.test(run.planReviewToken) || run.planReviewProtocol !== 2 ||
+      !verifiedChild(run) || !run.hostThreadId || !completedArchivedReviewTurn(run)) {
+    throw Error('归档缺少匹配的独立子线程、完成回合或原始票据。');
+  }
+  if (run.beforeFile !== run.id + '.before.json' || !run.beforeHash || !run.reviewMaterials) {
+    throw Error('归档缺少本轮评审材料或执行前快照。');
+  }
+  const before = readSnapshot(root, state.id, run.beforeFile, run.beforeHash);
+  const focus = run.focus?.trim();
+  const ticket = { taskId: state.id, kind: 'plan', version: run.planVersion, token: run.planReviewToken,
+    hash: before.hash, rulesHash: rulesDigest(before), reviewScope: run.reviewScope, ...(focus && { focus }) };
+  if (!['full', 'partial'].includes(ticket.reviewScope) || (ticket.reviewScope === 'partial' && !focus) ||
+      (run.planReviewTicket !== undefined && !isDeepStrictEqual(run.planReviewTicket, ticket)) ||
+      (state.reviewTickets.plan && !isDeepStrictEqual(state.reviewTickets.plan, ticket))) {
+    throw Error('归档评审范围或原始票据不一致。');
+  }
+  const sections = verifyReviewMaterials(taskDir(root, state.id), run, ticket);
+  if (!sections || sections.reviewScope !== ticket.reviewScope || (sections.focus ?? '').trim() !== (focus ?? '') ||
+      !isDeepStrictEqual(sections.plan, state.plan) || sections.requirement !== state.requirement ||
+      !isDeepStrictEqual(sections.supplements ?? [], state.supplements ?? []) ||
+      !isDeepStrictEqual(sections.decisions, JSON.parse(JSON.stringify(promptDecisions(inputs)))) ||
+      !isDeepStrictEqual(sections.planReview ?? null, state.planReview ?? null)) {
+    throw Error('归档材料与当前计划、要求、决策或评审范围不一致。');
+  }
+  return ticket;
+}
+
+export function tryRecoverArchivedPlanReview(root, id, options = {}) {
+  let runId = options.expectedRunId;
+  try {
+    return updateTask(root, id, state => {
+      const run = state.runs?.at(-1);
+      runId ??= run?.id;
+      return recoverArchivedPlanReview(root, id, state, run, options);
+    });
+  } catch (error) {
+    if (runId) error.runId ??= runId;
+    throw error;
+  }
+}
+
+function recoverArchivedPlanReview(root, id, state, run, { focus = '', reviewScope, expectedRunId }) {
+  if (expectedRunId !== undefined && (!uuid.test(expectedRunId) || run?.id !== expectedRunId)) {
+    return new Unchanged({ reason: '指定的运行与最近归档不匹配，请重新核对运行 ID。', runId: expectedRunId });
+  }
+  if (state.run) return new Unchanged({ reason: '当前任务仍有活动运行，请先接续原运行。', runId: state.run.id });
+  if (pendingQuestions(state)) return new Unchanged({ reason: '请先回答当前任务的待答决策。', runId: run?.id ?? null });
+  const noMatch = new Unchanged(expectedRunId === undefined ? null :
+    { reason: '指定归档与当前计划、请求范围或待恢复状态不匹配。', runId: expectedRunId });
+  const scope = reviewScope ?? (focus.trim() ? undefined : 'full');
+  if (!state.plan || run?.action !== 'review-plan' || !scope ||
+      (Number.isInteger(run.planVersion) && run.planVersion !== state.plan.version) ||
+      ((typeof run.focus === 'string' || run.focus == null) && (run.focus ?? '').trim() !== focus.trim()) ||
+      (['full', 'partial'].includes(run.reviewScope) && run.reviewScope !== scope)) return noMatch;
+  try {
+    const previous = state.planReview;
+    if (run.status === 'completed' && run.recovery?.archivedReceipt && previous?.runId === run.id &&
+        previous.token === run.planReviewToken && !state.reviewTickets.plan && !state.draft &&
+        previous.planInputHash === planInputHash(state) && previous.hash === snapshot(root).hash) {
+      ensureArtifact(root, state, state.plan);
+      verifyPlanReview(root, state, previous);
+      return new Unchanged({ report: previous });
+    }
+    if (run.status !== 'interrupted' || !(run.rawFile || run.rawHash || run.recovery?.receiptError ||
+        run.turnCompleted?.status === 'completed' || run.recovery?.threadStatus === 'completed')) return noMatch;
+    const { inputs, navigationQuestionId } = archivedPlanInputs(state, run);
+    const ticket = archivedPlanTicket(root, state, run, inputs);
+    if (run.rawFile !== run.id + '.raw.txt' || !run.rawHash) throw Error('归档缺少本轮原始回执。');
+    const bytes = readFile(path.join(taskDir(root, id), run.rawFile), null);
+    if (digest(bytes) !== run.rawHash) throw Error('归档原始回执的 SHA-256 指纹不符。');
+    const { report, repairs } = parsePlanReceipt(bytes.toString('utf8'));
+    validatePlanReceipt(report, ticket, run);
+    const receiptSource = 'saved-response';
+    const receiptEvidence = { rawHash: run.rawHash, repairs, ...(navigationQuestionId && { navigationQuestionId }) };
+    const saved = reviewMutation(root, id, 'plan', ticket, report, { recoveredRunId: run.id, receiptSource, receiptEvidence }, { run, inputs })(state);
+    run.status = 'completed';
+    run.recovery = { ...run.recovery, archivedReceipt: true, runId: run.id, receiptSource, ...receiptEvidence, recoveredAt: now() };
+    return { report: saved };
+  } catch (error) {
+    // A transient I/O or publication failure can be retried with the same
+    // evidence. Only a missing input file or a rejected receipt calls for review.
+    const cause = error.code ? error : error.cause;
+    const missingEvidence = cause?.code === 'ENOENT' && typeof cause.path === 'string' &&
+      path.dirname(cause.path) === taskDir(root, id) && [run.rawFile, run.beforeFile, run.reviewMaterials?.file,
+        state.plan.artifact, state.planReview?.artifact].includes(path.basename(cause.path));
+    const receiptErrors = ['KIT_EMPTY_PLAN_RECEIPT', 'KIT_INVALID_PLAN_RECEIPT', 'KIT_INVALID_PLAN_SHAPE', 'FINGERPRINT'];
+    if (cause?.code && !missingEvidence && !receiptErrors.includes(cause.code)) {
+      error.code ??= cause.code;
+      throw error;
+    }
+    return new Unchanged({ reason: error.message, runId: run.id });
+  }
 }
 
 function evaluateGate(root, state, action, { skipReview = false, ids, reviewToken, retryDeliveryId }, workspaceHash) {

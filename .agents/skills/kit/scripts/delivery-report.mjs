@@ -63,14 +63,15 @@ export function declaredVerificationRequests(requests) {
   return [...unique.values()];
 }
 
-export function validateShape(value, schema, path = 'result') {
+export function validateShape(value, schema, path = 'result', rejectExtras = false) {
   if (schema.type === 'array') {
     if (!Array.isArray(value)) throw Error(path + ' 必须是数组');
-    value.forEach((item, index) => validateShape(item, schema.items, path + '[' + index + ']'));
+    value.forEach((item, index) => validateShape(item, schema.items, path + '[' + index + ']', rejectExtras));
   } else if (schema.type === 'object') {
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error(path + ' 必须是对象');
+    if (rejectExtras && Object.keys(value).some(key => !Object.hasOwn(schema.properties, key))) throw Error(path + ' 包含未声明的字段');
     for (const key of Object.keys(schema.properties))
-      validateShape(value[key], schema.properties[key], path + '.' + key);
+      validateShape(value[key], schema.properties[key], path + '.' + key, rejectExtras);
   } else if (
     typeof value !== schema.type ||
     (schema.enum && !schema.enum.includes(value)) ||

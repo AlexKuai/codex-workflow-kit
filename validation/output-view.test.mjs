@@ -18,12 +18,14 @@ function install(t, independent = false) {
   const kit = join(root, '.agents', 'skills', 'kit');
   cpSync(new URL('../.agents/skills/kit', import.meta.url), kit, { recursive: true });
   const reviewer = independent && reviewerFixture(t, root);
-  function call(action, data = {}, compact = true) {
+  function call(action, data = {}, compact = true, expectedExit = 0) {
     const input = Buffer.from(JSON.stringify(data));
-    const args = [join(kit, 'scripts', 'kit.mjs'), action, ...(compact ? ['--compact'] : []), '--stdin'];
+    const args = [join(kit, 'scripts', 'kit.mjs'), action, ...(compact ? ['--compact'] : []),
+      ...(typeof data === 'string' ? ['--text', data] : ['--stdin'])];
     const p = spawnSync(process.execPath, args, { cwd: root, input, maxBuffer: 16 * 1024 * 1024,
       env: { ...process.env, CODEX_THREAD_ID: 'budget-test', CODEX_KIT_CHILD: '', ...(reviewer && reviewer.env) } });
-    assert.equal(p.status, 0, p.stderr?.toString());
+    assert.equal(p.status, expectedExit, p.stderr?.toString());
+    if (expectedExit) return { value: JSON.parse(p.stderr.toString().trim().split('\n').at(-1)) };
     return { value: JSON.parse(p.stdout), input: input.length, output: p.stdout.length };
   }
   return { root, call, reviewer };
@@ -76,6 +78,138 @@ test('long plan revisions transmit one paragraph and retain the original decisio
   assert.deepEqual(readFileSync(join(first.taskDir, 'state.json')), state);
   assert.equal(call('context', {}, false).value.state.plans.length, 3);
   t.diagnostic(JSON.stringify({ initialInput: initial.input, initialOutput: initial.output, measurements, context: summary.output }));
+});
+
+test('stage entries reopen the same unanswered choice and run only after the real selection', t => {
+  for (const optionNumber of [1, 2]) {
+    const { root, call, reviewer } = install(t, true);
+    const task = call('new', { requestId: 'choose', suggestedTask: 'export-columns', requirement: '导出中文表格' }).value;
+    call('save-plan', { ...credentials(task.draft), markdown: '保留列顺序', contract });
+    const [q] = call('ask', { phase: 'implement', questions: [{ id: 'review-choice', question: '实施前先评审？',
+      options: [{ label: '先评审', description: '读取当前计划' }, '本次跳过'] }] }).value;
+    const stateFile = join(task.taskDir, 'state.json'), before = readFileSync(stateFile);
+    for (const [action, compact] of [['review-plan', false], ['implement', true], ['review-plan', true]]) {
+      const result = call(action, {}, compact).value;
+      assert.deepEqual(result.pending, [q]);
+      assert.equal(result.receiptStatus, 'waiting-for-answer');
+      assert.equal(result.runId, null);
+      assert.equal(result.newRunStarted, false);
+    }
+    assert.deepEqual(readFileSync(stateFile), before);
+    call('answer', { answers: [{ id: q.id, optionNumber }] });
+    if (optionNumber === 1) {
+      reviewer.reply({ markdown: '已核对导出范围。', status: 'passed', findings: [] });
+      const report = call('review-plan', { reviewScope: 'full' }).value;
+      assert.equal(report.receiptStatus, 'recorded');
+      const receipt = call('status').value.planReviewReceipt;
+      assert.equal(receipt.runId, report.runId);
+      assert.equal(receipt.archived, true);
+      assert.equal(receipt.artifact, report.artifact);
+    } else {
+      reviewer.write({ outcome: 'completed', markdown: '导出完成', unfinished: [],
+        deliverables: [{ id: 'D1', status: 'completed', evidence: 'export.js' }],
+        verification: [{ description: '核对列顺序', status: 'passed', evidence: '已读取 export.js' }] }, { 'export.js': 'export {};' });
+      assert.equal(call('implement', { skipReview: true }).value.outcome, 'completed');
+    }
+    const state = JSON.parse(readFileSync(stateFile));
+    assert.equal(state.questions[0].answer, optionNumber === 1 ? '先评审' : '本次跳过');
+    assert.equal(state.runs.length, 1);
+    assert.equal(state.runs[0].action, optionNumber === 1 ? 'review-plan' : 'implement');
+  }
+});
+
+test('explicit independent re-review starts a new run with the recovered scope and feedback', t => {
+  const { root, call, reviewer } = install(t, true);
+  const task = call('new', { requestId: 'repeat-review', requirement: 'Review the project plan' }).value;
+  call('save-plan', { ...credentials(task.draft), markdown: 'Check the sources.', contract });
+  reviewer.reply({ status: 'passed', markdown: 'First independent review.', findings: [] });
+  const first = call('review-plan', '重新独立评审').value;
+  assert.equal(first.reviewScope, 'full');
+
+  const request = { reviewScope: 'partial', focus: 'Only the export file' };
+  reviewer.reply({ status: 'passed', markdown: 'Checked the export.', findings: [], unreviewed: ['Printing'] });
+  const previous = call('review-plan', request).value;
+  updateTask(root, task.taskId, state => { state.runs.at(-1).recovery = { archivedReceipt: true }; });
+  const recovered = call('review-plan', request).value;
+  assert.equal(recovered.newRunStarted, false);
+  assert.equal(recovered.freshReviewRunId, previous.runId);
+  assert.equal(recovered.focus, request.focus);
+  assert.equal(recovered.reviewScope, request.reviewScope);
+  assert.match(recovered.nextStep, /\$kit-review-plan 重新独立评审/);
+
+  const fresh = call('review-plan', '重新独立评审').value;
+  assert.notEqual(fresh.runId, previous.runId);
+  const state = JSON.parse(readFileSync(join(task.taskDir, 'state.json')));
+  assert.equal(state.runs.length, 3);
+  assert.equal(state.runs.at(-1).reviewScope, request.reviewScope);
+  assert.equal(state.runs.at(-1).focus, request.focus);
+});
+
+test('reopening a live child question preserves its answering session and original run', t => {
+  const { root, call } = install(t);
+  const task = call('new', { requestId: 'live-review', requirement: 'Review current sources' }).value;
+  call('save-plan', { ...credentials(task.draft), markdown: 'Review files.', contract });
+  const owner = 'original-owner', runId = 'live-review-run';
+  const q = { id: 'ec9b9cec-f4f2-47db-8f9b-c978c002d83f', phase: 'review-plan', runId, prompt: 'Review which file?',
+    options: ['one', 'two'], answer: null };
+  updateTask(root, task.taskId, state => {
+    state.run = { id: runId, action: 'review-plan', status: 'waiting', pid: process.pid, hostThreadId: owner, planVersion: 1 };
+    state.questions.push(q);
+  });
+  const file = join(task.taskDir, 'state.json'), before = readFileSync(file);
+  for (const stage of ['implement', 'review-plan']) {
+    const result = call(stage).value;
+    assert.equal(result.runId, runId);
+    assert.equal(result.answerHostSessionId, owner);
+    assert.deepEqual(result.pending, [q]);
+    assert.equal(result.newRunStarted, false);
+  }
+  assert.deepEqual(readFileSync(file), before);
+});
+
+test('CLI receipt errors include the failing run and agree with its subsequent status', t => {
+  for (const [raw, code, receiptStatus, compact] of [
+    ['', 'KIT_EMPTY_PLAN_RECEIPT', 'no-final-reply', true],
+    ['{"status":', 'KIT_INVALID_PLAN_RECEIPT', 'invalid-reply', false],
+  ]) {
+    const { call, reviewer } = install(t, true);
+    const task = call('new', { requestId: 'bad-reply', requirement: 'Review the plan' }).value;
+    call('save-plan', { ...credentials(task.draft), markdown: 'Review the sources.', contract });
+    writeFileSync(join(reviewer.env.CODEX_HOME, 'review.json'), raw);
+    const error = call('review-plan', {}, compact, 1).value;
+    assert.equal(error.code, code);
+    assert.equal(error.receiptStatus, receiptStatus);
+    assert.equal(error.archived, false);
+    const status = call('status').value;
+    assert.equal(error.runId, status.run.id);
+    assert.equal(status.planReviewReceipt.runId, error.runId);
+    assert.equal(status.planReviewReceipt.receiptStatus, receiptStatus);
+  }
+});
+
+test('status attributes receipt errors to the current plan review and distinguishes archived attempts', t => {
+  const { root, call } = install(t);
+  const task = call('new', { requestId: 'failed-review', requirement: 'Review this plan' }).value;
+  call('save-plan', { ...credentials(task.draft), markdown: 'Review files.', contract });
+  const run = { id: 'failed-plan-review', action: 'review-plan', status: 'interrupted', planVersion: 1 };
+  for (const [archived, error, receiptStatus] of [
+    [false, 'Codex completed the turn without a final answer.', 'no-final-reply'],
+    [true, 'Unexpected end of JSON input', 'invalid-reply'],
+  ]) {
+    updateTask(root, task.taskId, state => {
+      state.run = archived ? null : { ...run, error };
+      state.runs = archived ? [{ ...run, error }] : [];
+    });
+    const receipt = call('status').value.planReviewReceipt;
+    assert.equal(receipt.receiptStatus, receiptStatus);
+    assert.equal(receipt.runId, run.id);
+    assert.equal(receipt.archived, archived);
+  }
+  updateTask(root, task.taskId, state => {
+    state.runs = [{ ...run, planVersion: 0, error: 'Unexpected end of JSON input' },
+      { ...run, action: 'fix', error: 'Unexpected end of JSON input' }];
+  });
+  assert.equal(call('status').value.planReviewReceipt, undefined);
 });
 
 test('status and poll keep a legacy archive distinct from an attributable write receipt', t => {
