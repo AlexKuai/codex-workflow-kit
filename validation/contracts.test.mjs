@@ -4,7 +4,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { validateContract } from '../.agents/skills/kit/scripts/goal-contract.mjs';
+import { renderPlan, validateContract } from '../.agents/skills/kit/scripts/goal-contract.mjs';
+import { assessReviewCarry } from '../.agents/skills/kit/scripts/plan-decisions.mjs';
 import { execute } from '../.agents/skills/kit/scripts/runner.mjs';
 import { beginReview, createTask, gate, readTask, savePlan, saveReview, taskDir, updateTask } from '../.agents/skills/kit/scripts/store.mjs';
 
@@ -45,6 +46,23 @@ test('saving a plan embeds the goal in the reviewed artifact and exposes consist
   const markdown = readFileSync(join(taskDir(root, id), plan.artifact), 'utf8');
   for (const part of ['investigate', 'D1', 'Deployment', 'Identify the cause with evidence', 'Read the failing test.']) {
     assert.ok(markdown.includes(part));
+  }
+});
+
+test('required copy checks name acceptance obligations and changes invalidate carried plan reviews', () => {
+  const item = { id: 'install', requirement: 'Confirm installation from a clean copy' };
+  const previous = goal();
+  const next = validateContract({ ...previous, requiredCopyChecks: [item] });
+  assert.deepEqual(next.requiredCopyChecks, [item]);
+  assert.match(renderPlan(next, 'Read the result'), /install · Confirm installation from a clean copy/);
+  assert.deepEqual(validateContract({ ...previous, requiredCopyChecks: [] }), previous);
+  const review = { status: 'passed', findings: [] };
+  assert.equal(assessReviewCarry({ contract: previous }, next, review).carry, false);
+  assert.equal(assessReviewCarry({ contract: next }, previous, review).carry, false);
+  assert.equal(assessReviewCarry({ contract: next }, next, review).carry, true);
+  for (const requiredCopyChecks of [null, {}, [item, item], [{ ...item, id: 'invalid id' }],
+    [{ ...item, commands: [['node', '--version']] }], [{ ...item, requirement: ' ' }]]) {
+    assert.throws(() => validateContract({ ...previous, requiredCopyChecks }));
   }
 });
 

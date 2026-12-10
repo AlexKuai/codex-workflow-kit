@@ -145,7 +145,8 @@ export function repeatedPlanDisputes(previous, current, dispositions) {
 
 export function assessReviewCarry(plan, contract, review, revisionKind) {
   if (!plan.contract) return { carry: false, reason: '旧计划缺少结构化交付目标，需要重新评审。' };
-  const changed = Object.keys(contract).filter(key => JSON.stringify(plan.contract[key]) !== JSON.stringify(contract[key]));
+  const keys = new Set([...Object.keys(plan.contract), ...Object.keys(contract)]);
+  const changed = [...keys].filter(key => JSON.stringify(plan.contract[key]) !== JSON.stringify(contract[key]));
   if (changed.length) return { carry: false, reason: '交付目标已变更（' + changed.join('、') + '），需要重新评审。' };
   if (review.status !== 'passed' || review.findings.some(finding => finding.blocking)) {
     return { carry: false, reason: '来源评审仍有阻塞或要求修改，需要重新评审核实处置结果。' };

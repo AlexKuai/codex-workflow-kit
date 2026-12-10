@@ -327,3 +327,45 @@ test('copied host reviewer verifies named checks and exposes configuration diagn
   assert.equal(passed.projectCheckReview.evidence[0].observed.verification, 'unverified');
   assert.equal(passed.projectCheckReview.evidence[0].reviewer.exitCode, 0);
 });
+
+test('presentation review requires independent inspection and treats the writer ZIP check as advice', t => {
+  const root = mkdtempSync(join(tmpdir(), 'kit-presentation-review-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const skills = join(root, '.agents', 'skills');
+  copyKit(fileURLToPath(new URL('../.agents/skills/', import.meta.url)), skills);
+  const reviewer = reviewerFixture(t, root);
+  function cli(action, input = {}) {
+    const result = spawnSync(process.execPath, [join(skills, 'kit', 'scripts', 'kit.mjs'), action, '--stdin'], {
+      cwd: root, env: { ...process.env, ...reviewer.env }, encoding: 'utf8', input: JSON.stringify(input),
+    });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    return JSON.parse(result.stdout);
+  }
+  const deck = '阶段汇报.pptx';
+  const { taskId, draft } = cli('new', { requestId: randomUUID(), suggestedTask: 'review-presentation', requirement: '交付演示文稿并逐页检查' });
+  cli('save-plan', { taskId, draftId: draft.draftId, draftRevision: draft.draftRevision, baseVersion: 0,
+    markdown: '交付演示文稿并逐页检查。', contract: { kind: 'modify', deliverables: [{ id: 'D1', description: deck }],
+      allowedChanges: [deck], excludedChanges: [], acceptanceCriteria: ['页内内容及版面可读'] } });
+  reviewer.write({ outcome: 'completed', markdown: '已交付。',
+    deliverables: [{ id: 'D1', status: 'completed', evidence: deck }], unfinished: [],
+    verification: [{ description: '文件检查', status: 'passed', evidence: '写入线程的检查记录' }],
+    verificationRequests: [{ name: '包完整性', command: ['python', '-m', 'zipfile', '-t', deck] }] },
+    { [deck]: 'Presentation fixture for review routing' });
+  assert.equal(cli('implement', { skipReview: true }).outcome, 'completed');
+  const content = { status: 'reviewed', scope: '已核对全部十页的文字及表格', tool: '演示文稿阅读器' };
+  const rendering = { status: 'reviewed', scope: '十页全幅视图，图表和正文均可见', tool: '演示文稿阅读器' };
+  function submit(inspection) {
+    const opened = cli('review-result');
+    assert.deepEqual(opened.verificationOutcomes ?? [], []);
+    const report = textReview([{ path: deck, fileRole: 'non-code', status: 'reviewed', relatedPaths: [],
+      evidence: '逐页核对评审样例', inspection }]);
+    report.checks.push({ description: '原始需求逐项核对', status: 'passed', evidence: 'D1 对应演示文稿及逐页验收。' });
+    return cli('save-review', { ticket: opened.ticket, ...report });
+  }
+  assert.equal(submit({ content, rendering: { status: 'unread', reason: '尚未逐页查看' } }).status, 'incomplete');
+  const saved = submit({ content, rendering });
+  assert.equal(saved.status, 'passed');
+  assert.equal(saved.nextCommand, '$kit-plan');
+  assert.deepEqual(saved.missingVerificationAuthorizations ?? [], []);
+  assert.deepEqual(saved.verificationOutcomes ?? [], []);
+});

@@ -5,7 +5,6 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { beginReview, childExecution, gate, planInputHash, planReviewDelta, readSnapshot, readTask, tryRecoverArchivedPlanReview, runView, saveReview, snapshot, taskDir, Unchanged, updateTask, verifiedChild } from './store.mjs';
 import { prepareTaskSnapshot } from './snapshot-backup.mjs';
-import { childJournalCommands } from './host-commands.mjs';
 import { installedFiles, installationChanges } from './package-files.mjs';
 import { rulesDigest } from './snapshot.mjs';
 import { inspectCodex, readChildTurn, runCodex } from './transport.mjs';
@@ -121,7 +120,7 @@ function stagePayload(action, state, options) {
   }
   if (action === 'review-result') {
     const { abandonedReview, ...delivery } = state.delivery;
-    const receipts = verificationReceipts(state, options.ticket?.hash, options.projectChecks?.checks ?? [], options.root);
+    const receipts = verificationReceipts(state, options.ticket?.hash, options.projectChecks?.checks ?? [], options.root, options.ticket);
     if (receipts.length) payload.verifiedChecks = receipts;
     Object.assign(payload, { delivery, skippedPlanReview: state.run.skippedPlanReview, ticket: options.ticket, coverage: state.draft.coverage,
       previousFindings: state.resultReview?.findings, taskDirectory: options.taskDirectory,
@@ -192,7 +191,7 @@ function promptFor(action, state, options) {
       : 'unfinished 仅记录本次子 CLI 尚未完成的职责。后续主会话独立评审和 MCP 验收不属于本轮未完成项。completed 时 unfinished 必须为空，并至少报告一项有证据的检查；partial 或 blocked 需列明原因。',
     options.writerRunId && state.plan.contract.kind !== 'investigate' &&
       '改变行为或修复缺陷时，先用现有或新增的针对性测试确认改动前的失败，再用同一断言验证改动后的结果。无法先测时在 verification 记录原因和替代证据。',
-    options.writerRunId && 'verificationRequests 仅列已在项目根目录执行、且成果评审需要在临时副本重跑的确定性命令，逐项给出 name、commands（按顺序的 argv 数组）和 expectedOutput（可为空）；没有时填 []。',
+    options.writerRunId && 'verificationRequests 可建议复查已在项目根目录执行的确定性命令。评审者直接核验交付，按验收要求选择副本检查，逐项给出 name、commands（按顺序的 argv 数组）和 expectedOutput（可为空）；没有时填 []。',
     JSON.stringify(payload),
   ].filter(Boolean).join('\n\n');
 }
@@ -310,7 +309,7 @@ function completeWriterReport(report, state) {
   completeReport(report, state);
 }
 
-function writerCommandEvidence(root, run, report, receiptSource) {
+function writerCommandEvidence(root, run, report) {
   const items = run.observedItems ?? [];
   const checks = run.projectChecks ?? [];
   const completed = items.filter(item => item.type === 'command' && sameCommandWorkspace(item.cwd, root) &&
@@ -323,7 +322,6 @@ function writerCommandEvidence(root, run, report, receiptSource) {
   observed.summary.checks = verifyCheckObservations(observed.summary, report?.namedChecks)
     .map((row, index) => ({ ...row, command: checks[index].command }));
   const verifiedRequestCommands = [];
-  const unmatched = [];
   for (const request of report?.verificationRequests ?? []) {
     let start = 0;
     const matched = request.commands.every(argv => {
@@ -332,10 +330,6 @@ function writerCommandEvidence(root, run, report, receiptSource) {
       return index >= 0;
     });
     if (matched) verifiedRequestCommands.push(request.commands);
-    else unmatched.push(request);
-  }
-  if (unmatched.length && verifiedChild(run) && ['child-response', 'child-history', 'saved-response'].includes(receiptSource)) {
-    verifiedRequestCommands.push(...childJournalCommands(root, run, unmatched));
   }
   return { observed: run.observedItems ? observed : undefined, verifiedRequestCommands };
 }
@@ -356,7 +350,7 @@ function deliveryRecord(root, id, run, contract, parsed, error, receiptSource, b
   } else if (contract && contract.kind !== 'investigate' && !changesDetected) {
     contractWarnings.push('修改任务执行前后的项目快照相同。请独立核对交付项是否已满足，并记录无需修改或尚未交付的证据。');
   }
-  const { observed, verifiedRequestCommands } = writerCommandEvidence(root, run, parsed, receiptSource);
+  const { observed, verifiedRequestCommands } = writerCommandEvidence(root, run, parsed);
   const conflicts = observed?.summary.checks.filter(check => check.verification === 'conflict') ?? [];
   if (parsed && conflicts.length) {
     const reason = '作者报告与子线程命令记录不一致：' + conflicts.map(check => check.name).join('、');
@@ -749,7 +743,7 @@ async function launchStage(root, id, action, options, deps, retry) {
   if (!writing) {
     if (resultReview && (options.restart || !resultDraft || options.fromPlan)) {
       const draft = beginReview(root, id, 'result', { draft: true, returnDraft: true, refresh: !!(resultDraft && options.restart),
-        fromPlan: options.fromPlan, focus: options.focus, browserRequired: options.browserRequired === true, browserReview: options.browserReview === true });
+        fromPlan: options.fromPlan, focus: options.focus, copyChecks: options.copyChecks, browserRequired: options.browserRequired === true, browserReview: options.browserReview === true });
       ticket = draft.ticket;
     } else if (resultReview) ticket = initial.draft.ticket;
     else ticket = retry ? initial.reviewTickets.plan : beginReview(root, id, 'plan', { focus: options.focus, reviewScope: options.reviewScope,

@@ -4,20 +4,20 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { beginReview, createTask, gate, readTask, saveHostReview, savePlan, saveReview, snapshot, stagedHostReview, taskDir, updateTask } from '../.agents/skills/kit/scripts/store.mjs';
+import { beginReview, cancelPlanDraft, checkpointReviewNotes, continuePlan, createTask, gate, readTask, saveHostReview, savePlan, saveReview, snapshot, stagedHostReview, taskDir, updateReviewCopyChecks, updateTask } from '../.agents/skills/kit/scripts/store.mjs';
 
 const clear = { status: 'passed', markdown: 'Looks good', findings: [] };
 const defect = { id: 'R1', kind: 'defect', description: 'Wrong greeting', evidence: 'a.txt line 1', blocking: true };
 const reviewed = name => ({ path: name, relatedPaths: [], fileRole: 'non-code', status: 'reviewed', evidence: 'Compared before and after for ' + name });
 
-function fixture(t) {
+function fixture(t, contractFields = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-coverage-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const id = createTask(root, 'Inspect changes', 'coverage');
   const dir = taskDir(root, id);
   savePlan(root, id, { markdown: 'Plan', contract: {
     kind: 'modify', deliverables: [{ id: 'D1', description: 'Update project files' }],
-    allowedChanges: ['files'], excludedChanges: [], acceptanceCriteria: ['files inspected'],
+    allowedChanges: ['files'], excludedChanges: [], acceptanceCriteria: ['files inspected'], ...contractFields,
   } });
   function deliver(change, action = 'implement') {
     const runId = randomUUID();
@@ -35,6 +35,69 @@ function fixture(t) {
     draft: () => beginReview(root, id, 'result', { draft: true, returnDraft: true }),
     save: (draft, report) => saveReview(root, id, 'result', draft.ticket, { ...clear, ...report }) };
 }
+
+test('host copy requirements survive resume, restart and a saved review, scoped to their plan and delivery', t => {
+  const env = { CODEX_THREAD_ID: 'coverage', CODEX_KIT_CHILD: '' };
+  for (const [key, value] of Object.entries(env)) {
+    const old = process.env[key];
+    process.env[key] = value;
+    t.after(() => { if (old === undefined) delete process.env[key]; else process.env[key] = old; });
+  }
+  const planned = { id: 'install', requirement: 'Install the delivered files in a clean copy' };
+  const added = { id: 'uninstall', requirement: 'Remove the installed files in the copy' };
+  const spec = { name: 'test-install', commands: [['node', 'test-install.mjs']], expectedOutput: ['ok'] };
+  const { root, id, deliver, write } = fixture(t, { requiredCopyChecks: [planned] });
+  const firstDelivery = deliver(() => {});
+  updateTask(root, id, state => { state.delivery.verificationRequests = [{ ...spec, name: planned.id }]; });
+  const open = options => beginReview(root, id, 'result', { draft: true, hostReview: true, ...options });
+  const initial = open();
+  assert.deepEqual(initial.copyChecks, [planned]);
+  checkpointReviewNotes(root, id, { ticket: initial, notesRevision: 0, markdown: 'Read the deliverable' });
+  const bind = (ticket, changes) => updateReviewCopyChecks(root, id, ticket, changes).ticket;
+  const current = bind(initial, [{ id: planned.id, ...spec }, added]);
+  const expected = [{ ...planned, spec }, added];
+  assert.deepEqual(current.copyChecks, expected);
+  assert.deepEqual(bind(current, []), current);
+  for (const invalid of [[{ id: 'unknown' }], [added, added], [{ ...planned, requirement: 'Something else' }],
+    [{ id: planned.id, expectedOutput: ['wrong'] }], [{ id: planned.id, commands: [] }]]) {
+    assert.throws(() => bind(current, invalid));
+  }
+  assert.throws(() => bind(initial, []));
+  assert.throws(() => open({ refresh: true, expectedTicket: initial }));
+  assert.throws(() => open({ refresh: true, copyChecks: [{ id: 'new' }] }));
+  const active = readTask(root, id);
+  assert.deepEqual(active.draft.ticket, current);
+  assert.equal(active.reviewNotes[initial.token].markdown, 'Read the deliverable');
+  assert.throws(() => checkpointReviewNotes(root, id, { ticket: initial, notesRevision: 1, markdown: 'Old input' }));
+  const refreshed = open({ refresh: true, expectedTicket: current, expectedDeliveryId: firstDelivery.id });
+  assert.deepEqual(refreshed.copyChecks, expected);
+  assert.notEqual(refreshed.token, initial.token);
+  const result = saveHostReview(root, id, { ticket: refreshed, ...clear, status: 'incomplete' }, fields => fields);
+  assert.deepEqual(result.copyChecks, expected);
+  assert.equal(saveHostReview(root, id, { ticket: refreshed }, fields => fields).token, refreshed.token);
+  assert.throws(() => open({ copyChecks: [{ id: planned.id, name: 'missing commands' }] }));
+  assert.equal(readTask(root, id).resultReview.token, refreshed.token);
+  const repeat = open();
+  assert.deepEqual(repeat.copyChecks, expected);
+  const rebound = bind(repeat, [{ id: added.id, commands: [['node', 'test-uninstall.mjs']] }]);
+  const { advice } = continuePlan(root, id);
+  const planning = continuePlan(root, id, '', { ...advice, skipResultReview: true });
+  cancelPlanDraft(root, id, planning);
+  const restored = open();
+  assert.deepEqual(restored.copyChecks, rebound.copyChecks);
+  const latest = bind(restored, [{ id: added.id, commands: [['node', 'remove.mjs']] }]);
+  saveHostReview(root, id, { ticket: latest, ...clear, status: 'incomplete' }, fields => fields);
+  const reviewedAgain = open();
+  assert.deepEqual(reviewedAgain.copyChecks, latest.copyChecks);
+  saveHostReview(root, id, { ticket: reviewedAgain, ...clear, status: 'incomplete' }, fields => fields);
+  deliver(() => {});
+  assert.throws(() => open({ expectedDeliveryId: firstDelivery.id }));
+  const next = open();
+  assert.deepEqual(next.copyChecks, [planned]);
+  write('more.txt', 'New bytes');
+  assert.throws(() => bind(next, [added]), /restart-review/);
+  assert.deepEqual(readTask(root, id).draft.ticket, next);
+});
 
 test('an interrupted report publication retries the same checked submission only once', t => {
   const { root, id, dir, deliver, draft } = fixture(t);

@@ -304,8 +304,7 @@ async function main(action, args, views) {
       planReviewReceipt: await planReviewReceipt(state),
       resultReview,
       ...(['current', 'incomplete'].includes(advice.status) && previous?.verificationOutcomes?.length && {
-        lastVerificationOutcomes: previous.verificationOutcomes.map(({ name, status, exitCode, reason, receiptHash }) =>
-          ({ name, status, exitCode, reason, receiptHash })),
+        lastVerificationOutcomes: previous.verificationOutcomes,
       }),
       lastFileReview: lastCoverage ? {
         deliveryId: state.resultReview.deliveryId,
@@ -343,7 +342,8 @@ async function main(action, args, views) {
         : null,
       delivery: state.delivery ? (state.delivery.hostExecution?.status ?? store.childExecution(state.runs?.findLast(r => r.id === state.delivery.id), state.delivery)?.status) : undefined,
       run: state.run ? { ...store.runView(state.run), live } : null,
-      draft: state.draft ?? null,
+      draft: state.draft?.phase === 'review' && state.draft.ticket && state.delivery ?
+        { ...state.draft, ...hostReview.reviewEvidenceView(root, state, projectChecks) } : state.draft ?? null,
       reviewCheckpoints: state.run?.reviewCheckpoints ?? [],
       pending,
       ...(pending.length && { decisionStatus: 'waiting-for-answer' }),
@@ -404,7 +404,7 @@ async function main(action, args, views) {
       state = store.readTask(root, id);
     }
     if (state.draft?.phase === 'review' && !state.run && !unanswered.length) {
-      const result = await hostReview.openHostReview(root, id, {});
+      const result = await hostReview.openHostReview(root, id, p);
       state = store.readTask(root, id);
       return { ...await summary(), recovery: { review: result.artifact ? await stageReceipt(result) : result } };
     }
@@ -415,7 +415,7 @@ async function main(action, args, views) {
   if (action === 'status') return summary();
   if (action === 'context') {
     const taskDir = store.taskDir(root, id);
-    const reader = views ?? (['plan-findings', 'result-findings'].includes(p.section) ? await import('./output-view.mjs') : null);
+    const reader = views ?? (['plan-findings', 'result-findings', 'review-files'].includes(p.section) ? await import('./output-view.mjs') : null);
     return reader ? reader.contextView(state, taskDir, p) : { id, taskDir, state };
   }
   if (action === 'read-backup') {

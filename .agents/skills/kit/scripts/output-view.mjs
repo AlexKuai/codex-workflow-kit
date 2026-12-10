@@ -41,6 +41,7 @@ function draftReceipt(draft) {
     focus: preview(draft.focus), supplementCount: draft.supplements?.length, coverage: coverageSummary(draft.coverage),
     ...(draft.phase === 'review' && { executor: draft.ticket?.hostThreadId ? 'host' : undefined,
       skippedPlanReview: draft.skippedPlanReview, planArtifact: draft.plan?.artifact, planVersion: draft.ticket?.version,
+      writerSuggestionCount: draft.writerSuggestionCount, writerSuggestionsDetail: draft.writerSuggestionsDetail,
       detail: { section: 'review-files', token: draft.ticket?.token },
       deliveryOutcome: draft.delivery?.outcome, verificationOutcomes: draft.verificationOutcomes?.map(verificationOutcome) }) };
 }
@@ -228,6 +229,7 @@ export function contextView(state, taskDir, input, readChanges) {
     case 'review-files': {
       if (state.draft?.phase !== 'review' || input.token !== state.draft.ticket?.token) throw Error('请核对当前成果评审票据。');
       if (input.part === 'recheck') return windowOf(state.draft.coverage.recheck?.paths ?? [], input);
+      if (input.part === 'verification-requests') return windowOf(state.delivery?.verificationRequests ?? [], input);
       return windowOf(state.draft.coverage.files, input);
     }
     case 'plan-findings':

@@ -1,3 +1,5 @@
+import { planCopyChecks } from './copy-requirements.mjs';
+
 const kinds = new Set(['investigate', 'modify', 'investigate-and-modify']);
 
 function textList(value, name, required = false) {
@@ -10,7 +12,7 @@ function textList(value, name, required = false) {
 
 export function validateContract(contract) {
   if (!contract || !kinds.has(contract.kind)) throw Error('请在 $kit-plan 中保存明确的任务目标 contract 和任务类型');
-  const keys = ['kind', 'deliverables', 'allowedChanges', 'excludedChanges', 'acceptanceCriteria'];
+  const keys = ['kind', 'deliverables', 'allowedChanges', 'excludedChanges', 'acceptanceCriteria', 'requiredCopyChecks'];
   if (Object.keys(contract).some(key => !keys.includes(key))) throw Error('交付目标包含未知字段，请核对授权范围');
   const { kind, deliverables } = contract;
   if (!Array.isArray(deliverables) || !deliverables.length) throw Error('任务目标至少需要一个交付项');
@@ -26,9 +28,11 @@ export function validateContract(contract) {
   });
   const allowedChanges = textList(contract.allowedChanges, 'allowedChanges', kind !== 'investigate');
   if (kind === 'investigate' && allowedChanges.length) throw Error('调查报告任务的 allowedChanges 必须为空');
+  const checks = Object.hasOwn(contract, 'requiredCopyChecks') ? planCopyChecks(contract.requiredCopyChecks) : [];
   return { kind, deliverables: items, allowedChanges,
     excludedChanges: textList(contract.excludedChanges, 'excludedChanges'),
-    acceptanceCriteria: textList(contract.acceptanceCriteria, 'acceptanceCriteria', true) };
+    acceptanceCriteria: textList(contract.acceptanceCriteria, 'acceptanceCriteria', true),
+    ...(checks.length && { requiredCopyChecks: checks }) };
 }
 
 export function renderPlan(contract, body) {
@@ -37,5 +41,8 @@ export function renderPlan(contract, body) {
     ...list(contract.deliverables.map(item => item.id + ' — ' + item.description)),
     '', '## 允许修改', '', ...list(contract.allowedChanges.length ? contract.allowedChanges : ['仅提交调查报告，项目文件保持只读。']),
     '', '## 排除范围', '', ...list(contract.excludedChanges.length ? contract.excludedChanges : ['无额外排除项。']),
-    '', '## 验收要求', '', ...list(contract.acceptanceCriteria), '', '---', '', body].join('\n');
+    '', '## 验收要求', '', ...list(contract.acceptanceCriteria),
+    ...(contract.requiredCopyChecks?.length ? ['', '## 必须在副本上验证', '',
+      ...list(contract.requiredCopyChecks.map(item => item.id + ' · ' + item.requirement))] : []),
+    '', '---', '', body].join('\n');
 }

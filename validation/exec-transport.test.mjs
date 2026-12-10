@@ -14,7 +14,7 @@ function fixture(t, mode) {
   // Native host records use the resolved working directory; temp paths can
   // include a macOS symlink or the Windows runner account's short name.
   const area = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'kit-exec-test-')));
-  t.after(() => fs.rmSync(area, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(area, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const cwd = path.join(area, 'project with spaces');
   const home = path.join(area, 'home');
   fs.mkdirSync(cwd);
