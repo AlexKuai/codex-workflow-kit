@@ -38,7 +38,7 @@ function walk(relative) {
 // Each sibling is a standalone entry. Link a shared reference at the point
 // where it is needed, so that opening a short command costs one short read.
 const instructions = {
-  new: '缺少需求时先询问。按完整原文生成短标题，调用 `new`，传 `{"requirement":"原始需求","title":"短标题","requestId":"本次请求的 UUID"}`。重试同一请求复用原 JSON。返回 `creationReplay:true` 时核对已有进度，若 `boundTaskId` 与 `id` 不同，保留用户后来选择的绑定。新草稿从 `baseVersion:0` 开始，按[规划和修订](../kit/references/planning.md)保存初版。',
+  new: '缺需求时询问。根据原文拟中文标题和英文短名，调用 `new`，传 `{"requirement":"原始需求","title":"短标题","suggestedTask":"redesign-aki-slides","requestId":"本次请求的 UUID"}`。短名用小写字母、数字和连字符，最多 64 字符，避开设备名。用返回的 `id`。重试复用原 JSON。`creationReplay:true` 时核对进度，保留后来选择的 `boundTaskId`。新草稿从 `baseVersion:0` 开始，按[规划和修订](../kit/references/planning.md)保存初版。',
   plan: '调用 `plan`，将补充原文传入 `focus`，无补充时可直接继续。返回 `requiresReviewChoice` 时读取[重新规划前的选择](../kit/references/plan-choice.md "review-choice")，保留本次 `choiceKey`。取得草稿后按[规划和修订](../kit/references/planning.md)保存本次方案。',
   'revise-plan': "调用 `revise-plan`，传可选 `focus`。主会话按[规划和修订](../kit/references/planning.md)局部更新有效方案，另存每项意见的决定和理由。",
   'review-plan': '按[独立 CLI](../kit/references/child.md)运行 `review-plan`，用 `focus` 传用户原话。按用户意图传 `reviewScope:"full"`（完整评审，可加重点）或 `"partial"`（明确只查子集）。局部报告在 `unreviewed` 列出未审范围，完整实施前重审。回执有 `scopeQuestion` 时，在本轮按[问答](../kit/references/questions.md "questions")用一张卡片提问并保存回答。向用户逐项给出编号、失败情形和具体关闭条件，报告链接直接用 `artifactPath`。',
@@ -46,8 +46,8 @@ const instructions = {
   'review-result': "主会话运行 `review-result --compact`，将用户原话传入 `focus`。按[成果评审](../kit/references/review-result.md)凭票据核对交付，亲自运行检查和适用的网页场景，保存报告并展示下一步。",
   fix: "按编号传 `ids`，已批准的范围内建议还须传当前报告的 `reviewToken`。有文字重点时用 `context --compact` 的 `result-findings` 分页核对编号，传原文 `focus` 和报告 token。范围不清时用[问题卡片](../kit/references/questions.md \"questions\")澄清。省略参数时修复已确认缺陷。按[独立 CLI](../kit/references/child.md)派发 `fix`，报告实际回执和待复测编号。",
   status: '运行 `status`，展示绑定、任务阶段、上次实际模型与强度、执行报告和下一步。若需解释扫描范围或升级影响，再读[快照与原文](../kit/references/snapshots.md "snapshot")。',
-  list: '运行 `list`，按返回顺序展示完整任务 ID、当前绑定和下一步。由用户用 `$kit-use <任务ID>` 选择。',
-  use: '用 `use` 传 `{"id":"Kit 任务 ID"}`。缺少 ID 时运行 `list` 展示现有任务，请用户明确选择。新会话和 fork 由用户决定接手哪个任务。',
+  list: '运行 `list`，按返回顺序展示任务标题、完整 ID（英文短名或旧 UUID）、当前绑定和下一步。由用户用 `$kit-use <任务ID>` 选择。',
+  use: '用 `use` 传 `{"id":"完整英文短名或旧 UUID"}`。缺少 ID 时运行 `list` 展示现有任务，请用户明确选择。新会话和 fork 由用户决定接手哪个任务。',
   resume: '运行 `resume`，按[恢复](../kit/references/resume.md)接续返回的草稿、问答或中断记录。',
   doctor: '运行 `doctor`，报告实际的安装、CLI、模型、MCP 和可选 Git 诊断。要解释扫描范围、复制升级或自定义 CLI 路径时读[快照与原文](../kit/references/snapshots.md "snapshot")。需要解释传输选择时读[传输选择](../kit/references/transport.md "transport")。',
   unlock: '运行 `recover-lock`，由 runner 核对锁持有者所在主机和进程。报告已清理的锁，或原样说明仍在运行、无法核实的原因。',

@@ -179,7 +179,7 @@ async function main(action, args, views) {
   }
   if (action === 'new') {
     if (!p.requirement?.trim()) fail('用法：$kit-new <需求描述>');
-    const created = store.createPlanningTask(root, p.requirement, { requestId: p.requestId, title: p.title });
+    const created = store.createPlanningTask(root, p.requirement, { requestId: p.requestId, title: p.title, suggestedTask: p.suggestedTask });
     const task = store.readTask(root, created.id);
     return {
       ...created,

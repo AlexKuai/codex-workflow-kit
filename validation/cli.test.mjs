@@ -66,9 +66,11 @@ for (const git of [false, true])
     const request = {
       requirement: '做一个问候文件',
       title: '中文问候',
+      suggestedTask: 'write-greeting-file',
       requestId: 'ebd4b8db-85af-4130-8410-7daa19d2688b',
     };
     const task = cli('new', request);
+    assert.equal(task.id, 'write-greeting-file');
     assert.equal(cli('$kit-new', request).creationReplay, true);
     const supplemented = cli('plan', { focus: '输出 UTF-8' });
     assert.equal(supplemented.baseVersion, 0);
@@ -117,6 +119,7 @@ for (const git of [false, true])
     assert.throws(() => cli('save-plan', { ...plan, ...credentials(supplemented) }), /草稿/);
     assert.throws(() => cli('save-plan', { ...plan, ...credentials(original) }), /草稿/);
     const other = cli('new', { ...request, requestId: 'other', title: 'Other task' });
+    assert.equal(other.id, 'write-greeting-file-2');
     assert.throws(() => cli('save-plan', { ...plan, ...credentials(latest) }), /草稿/);
     assert.equal(original.draftRevision, other.draft.draftRevision);
     assert.throws(() => cli('save-plan', { ...plan, ...credentials(original) }), /草稿/);

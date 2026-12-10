@@ -31,7 +31,7 @@ function install(t, independent = false) {
 
 test('long plan revisions transmit one paragraph and retain the original decisions', t => {
   const { root, call } = install(t);
-  const first = call('new', { requestId: 'long-plan', title: '导出', requirement: '导出时保留原列顺序' }).value;
+  const first = call('new', { requestId: 'long-plan', suggestedTask: 'export-columns', title: '导出', requirement: '导出时保留原列顺序' }).value;
   const [q] = call('ask', { questions: [{ id: 'encoding', question: '文件编码？', options: ['UTF-8', '其他'] }] }).value;
   const answered = call('answer', { answers: [{ id: q.id, answer: 'UTF-8' }] }).value;
   const paragraphs = Array.from({ length: 720 }, (_, i) => '步骤 ' + (i + 1) + '：读取原列，按映射写入中文数据，并验证输出顺序。');
@@ -122,7 +122,7 @@ test('installed status and poll expose pending native approval scopes and the sa
 
 test('a large active review keeps its ticket, warnings, pending question and complete details on demand', t => {
   const { root, call } = install(t);
-  const task = call('new', { requestId: 'large', title: '覆盖清单', requirement: '检查'.repeat(9000) }).value;
+  const task = call('new', { requestId: 'large', suggestedTask: 'review-coverage', title: '覆盖清单', requirement: '检查'.repeat(9000) }).value;
   call('save-plan', { ...credentials(task.draft), markdown: '检查文件', contract });
   const question = { id: 'q1', prompt: '范围'.repeat(600), options: ['甲'.repeat(500), '乙'], answer: null };
   const notes = '核对文档表格和渲染。'.repeat(1500);

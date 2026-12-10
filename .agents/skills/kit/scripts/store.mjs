@@ -49,13 +49,29 @@ function directory(root, parts, create = false) {
   return current;
 }
 
-function checkedId(id) {
-  if (typeof id !== 'string' || !uuid.test(id)) throw Error('Invalid task ID');
+const shortName = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const windowsDevice = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/;
+
+function validTaskId(id) {
+  return typeof id === 'string' && id.length <= 64 && shortName.test(id) && !windowsDevice.test(id);
+}
+
+function taskName(suggestedTask, title, requirement) {
+  // Older callers may only have supplied an English title or requirement.
+  const fromText = text => text?.toLowerCase().match(/[a-z0-9]+/g)?.join('-').slice(0, 64).replace(/-$/, '');
+  const name = suggestedTask === undefined ? fromText(title) || fromText(requirement) : suggestedTask;
+  if (!validTaskId(name) || uuid.test(name)) throw Error('Provide suggestedTask as a short English task name using lowercase letters, digits and hyphens (max 64); avoid reserved device names and UUIDs.');
+  return name;
+}
+
+function checkedUuid(id) {
+  if (typeof id !== 'string' || !uuid.test(id)) throw Error('Invalid workflow UUID');
   return id;
 }
 
 export function taskDir(root, id) {
-  return directory(root, ['.codex-workflow', 'tasks', checkedId(id)]);
+  if (!validTaskId(id)) throw Error('Invalid task ID');
+  return directory(root, ['.codex-workflow', 'tasks', id]);
 }
 
 function retryBusy(operation, file, timeoutMs, action) {
@@ -131,7 +147,7 @@ function readBinding(file) {
     throw error;
   }
   const binding = JSON.parse(raw);
-  if (binding.id !== null) checkedId(binding.id);
+  if (binding.id !== null && !validTaskId(binding.id)) throw Error('Invalid task ID');
   binding.requests ??= {};
   return binding;
 }
@@ -178,6 +194,28 @@ function publishTask(root, id, requirement, { planning, title, creationKey } = {
   }
 }
 
+// Publishing the complete task directory assigns the name. A replay can find
+// that publication even if the process died before saving the session binding.
+function publishNamedTask(root, base, requirement, options) {
+  const parent = directory(root, ['.codex-workflow', 'tasks'], true);
+  const allocation = directory(root, ['.codex-workflow', 'task-creation'], true);
+  return locked(allocation, 'task-creation', () => {
+    for (let number = 1; ; number++) {
+      const suffix = number === 1 ? '' : '-' + number;
+      const id = base.slice(0, 64 - suffix.length).replace(/-$/, '') + suffix;
+      const entry = fs.lstatSync(path.join(parent, id), { throwIfNoEntry: false });
+      if (!entry) {
+        publishTask(root, id, requirement, options);
+        return id;
+      }
+      if (options.creationKey && entry.isDirectory() && !entry.isSymbolicLink()) {
+        const stateFile = path.join(parent, id, 'state.json');
+        if (fs.existsSync(stateFile) && readTask(root, id).creationKey === options.creationKey) return id;
+      }
+    }
+  });
+}
+
 function select(binding, id) {
   binding.id = id;
   binding.selection = randomUUID();
@@ -195,16 +233,16 @@ function checkSwitch(root, binding, nextId, session) {
 export function createTask(root, requirement, session, options = {}) {
   requiredText(requirement, 'task requirement');
   return changeBinding(root, session, (binding, file) => {
-    const id = randomUUID();
-    checkSwitch(root, binding, id, session);
-    publishTask(root, id, requirement, options);
+    checkSwitch(root, binding, null, session);
+    const base = taskName(options.suggestedTask, options.title, requirement);
+    const id = publishNamedTask(root, base, requirement, options);
     select(binding, id);
     writeJson(file, binding);
     return id;
   });
 }
 
-export function createPlanningTask(root, requirement, { requestId, title } = {}, session) {
+export function createPlanningTask(root, requirement, { requestId, title, suggestedTask } = {}, session) {
   requiredText(requirement, 'task requirement');
   const key = digest(requiredText(requestId, 'creation request ID'));
   const requirementHash = digest(requirement);
@@ -215,21 +253,30 @@ export function createPlanningTask(root, requirement, { requestId, title } = {},
       checkSwitch(root, binding, request?.id, session);
     }
     if (!request) {
-      request = { id: randomUUID(), requirementHash, title: conciseTitle(title, requirement),
-        selection: binding.selection ?? null, complete: false };
+      request = { suggestedTask: taskName(suggestedTask, title, requirement), requirementHash,
+        title: conciseTitle(title, requirement), selection: binding.selection ?? null, complete: false };
       binding.requests[key] = request;
-      // Reserve an ID first. Replay can finish either remaining write after
-      // a crash and cannot undo a user's subsequent choice in this session.
+      // Record the original name and selection before attempting publication.
       writeJson(file, binding);
     }
     if (request.requirementHash !== requirementHash) throw Error('Creation request ID already belongs to a different requirement');
-    const id = checkedId(request.id);
-    let existing;
-    try { existing = readTask(root, id); }
-    catch (error) { if (error.code !== 'ENOENT' || request.complete) throw error; }
-    if (existing && existing.creationKey !== key) throw Error('Creation request does not match the published task');
-    if (isPlanDraft(existing?.draft) && !existing.draft.draftId) openPlanDraft(root, id);
-    if (!existing) publishTask(root, id, requirement, { planning: true, title: request.title, creationKey: key });
+    // Old UUID requests used the request hash alone. Read their saved IDs in place.
+    const creationKey = request.suggestedTask === undefined ? key : sessionKey(session) + '/' + key;
+    const options = { planning: true, title: request.title, creationKey };
+    if (request.id === undefined && !request.complete) {
+      const base = taskName(request.suggestedTask, request.title, requirement);
+      request.id = publishNamedTask(root, base, requirement, options);
+    } else {
+      let existing;
+      try { existing = readTask(root, request.id); }
+      catch (error) {
+        if (error.code !== 'ENOENT' || request.complete || !uuid.test(request.id)) throw error;
+        publishTask(root, request.id, requirement, options);
+      }
+      if (existing && existing.creationKey !== creationKey) throw Error('Creation request does not match the published task');
+      if (isPlanDraft(existing?.draft) && !existing.draft.draftId) openPlanDraft(root, request.id);
+    }
+    const id = request.id;
     if (!request.complete) {
       if ((binding.selection ?? null) === request.selection) select(binding, id);
       request.complete = true;
@@ -376,7 +423,7 @@ function acquire(dir, claim, id, sharedWorkspace) {
     if (owner) {
       // The workspace transition lock may have been left by another task.
       // Its persisted writing run is still checked after acquiring this lock.
-      const ownerTaskId = sharedWorkspace && uuid.test(owner.taskId) ? owner.taskId : id;
+      const ownerTaskId = sharedWorkspace && validTaskId(owner.taskId) ? owner.taskId : id;
       if (recoverLock(dir, ownerTaskId, observed, false).recovered) continue;
     } else if (!occupied) {
       try { fs.renameSync(claim, slot); return slot; }
@@ -412,8 +459,11 @@ function locked(dir, id, mutate, { sharedWorkspace = false } = {}) {
 const writingRun = run => run?.action === 'implement' || run?.action === 'fix';
 
 export function listTasks(root) {
-  try { return fs.readdirSync(directory(root, ['.codex-workflow', 'tasks'])).filter(name => uuid.test(name)).sort(); }
-  catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+  try {
+    const entries = fs.readdirSync(directory(root, ['.codex-workflow', 'tasks']), { withFileTypes: true });
+    return entries.filter(entry => validTaskId(entry.name) && (entry.isDirectory() || entry.isSymbolicLink()))
+      .map(entry => entry.name).sort();
+  } catch (error) { if (error.code === 'ENOENT') return []; throw error; }
 }
 
 function verifiedDeliverySnapshot(root, state, side) {
@@ -430,7 +480,7 @@ function verifiedDeliverySnapshot(root, state, side) {
 }
 
 function hostDeliveryReceiptFile(root, id, run) {
-  return path.join(taskDir(root, id), checkedId(run.id) + '.delivery.json');
+  return path.join(taskDir(root, id), checkedUuid(run.id) + '.delivery.json');
 }
 
 // The task lock serializes staging and archival. State publication may be retried
@@ -746,7 +796,7 @@ export class Unchanged {
 const isPlanDraft = draft => ['plan', 'revise-plan'].includes(draft?.phase);
 
 function draftFile(dir, draftId) {
-  return path.join(directory(dir, ['plan-drafts']), checkedId(draftId) + '.md');
+  return path.join(directory(dir, ['plan-drafts']), checkedUuid(draftId) + '.md');
 }
 
 export function readDraftBody(dir, draft) {
