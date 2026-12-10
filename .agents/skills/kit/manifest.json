@@ -28,7 +28,7 @@
     "kit/scripts/host-write.mjs": "fcf787f38116c5a265e87443610afc2264039b752efe432fc36179607756fe10",
     "kit/scripts/isolated-verification.mjs": "70cae0dbf604a20feafcc9898f9d6344e9540caa4a2d883ad88cd57c2643bbea",
     "kit/scripts/kit.mjs": "d1d104fd8cc0570ea4e56bdbc6d332637c1312bf5ae9d28ed05e3ff8e479e2dc",
-    "kit/scripts/metrics.mjs": "f9af2ef3758ef22f3b3eeb2a29cc035f02787f4c28643f93e31f1edabafb6d34",
+    "kit/scripts/metrics.mjs": "0b7bd80cc8bc099da4a18b3a43d61b28e7f6d7f87fe36a35dd177826cf38594f",
     "kit/scripts/named-checks.mjs": "c34021e5d72430a95d372d5356e8b5caa8b414bdb1b66ab5f7d71be8f76ca7e2",
     "kit/scripts/native-approval.mjs": "54050c78b0c9377c5f68d1a071cfde14b35fd8339b569c26ab84c0d3b0908811",
     "kit/scripts/output-view.mjs": "a487f7eb64bf65968e4116927ee54d41227d990a18f7b5a80b4bd960f783bc46",

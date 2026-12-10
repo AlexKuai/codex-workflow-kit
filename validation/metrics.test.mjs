@@ -12,7 +12,7 @@ test('counts task-linked host turns and shared reviewer journals only once, expo
   process.env.CODEX_HOME = dir;
   t.after(() => {
     if (original === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = original;
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
   const start = Date.now();
   const at = value => new Date(start + value * 1000).toISOString();

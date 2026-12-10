@@ -10,6 +10,7 @@ async function nativeTurns(id, root) {
   const file = sessionFile(id, true);
   if (!file) throw Error('找不到唯一的原生会话记录');
   const stream = createReadStream(file, { encoding: 'utf8' });
+  const closed = new Promise(resolve => stream.once('close', resolve));
   const lines = createInterface({ input: stream, crlfDelay: Infinity });
   let meta, turn, last = zero();
   const turns = [];
@@ -34,7 +35,11 @@ async function nativeTurns(id, root) {
         turn = null;
       }
     }
-  } finally { lines.close(); stream.destroy(); }
+  } finally {
+    lines.close();
+    stream.destroy();
+    await closed;
+  }
   if (!meta) throw Error('原生会话缺少身份记录');
   return turns;
 }
