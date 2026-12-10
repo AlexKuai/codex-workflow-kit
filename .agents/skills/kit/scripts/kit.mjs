@@ -13,6 +13,10 @@ const fail = (message) => {
   throw Error(message);
 };
 
+function guidanceOf({ nextCommand, nextStep, nextActions, nextMessage }) {
+  return { nextCommand, nextStep, nextActions, nextMessage };
+}
+
 function readInput(args) {
   if (!args.length) return {};
   if (args[0] === '--text' && args.length === 2) return { requirement: args[1], focus: args[1] };
@@ -180,6 +184,8 @@ async function planReviewReceipt(state) {
 async function main(action, args, views) {
   if (process.env.CODEX_KIT_CHILD === '1') fail('工作流命令由主会话运行');
   const { commands } = await import('./commands.mjs');
+  const { action: nextAction, formatNextMessage } = await import('./next-actions.mjs');
+  const guidanceFor = nextActions => ({ nextActions, nextMessage: formatNextMessage(nextActions) });
   const store = await import('./store.mjs');
   const runner = await import('./runner.mjs');
   const hostReview = await import('./host-review.mjs');
@@ -212,15 +218,19 @@ async function main(action, args, views) {
   const id = store.activeTask(root);
   if (!id) {
     if (['help', 'status', 'resume'].includes(action)) {
+      const tasks = store.taskSummaries(root);
+      const nextActions = [nextAction('new', '$kit-new <需求描述>', '开始新任务', '创建任务并进入规划')];
+      if (tasks.length) nextActions.push(nextAction('use', '$kit-use <任务ID>', '接续已有任务', '将该任务绑定到当前会话，再用 $kit-status 查看可选操作'));
       return {
         task: null,
         transport: await transportSettings(),
         snapshot: await snapshotSettings(),
         projectChecks: projectChecksView(root),
         hostSessionId: store.sessionId(),
-        tasks: store.taskSummaries(root),
+        tasks,
         ...(action === 'help' ? { commands } : {}),
         next: ['$kit-new <需求描述>', '$kit-use <任务ID>'],
+        ...guidanceFor(nextActions),
       };
     }
     fail('当前主会话未绑定任务，请使用 $kit-new <需求描述> 或 $kit-use <任务ID>');
@@ -238,7 +248,7 @@ async function main(action, args, views) {
   const summary = async () => {
     const lastRun = store.runView(state.runs?.at(-1));
     const live = state.run?.executor === 'host' ? null : runner.runIsLive(state.run);
-    const { implementation, repair, retry, skipAllowed, currentHash, advice, specificProjectOutputs } = store.statusGates(root, id, state);
+    const { implementation, repair, approvedRepair, retry, skipAllowed, currentHash, advice, specificProjectOutputs } = store.statusGates(root, id, state);
     const projectChecks = projectChecksView(root);
     const snapshot = await snapshotSettings();
     const transport = await transportSettings();
@@ -248,8 +258,20 @@ async function main(action, args, views) {
     const planReview = store.verifiedPlanReviewStatus(root, state, currentHash);
     const pending = questions.questionView(state).pending;
     const resultReview = ['current', 'incomplete'].includes(advice.status) ? state.resultReview.status : advice.status;
-    const task = store.taskSummary(state, id, { planReview, resultReview, implementation, repair, retry, skipAllowed, advice, live });
-    const nextError = configError || (['$kit-review-plan', '$kit-implement', '$kit-fix'].includes(task.nextCommand) && transport.error);
+    const task = store.taskSummary(state, id, { planReview, resultReview, implementation, repair, approvedRepair, retry, skipAllowed, advice, live });
+    const needsTransport = item => ['review-plan', 'implement', 'fix'].includes(item.kind);
+    const nextError = configError || (task.nextActions.some(needsTransport) && transport.error);
+    if (nextError && !pending.length && !state.draft && !state.run) {
+      const diagnostic = nextAction('doctor', '$kit-doctor', '检查项目配置', '查看诊断结果，修正后再用 $kit-status 核对可选操作', nextError);
+      const available = configError ? [] : task.nextActions.filter(item => !needsTransport(item));
+      if (configError || needsTransport(task.nextActions[0])) {
+        Object.assign(task, { nextCommand: diagnostic.command, nextStep: nextError, ...guidanceFor([diagnostic, ...available]) });
+      } else {
+        Object.assign(task, guidanceFor([...available, diagnostic]));
+        task.nextStep = task.nextMessage;
+        if (!available.some(item => item.command?.split(/\s/u)[0] === task.nextCommand)) task.nextCommand = diagnostic.command;
+      }
+    }
     return {
       ...task,
       projectChecks,
@@ -324,26 +346,25 @@ async function main(action, args, views) {
       lastDecision: state.questions.filter((q) => !q.closed && !q.runId).at(-1),
       implementation: configError ? { ok: false, reason: configError } : implementation,
       repair: configError ? { ok: false, reason: configError } : repair,
-      ...(nextError && !pending.length && !state.draft && !state.run ? { nextCommand: '$kit-doctor', nextStep: nextError } : {}),
     };
   };
   if (action === 'help') {
     const task = await summary();
-    return { commands, task, next: task.nextCommand };
+    return { commands, task, next: task.nextCommand, ...guidanceOf(task) };
   }
   if (action === 'wait') {
     if (typeof p.runId !== 'string' || !p.runId) fail('请提供派发回执中的 runId');
     const { waitForReview } = await import('./review-wait.mjs');
     const stopped = await waitForReview(() => runner.pollRun(root, id, { runId: p.runId }));
-    if (stopped.event !== 'finished') return stopped;
     state = store.readTask(root, id);
+    if (stopped.event !== 'finished') return { ...stopped, ...guidanceOf(await summary()) };
     const run = state.runs.find(item => item.id === p.runId);
     const report = run?.delivery ?? (run?.planReviewToken && state.reviews.find(review => review.token === run.planReviewToken));
     if (report) {
       const receipt = await stageReceipt(report);
-      return { ...stopped, report: views ? views.compactOutput(run.action, receipt) : receipt, nextCommand: receipt.nextCommand };
+      return { ...stopped, report: views ? views.compactOutput(run.action, receipt) : receipt, ...guidanceOf(receipt) };
     }
-    return { ...stopped, nextCommand: (await summary()).nextCommand };
+    return { ...stopped, ...guidanceOf(await summary()) };
   }
   if (action === 'poll') {
     const polled = runner.pollRun(root, id, { runId: p.runId });
@@ -451,10 +472,18 @@ async function main(action, args, views) {
 
   async function stageReceipt(report) {
     state = store.readTask(root, id);
-    const { nextStep, nextCommand, pending } = await summary();
+    const task = await summary();
+    const { pending } = task;
+    const guidance = guidanceOf(task);
+    if (report.freshReviewRunId && !pending.length && !state.run && !state.draft && !task.transport.error && task.nextCommand !== '$kit-doctor') {
+      const fresh = nextAction('review-plan', '$kit-review-plan ' + freshReviewText, '重新独立评审', '按原范围启动一次新的独立评审', '需要新的独立意见时');
+      const required = report.receiptStatus === 'requires-fresh-review';
+      Object.assign(guidance, guidanceFor(required ? [fresh] : [...task.nextActions, fresh]));
+      if (required) guidance.nextCommand = report.nextCommand;
+      guidance.nextStep = (required ? report.nextStep : task.nextStep) + ' 需要新的独立意见时输入 ' + fresh.command + '。';
+    }
     const scopeQuestion = report.scopeQuestionId && pending.find(q => q.id === report.scopeQuestionId);
-    return { ...report, taskId: id, nextCommand,
-      nextStep: report.freshReviewRunId ? nextStep + ' 需要新的独立意见时输入 $kit-review-plan ' + freshReviewText + '。' : nextStep,
+    return { ...report, taskId: id, ...guidance,
       ...(report.kind === 'plan' && report.artifact && report.runId && { receiptStatus: 'recorded' }),
       ...(report.artifact && { artifactPath: join(store.taskDir(root, id), report.artifact) }),
       ...(scopeQuestion && { scopeQuestion }) };
@@ -469,6 +498,7 @@ async function main(action, args, views) {
     if (pending.length) {
       const run = state.run;
       return { taskId: id, action, runId: run?.id ?? null, receiptStatus: 'waiting-for-answer', newRunStarted: false,
+        ...guidanceOf(await summary()),
         pending, ...(run && { answerHostSessionId: run.answerHostSessionId ?? run.hostThreadId }),
         nextStep: run ? '原运行等待作答。由负责问答的会话按原题 UUID 保存回答，然后继续等待该运行。' :
           '等待用户作答。按原题 UUID 展示题目和选项，保存真实回答后按选择继续。' };
@@ -483,7 +513,6 @@ async function main(action, args, views) {
         : {};
     }
     const result = await withRunEvents(deps => runner.execute(root, id, action, options, deps), () => store.readTask(root, id).run);
-    if (result.receiptStatus === 'requires-fresh-review') return { ...result, taskId: id };
     return stageReceipt(result);
   }
   fail('未知操作 ' + action);

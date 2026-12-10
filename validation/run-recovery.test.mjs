@@ -227,14 +227,14 @@ test('a permissions failure before dispatch retains the refusal instead of launc
   assert.equal(result.delivery.childExecution.executor, 'unknown');
   assert.equal(result.delivery.error, denied.message);
   assert.equal(result.next, 'inspect');
-  const hint = taskSummaries(root)[0];
+  const hint = taskSummaries(root, id)[0];
   assert.equal(hint.nextCommand, '$kit-status');
   assert.match(hint.nextStep, /失败.*未检测到文件改动.*\$kit-implement/u);
   assert.equal(pollRun(root, id).run.lastApprovalBlock.reason, denied.message);
   assert.equal(gate(root, id, 'implement', { skipReview: true }).ok, false);
   assert.equal(gate(root, id, 'implement', { skipReview: true, retryDeliveryId: result.delivery.id }).ok, true);
   writeFileSync(join(root, 'later.txt'), 'New workspace state');
-  assert.doesNotMatch(taskSummaries(root)[0].nextStep, /\$kit-implement/u);
+  assert.doesNotMatch(taskSummaries(root, id)[0].nextStep, /\$kit-implement/u);
 });
 
 test('review reconnect distinguishes busy, unavailable and confirmed missing, then rebuilds only the named run', async t => {

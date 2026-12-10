@@ -26,6 +26,21 @@ function fixture(t) {
   return { root, id, draft, save, patch };
 }
 
+test('a material request is validated, replayable, and scoped to its plan version', t => {
+  const { root, id, draft, save } = fixture(t);
+  const input = { ...credentials(draft), markdown: body, contract };
+  const awaitingInput = { request: 'Monthly totals', howToProvide: 'Paste the totals row' };
+  for (const invalid of [null, {}, { ...awaitingInput, howToProvide: ' ' }, { ...awaitingInput, alternative: 3 }]) {
+    assert.throws(() => save({ ...input, awaitingInput: invalid }), /awaitingInput/);
+  }
+  assert.deepEqual(save({ ...input, awaitingInput }).awaitingInput, awaitingInput);
+  assert.deepEqual(save(credentials(draft)).awaitingInput, awaitingInput);
+  assert.throws(() => save({ ...input, awaitingInput: { ...awaitingInput, request: 'Other material' } }), /awaitingInput/);
+  const revised = store.continuePlan(root, id);
+  assert.equal(save({ ...credentials(revised), markdown: 'Use the supplied totals.' }).awaitingInput, undefined);
+  assert.deepEqual(store.readTask(root, id).plans[0].awaitingInput, awaitingInput);
+});
+
 test('a ticket retains its named file, prefills only the exact body, and supports guarded local edits', t => {
   const { root, id, draft, save, patch } = fixture(t);
   const first = credentials(draft);

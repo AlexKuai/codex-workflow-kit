@@ -133,8 +133,14 @@ test('legacy task records and real thread bindings remain selectable and continu
   const key = createHash('sha256').update('old-session').digest('hex');
   fs.writeFileSync(path.join(root,'.codex-workflow','sessions',key + '.json'),JSON.stringify({id}));
   assert.equal(store.activeTask(root,'old-session'),id);
-  assert.deepEqual(store.taskSummaries(root), [{ id, title: 'Validate the form', stage: 'plan',
-    updatedAt: original.createdAt, current: false, nextStep: '继续规划' }]);
+  const [row] = store.taskSummaries(root);
+  assert.equal(row.id, id);
+  assert.equal(row.title, 'Validate the form');
+  assert.equal(row.stage, 'plan');
+  assert.equal(row.updatedAt, original.createdAt);
+  assert.equal(row.current, false);
+  assert.equal(row.nextCommand, '$kit-use ' + id);
+  assert.equal(row.nextStep, row.nextMessage);
   const continued = store.continuePlan(root,id,'New context');
   assert.equal(continued.notes,'Existing research');
   assert.equal(continued.focus,'Existing draft focus');
@@ -160,7 +166,12 @@ test('listing tasks uses state only and sorts timestamp ties by id', t => {
   const rows = store.taskSummaries(root, other);
   assert.deepEqual(rows.map(row => row.id), ids);
   assert.deepEqual(rows.filter(row => row.current).map(row => row.id), [other]);
-  assert.equal(rows[0].nextStep, '等待回答 1 个问题');
+  for (const row of rows) {
+    assert.equal(row.nextCommand, row.current ? '$kit-status' : '$kit-use ' + row.id);
+    assert.equal(row.nextActions[0].command, row.nextCommand);
+    assert.ok(row.nextStep.includes(row.nextCommand));
+    assert.equal(row.nextStep, row.nextMessage);
+  }
 });
 
 test('legacy result draft requires fresh browser evidence', t => {
@@ -229,7 +240,8 @@ test('plan continuation preserves full supplements, questions, previous plans an
   store.continuePlan(root, id, first);
   assert.equal(store.continuePlan(root,id).notes,'existing draft');
   const summary = store.taskSummaries(root).find(s=>s.id===id);
-  assert.deepEqual(store.taskSummary(store.readTask(root,id)),summary);
+  assert.equal(summary.nextActions[0].command, '$kit-use ' + id);
+  assert.equal(store.taskSummary(store.readTask(root,id)).nextActions[0].command, '$kit-resume');
   assert.ok(summary.title.length && summary.title.length < requirement.length);
   assert.equal(summary.stage,'plan');
   store.savePlan(root,id,{...plan,baseVersion:0,taskId:id,draftRevision:store.readTask(root,id).draft.draftRevision});

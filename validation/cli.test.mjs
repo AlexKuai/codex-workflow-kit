@@ -29,6 +29,62 @@ function copyKit(source, target) {
   }
 }
 
+test('copied kit guides a presentation from a promised input to an unreviewed revised plan', t => {
+  const root = mkdtempSync(join(tmpdir(), 'kit-presentation-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const skills = join(root, '.agents', 'skills');
+  copyKit(fileURLToPath(new URL('../.agents/skills/', import.meta.url)), skills);
+  function call(action, input = {}, compact = false) {
+    const cli = join(skills, 'kit', 'scripts', 'kit.mjs');
+    const args = [cli, action, ...(compact ? ['--compact'] : []), '--stdin'];
+    const result = spawnSync(process.execPath, args, { cwd: root, encoding: 'utf8',
+      env: { ...process.env, CODEX_THREAD_ID: 'presentation-host' }, input: JSON.stringify(input) });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    return JSON.parse(result.stdout);
+  }
+  const ticket = ({ taskId, draftId, draftRevision, baseVersion }) => ({ taskId, draftId, draftRevision, baseVersion });
+  call('new', { requestId: randomUUID(), requirement: '制作一份质量月报 PPT', suggestedTask: 'monthly-quality-slides' });
+  const [question] = call('ask', { questions: [{ id: 'source', question: '采用哪份统计？',
+    options: ['提供本月汇总', '采用公开样例'] }] });
+  call('answer', { answers: [{ id: question.id, optionNumber: 1 }] });
+  const awaitingInput = { request: '请提供本月质量汇总', howToProvide: '上传统计表或直接粘贴合计行',
+    alternative: '若改用公开样例，请直接回复数据来源' };
+  const contract = { kind: 'modify', deliverables: [{ id: 'D1', description: '质量月报 PPT' }],
+    allowedChanges: ['monthly.pptx'], excludedChanges: [], acceptanceCriteria: ['标注统计口径'] };
+  const first = call('save-plan', { ...ticket(call('resume').draft), contract,
+    markdown: '收到本月汇总后制作质量月报。', awaitingInput }, true);
+  assert.equal(first.version, 1);
+  assert.equal(first.nextActions[0].kind, 'provide-input');
+  assert.equal(first.nextActions[0].command, null);
+  for (const text of Object.values(awaitingInput)) assert.ok(first.nextMessage.includes(text));
+  assert.ok(first.nextActions.some(item => item.command === '$kit-review-plan'));
+
+  for (const compact of [false, true]) {
+    assert.equal(call('resume', {}, compact).nextMessage, first.nextMessage);
+    assert.equal(call('status', {}, compact).nextMessage, first.nextMessage);
+  }
+  const revised = call('plan', { focus: '改用公开样例，并在幻灯片上标注样例来源。' });
+  const second = call('save-plan', { ...ticket(revised), markdown: '使用公开样例制作 PPT，并标注来源。' });
+  assert.equal(second.version, 2);
+  assert.equal(second.nextActions[0].command, '$kit-review-plan');
+  assert.equal(second.nextCommand, '$kit-review-plan');
+  assert.ok(second.nextActions.some(item => item.command === '$kit-implement' && item.condition?.includes('本次跳过')));
+  const [recommended, ...alternatives] = second.nextMessage.split('\n');
+  assert.match(recommended, /建议下一步.*\$kit-review-plan/);
+  assert.ok(alternatives.some(line => /备选.*\$kit-implement.*本次跳过/.test(line)));
+  assert.doesNotMatch(second.nextMessage, /\$kit-new|本月质量汇总|即可进入制作阶段/);
+  for (const compact of [false, true]) {
+    for (const name of ['status', 'help', 'resume']) {
+      const returned = call(name, {}, compact);
+      assert.deepEqual(returned.nextActions, second.nextActions, name);
+      assert.equal(returned.nextMessage, second.nextMessage, name);
+    }
+  }
+  const final = call('status');
+  assert.equal(final.implementation.ok, false);
+  assert.equal(final.run, null);
+});
+
 for (const git of [false, true])
   test('copied skill, questions, revision and session binding (git=' + git + ')', (t) => {
     const root = mkdtempSync(join(tmpdir(), 'kit 安装 '));

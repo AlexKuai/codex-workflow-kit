@@ -1,6 +1,8 @@
 import { childExecution, readDraftBody, runView } from './store.mjs';
 import { promptDecisions } from './questions.mjs';
 
+const guidanceFields = ['nextStep', 'nextCommand', 'nextActions', 'nextMessage'];
+
 function fields(record, keys) {
   return Object.fromEntries(keys.filter(key => record[key] !== undefined).map(key => [key, record[key]]));
 }
@@ -34,7 +36,7 @@ function coverageSummary(coverage) {
 function draftReceipt(draft) {
   if (!draft) return draft;
   return { ...fields(draft, ['taskId', 'phase', 'draftId', 'baseVersion', 'draftRevision', 'draftFile',
-    'ticket', 'notesRevision', 'sourceKind', 'sourceArtifact', 'evidenceVersion', 'projectChecks', 'commandSummary', 'commandLog']),
+    'ticket', 'notesRevision', 'sourceKind', 'sourceArtifact', 'evidenceVersion', 'projectChecks', 'commandSummary', 'commandLog', ...guidanceFields]),
     focus: preview(draft.focus), supplementCount: draft.supplements?.length, coverage: coverageSummary(draft.coverage),
     ...(draft.phase === 'review' && { executor: draft.ticket?.hostThreadId ? 'host' : undefined,
       skippedPlanReview: draft.skippedPlanReview, planArtifact: draft.plan?.artifact, planVersion: draft.ticket?.version,
@@ -44,7 +46,7 @@ function draftReceipt(draft) {
 
 function planReceipt(plan) {
   if (!plan) return plan;
-  return { ...fields(plan, ['taskId', 'version', 'artifact', 'artifactPath', 'reviewCarriedOver', 'reviewCarryReason', 'reviewSource', 'stageModel', 'nextStep', 'nextCommand']),
+  return { ...fields(plan, ['taskId', 'version', 'artifact', 'artifactPath', 'reviewCarriedOver', 'reviewCarryReason', 'reviewSource', 'stageModel', ...guidanceFields]),
     dispositionCount: plan.dispositions?.length ?? 0 };
 }
 
@@ -63,7 +65,7 @@ function reportReceipt(report) {
     return item;
   });
   return { ...fields(report, ['taskId', 'id', 'action', 'kind', 'token', 'status', 'outcome', 'planVersion', 'version',
-    'artifact', 'artifactPath', 'deliveryId', 'hostExecution', 'receiptStatus', 'newRunStarted', 'freshReviewRunId', 'runId', 'reviewerThreadId', 'receiptSource', 'receiptEvidence', 'childExecution', 'changesDetected', 'contractWarnings', 'commandSummary', 'commandLog', 'error', 'threadId', 'model', 'effort', 'stageModel', 'reviewScope', 'unreviewed', 'scopeQuestion', 'approvedSuggestionIds', 'nextStep', 'nextCommand']),
+    'artifact', 'artifactPath', 'deliveryId', 'hostExecution', 'receiptStatus', 'newRunStarted', 'freshReviewRunId', 'runId', 'reviewerThreadId', 'receiptSource', 'receiptEvidence', 'childExecution', 'changesDetected', 'contractWarnings', 'commandSummary', 'commandLog', 'error', 'threadId', 'model', 'effort', 'stageModel', 'reviewScope', 'unreviewed', 'scopeQuestion', 'approvedSuggestionIds', ...guidanceFields]),
     ...(report.freshReviewRunId && { focus: report.focus ?? '' }),
     changedFiles: report.changedFiles?.slice(0, 10), changedFileCount: report.changedFiles?.length,
     kitFilesChanged: report.kitFilesChanged?.slice(0, 10) ?? report.kitFilesChanged, kitFilesChangedCount: report.kitFilesChanged?.length,
@@ -92,7 +94,7 @@ function hostWriteReceipt(value) {
   const detail = { section: 'host-write', taskId: value.taskId, runId: value.runId };
   const contract = contractSummary(value.plan.contract);
   return { ...fields(value, ['taskId', 'runId', 'action', 'status', 'hostExecution', 'skipReview', 'ids', 'reviewToken',
-      'beforeHash', 'beforeFile']), focus: preview(value.focus), planVersion: value.plan.version,
+      'beforeHash', 'beforeFile', ...guidanceFields]), focus: preview(value.focus), planVersion: value.plan.version,
     planArtifact: value.plan.artifact, planArtifactHash: value.plan.artifactHash,
     contract: contract?.detail ? { ...contract, detail: { ...detail, part: 'contract' } } : contract,
     planReview: value.planReview && fields(value.planReview, ['version', 'status', 'artifact', 'token']),

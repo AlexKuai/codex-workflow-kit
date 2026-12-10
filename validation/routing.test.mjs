@@ -42,6 +42,75 @@ function fixture(t, kind = 'modify') {
 
 const skip = ({ deliveryId, choiceKey }) => ({ skipResultReview: true, deliveryId, choiceKey });
 
+function verifiedSummary(p) {
+  const state = p.state();
+  const gates = store.statusGates(p.root, p.id, state);
+  return store.taskSummary(state, p.id, { ...gates,
+    planReview: store.verifiedPlanReviewStatus(p.root, state, gates.currentHash) });
+}
+
+test('plan guidance preserves material dependencies through review and prioritizes a blocking verdict', t => {
+  const p = fixture(t);
+  const input = { request: '请提供本月统计表', howToProvide: '直接上传表格', alternative: '可粘贴每项合计' };
+  store.updateTask(p.root, p.id, state => { state.plan.awaitingInput = input; });
+  const unreviewed = verifiedSummary(p);
+  assert.equal(unreviewed.nextActions[0].kind, 'provide-input');
+  assert.equal(unreviewed.nextActions[0].command, null);
+  for (const value of Object.values(input)) assert.ok(unreviewed.nextMessage.includes(value));
+  assert.ok(unreviewed.nextActions.some(a => a.command === '$kit-review-plan'));
+  assert.match(unreviewed.nextActions.find(a => a.kind === 'implement').condition, /材料.*本次跳过/);
+  const review = report => store.saveReview(p.root, p.id, 'plan', store.beginReview(p.root, p.id, 'plan'), report);
+  review({ status: 'passed', markdown: 'Reviewed', findings: [] });
+  const passed = verifiedSummary(p);
+  assert.equal(passed.nextActions[0].kind, 'provide-input');
+  assert.match(passed.nextActions.find(a => a.kind === 'implement').condition, /材料已补齐/);
+  review({ status: 'changes-requested', markdown: 'Revise', findings: [
+    { id: 'R1', kind: 'defect', blocking: true, description: 'Missing step', evidence: 'Plan' }] });
+  const blocked = verifiedSummary(p);
+  assert.equal(blocked.nextActions[0].command, '$kit-revise-plan');
+  assert.ok(!blocked.nextActions.some(a => a.kind === 'implement'));
+});
+
+test('result actions require matching review evidence and keep completion ahead of approved suggestions', t => {
+  const p = fixture(t);
+  p.deliver({ edit: () => p.write('app.txt', 'Hello') });
+  p.review({ status: 'incomplete', coverage: [] });
+  const incomplete = verifiedSummary(p);
+  assert.equal(incomplete.nextActions[0].command, '$kit-review-result');
+  assert.ok(!incomplete.nextActions.some(a => a.kind === 'fix'));
+  p.review({ status: 'incomplete', coverage: [], findings: [
+    { id: 'R1', kind: 'defect', blocking: true, description: 'Fix greeting', evidence: 'app.txt' }] });
+  assert.deepEqual(verifiedSummary(p).nextActions.map(a => a.command), ['$kit-review-result', '$kit-fix R1']);
+  p.deliver({ action: 'fix', edit: () => p.write('app.txt', 'Revised greeting') });
+  p.review({ checks: [{ description: '复核 R1', status: 'passed', evidence: 'Read revised app.txt' }], findings: [
+    { id: 'S1', kind: 'suggestion', blocking: false, description: 'Polish greeting', evidence: 'app.txt',
+      approval: { inScope: true, userRequest: 'Polish it', deliverableId: 'D1', scopeEvidence: 'app.txt' } }] });
+  const passed = verifiedSummary(p);
+  assert.equal(passed.nextActions[0].kind, 'finish');
+  assert.equal(passed.nextActions[0].command, null);
+  assert.ok(passed.nextActions.some(a => a.command === '$kit-fix S1'));
+  p.write('app.txt', 'changed');
+  assert.ok(!verifiedSummary(p).nextActions.some(a => ['finish', 'fix'].includes(a.kind)));
+});
+
+test('unanswered decisions, approvals and interrupted writes expose only the matching recovery actions', t => {
+  const p = fixture(t);
+  store.updateTask(p.root, p.id, s => {
+    s.run = { action: 'implement', status: 'interrupted' };
+    s.questions.push({ id: 'Q1', prompt: 'Continue?', answer: null });
+  });
+  let actions = verifiedSummary(p).nextActions;
+  assert.deepEqual(actions.map(a => a.command), [null, '$kit-resume']);
+  assert.equal(actions[0].kind, 'answer');
+  store.updateTask(p.root, p.id, s => { s.questions[0].answer = 'Yes'; });
+  actions = verifiedSummary(p).nextActions;
+  assert.deepEqual(actions.map(a => a.command), ['$kit-resume']);
+  assert.match(actions[0].outcome, /原运行.*文件改动/);
+  store.updateTask(p.root, p.id, s => Object.assign(s.run, { status: 'waiting', threadId: 'child-id', hostThreadId: 'host-id',
+    pendingApprovals: [{ status: 'pending', kind: 'command' }] }));
+  assert.equal(verifiedSummary(p).nextActions[0].command, 'codex resume --remote unix:// child-id');
+});
+
 test('only a blocked or partial writing plan with verified zero changes can use the execution report', t => {
   for (const kind of ['modify', 'investigate-and-modify', 'investigate']) {
     for (const [outcome, changed] of [['blocked', false], ['partial', true], ['completed', false]]) {
@@ -50,7 +119,7 @@ test('only a blocked or partial writing plan with verified zero changes can use 
       const advice = p.advice();
       const eligible = kind !== 'investigate' && outcome === 'blocked';
       assert.equal(!!advice.noChanges, eligible);
-      const summary = store.taskSummaries(p.root)[0];
+      const summary = store.taskSummaries(p.root, p.id)[0];
       if (eligible) {
         assert.equal(summary.nextCommand, '$kit-revise-plan');
         const draft = store.beginRevision(p.root, p.id);
@@ -136,7 +205,7 @@ test('incomplete, changed artifacts and failed scans retain distinct planning ro
   const finding = { id: 'R1', kind: 'defect', blocking: true, description: 'Wrong greeting', evidence: 'app.txt:1' };
   const report = p.review({ status: 'incomplete', coverage: [], findings: [finding] });
   assert.equal(p.advice().status, 'incomplete');
-  const summary = store.taskSummaries(p.root)[0];
+  const summary = store.taskSummaries(p.root, p.id)[0];
   assert.equal(summary.nextCommand, '$kit-review-result');
   assert.match(summary.nextStep, /1 个文件待补读.*\$kit-fix R1/u);
   assert.equal(p.advice(() => { throw Error('scan failed'); }).status, 'unknown');
@@ -159,7 +228,7 @@ test('read files awaiting classification or engineering checks resume review eve
   for (const [fileRole, hint] of [['unknown', '1 个已读文件待确认用途'], ['code', '13 项工程维度待补评']]) {
     p.review({ status: 'changes-requested', findings,
       coverage: [{ path: 'app.txt', status: 'reviewed', evidence: 'Read the change', fileRole }] });
-    const summary = store.taskSummaries(p.root)[0];
+    const summary = store.taskSummaries(p.root, p.id)[0];
     assert.equal(summary.nextCommand, '$kit-review-result');
     assert.ok(summary.nextStep.includes(hint));
     assert.doesNotMatch(summary.nextStep, /待补读/u);
@@ -182,7 +251,7 @@ test('a planning choice keeps the original command through review recovery and r
     findings: [{ id: 'R1', kind: 'defect', blocking: true, description: 'Wrong greeting', evidence: 'app.txt' }] };
   store.saveReview(p.root, p.id, 'result', ticket, report);
   const before = p.state();
-  const hint = store.taskSummaries(p.root)[0];
+  const hint = store.taskSummaries(p.root, p.id)[0];
   assert.equal(hint.nextCommand, '$kit-fix');
   assert.match(hint.nextStep, /先修旧成果.*重发.*旧成果不能再单独修复/u);
   assert.ok(hint.nextStep.endsWith(command));
@@ -196,7 +265,7 @@ test('an environment finding routes back to result review after the environment 
   p.deliver({ edit: () => p.write('app.txt', 'Hello') });
   p.review({ status: 'changes-requested', findings: [{ id: 'R1', kind: 'environment', blocking: true,
     description: 'Service not ready', evidence: 'Health check failed' }] });
-  const task = store.taskSummaries(p.root)[0];
+  const task = store.taskSummaries(p.root, p.id)[0];
   assert.equal(task.nextCommand, '$kit-review-result');
   assert.match(task.nextStep, /恢复环境/);
 });
