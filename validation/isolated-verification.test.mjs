@@ -66,6 +66,64 @@ function declare(root, id, requests) {
   updateTask(root, id, state => Object.assign(state.delivery, { executor: 'host', verificationRequests: requests }));
 }
 
+function archivedWriter({ root, id, host, input }, requests) {
+  const child = fixtureHost(host.env.CODEX_HOME, root, new Date(Date.now() - 2000));
+  const turnId = child.context.turn_id;
+  const at = Date.now();
+  child.write({ tail: [...input.commands.map((argv, i) => ({ type: 'event_msg', payload: {
+    type: 'item_completed', thread_id: child.id, turn_id: turnId, started_at_ms: at, completed_at_ms: at,
+    item: { type: 'CommandExecution', id: 'item-' + i, command: argv, cwd: root, status: 'completed', exit_code: 0 },
+  } })), { type: 'event_msg', payload: { type: 'task_complete', turn_id: turnId } }] });
+  updateTask(root, id, state => {
+    const writer = { id: state.delivery.id, action: 'implement', planVersion: state.plan.version, threadId: child.id, turnId };
+    Object.assign(state.delivery, writer, { verificationRequests: requests });
+    state.runs = [{ ...writer, hostThreadId: host.id, model: 'm', actualModel: 'm', effort: 'high', actualEffort: 'high',
+      receiptSource: 'child-history', delivery: state.delivery }];
+  });
+  return child;
+}
+
+test('archived requests share one writer journal read and independently execute in fresh copies', async t => {
+  const f = fixture(t);
+  const { root, id, input, sandbox, hash } = f;
+  const request = { name: input.name, commands, expectedOutput: input.expectedOutput };
+  const wrongAssertion = { ...request, name: 'unexpected stock', expectedOutput: [null, '11'] };
+  const child = archivedWriter(f, [request, wrongAssertion]);
+  let launches = 0;
+  await verifyDeliveryRequests(root, id, readTask(root, id), { sandbox: (...args) => {
+    if (++launches === 1) fs.unlinkSync(child.file);
+    return sandbox(...args);
+  } });
+  const receipts = verificationReceipts(readTask(root, id), hash);
+  assert.equal(launches, 2);
+  assert.deepEqual(receipts.map(r => [r.authorization, r.status, r.steps[1].stdout.trim(), r.steps[1].expectedMatched]),
+    [['delivery-journal', 'passed', '10', true], ['delivery-journal', 'failed', '10', false]]);
+  assert.equal(fs.existsSync(path.join(root, 'stock.json')), false);
+  await verifyDeliveryRequests(root, id, readTask(root, id), { sandbox: () => assert.fail('fresh receipt already exists') });
+  assert.deepEqual(verificationReceipts(readTask(root, id), hash), receipts);
+});
+
+test('explicit verify-check can recover only registered assertions from the original independent write turn', async t => {
+  const f = fixture(t);
+  const { root, id, input, sandbox, hash } = f;
+  const request = { name: input.name, commands, expectedOutput: input.expectedOutput };
+  const child = archivedWriter(f, [request]);
+  updateTask(root, id, state => { state.delivery.verifiedRequestCommands = []; });
+  for (const change of [{ name: 'a different request' }, { commands: [commands[0]], expectedOutput: [] }, { expectedOutput: [] }]) {
+    await assert.rejects(verifyCheck(root, id, { ...input, ...change }, { sandbox }), /authorization/);
+  }
+  updateTask(root, id, state => { state.runs[0].turnId = 'replacement-turn'; });
+  await verifyDeliveryRequests(root, id, readTask(root, id), { sandbox: () => assert.fail('wrong turn') });
+  const [unverified] = verificationReceipts(readTask(root, id), hash);
+  assert.equal(unverified.authorization, null);
+  assert.equal(unverified.source, 'verification-request');
+  assert.match(unverified.reason, /尚未执行/);
+  updateTask(root, id, state => { state.runs[0].turnId = child.context.turn_id; });
+  const result = await verifyCheck(root, id, input, { sandbox });
+  assert.equal(result.status, 'passed');
+  assert.equal(result.authorization, 'delivery-journal');
+});
+
 test('only attributable native child commands authorize automatic replay in a verification copy', async t => {
   const { root, id, hash, input, sandbox } = fixture(t);
   const spec = { name: input.name, commands: input.commands, expectedOutput: input.expectedOutput };
@@ -126,6 +184,53 @@ test('an unobserved step cannot borrow a named check or self-authorize from the 
   assert.equal(failed.status, 'failed'); assert.equal(failed.exitCode, 7);
   await verifyDeliveryRequests(root, id, readTask(root, id), { sandbox: () => assert.fail('unneeded rerun') });
   assert.deepEqual(verificationReceipts(readTask(root, id), hash, checks), [failed]);
+});
+
+test('a preflight skipped for invalid configuration does not diagnose missing command authorization', async t => {
+  const { root, id, input } = fixture(t, true);
+  fs.writeFileSync(path.join(root, '.codex', 'kit.json'), JSON.stringify({ checks: 42 }));
+  const hash = snapshot(root).hash;
+  const request = { name: input.name, commands, expectedOutput: input.expectedOutput };
+  updateTask(root, id, state => Object.assign(state.delivery, { afterHash: hash, verificationRequests: [request] }));
+  await verifyDeliveryRequests(root, id, readTask(root, id), { sandbox: () => assert.fail('invalid configuration') });
+  const [pending] = verificationReceipts(readTask(root, id), hash, [], root);
+  assert.equal(pending.source, 'verification-request');
+  assert.equal(pending.status, 'blocked');
+  assert.ok(!Object.hasOwn(pending, 'authorization'));
+  assert.match(pending.reason, /尚无当前交付的副本执行回执/);
+});
+
+test('a stale user-authorized receipt exposes the authorization needed to run it in a new turn', async t => {
+  const { root, id, host, hash, sandbox } = fixture(t);
+  const command = ['node', '-e', 'console.log(7)'];
+  const spec = { name: 'print seven', commands: [command], expectedOutput: ['7'] };
+  declare(root, id, [spec]);
+  const authorizationLine = 'kit-verify ' + JSON.stringify({ name: spec.name, command });
+  const event = payload => fs.appendFileSync(host.file, JSON.stringify({ type: 'event_msg', payload }) + '\n');
+  event({ type: 'user_message', message: authorizationLine });
+  await verifyDeliveryRequests(root, id, readTask(root, id), { sandbox });
+  const [passed] = verificationReceipts(readTask(root, id), hash);
+  assert.equal(passed.authorization, 'current-user');
+  assert.equal(passed.status, 'passed');
+  event({ type: 'task_started', turn_id: 'next-turn' });
+  const previous = process.env.KIT_TEST_COPY_RUNTIME;
+  process.env.KIT_TEST_COPY_RUNTIME = 'different runtime';
+  try {
+    await verifyDeliveryRequests(root, id, readTask(root, id), { sandbox: () => assert.fail('missing authorization') });
+    const outcomes = verificationReceipts(readTask(root, id), hash);
+    assert.equal(outcomes.length, 1);
+    const [outcome] = resultReviewReport(textReview(), { verificationOutcomes: outcomes }).verificationOutcomes;
+    assert.equal(outcome.status, 'blocked');
+    assert.equal(outcome.authorizationLine, authorizationLine);
+    event({ type: 'user_message', message: outcome.authorizationLine });
+    await verifyDeliveryRequests(root, id, readTask(root, id), { sandbox });
+    const [retried] = verificationReceipts(readTask(root, id), hash);
+    assert.equal(retried.status, 'passed');
+    assert.notEqual(retried.receiptHash, passed.receiptHash);
+  } finally {
+    if (previous === undefined) delete process.env.KIT_TEST_COPY_RUNTIME;
+    else process.env.KIT_TEST_COPY_RUNTIME = previous;
+  }
 });
 
 test('the automatic verifier keeps the original environment blocker and an explicit retry replaces it', async t => {
@@ -198,6 +303,9 @@ for (const action of ['review-result', 'resume']) {
     assert.equal(saved.status, 'incomplete');
     assert.deepEqual(opened.verificationOutcomes, [receipt]);
     assert.equal(saved.verificationOutcomes[0].receiptHash, receipt.receiptHash);
+    const [previous] = cli('status').lastVerificationOutcomes;
+    assert.equal(previous.reason, receipt.reason);
+    assert.equal(previous.authorizationLine, undefined);
   });
 }
 
@@ -264,7 +372,11 @@ test('a new command needs an exact user authorization; a nonzero exit stops the 
   const line = 'kit-verify ' + JSON.stringify({ name: fresh.name, commands: fresh.commands });
   fs.appendFileSync(host.file, JSON.stringify({ type: 'event_msg', payload: { type: 'agent_message', message: line } }) + '\n');
   await assert.rejects(verifyCheck(root, id, fresh, { sandbox }), /authorization/);
-  fs.appendFileSync(host.file, JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: line } }) + '\n');
+  fs.appendFileSync(host.file, JSON.stringify({ type: 'event_msg', payload: { type: 'user_message',
+    message: '请看 ' + line + '\n' + line + ' 同时检查输出' } }) + '\n');
+  await assert.rejects(verifyCheck(root, id, fresh, { sandbox }), /authorization/);
+  fs.appendFileSync(host.file, JSON.stringify({ type: 'event_msg', payload: { type: 'user_message',
+    message: '请继续成果评审。\r\n' + line + '\r\n请保留首个失败步骤。' } }) + '\n');
   const result = await verifyCheck(root, id, fresh, { sandbox });
   assert.equal(result.authorization, 'current-user'); assert.equal(result.status, 'failed');
   assert.equal(result.exitCode, 7); assert.equal(result.steps.length, 1);

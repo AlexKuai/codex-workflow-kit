@@ -665,7 +665,7 @@ function repairActions(verified, numbered) {
   return actions;
 }
 
-function pendingCoverage(review) {
+function pendingCoverage(review, delivery) {
   const files = review.coverage?.files ?? [];
   const unread = files.filter(file => file.status !== 'reviewed').length;
   const unclassified = files.filter(file => file.status === 'reviewed' && file.fileRole === 'unknown').length;
@@ -674,6 +674,11 @@ function pendingCoverage(review) {
   if (unread) pending.push(unread + ' 个文件待补读');
   if (unclassified) pending.push(unclassified + ' 个已读文件待确认用途');
   if (blocked) pending.push(blocked + ' 项工程维度待补评');
+  const missing = review.verificationOutcomes?.filter(check => check.status === 'blocked') ?? [];
+  if (missing.length) {
+    pending.push('副本检查待取证：' + missing.map(check => '「' + check.name + '」').join('、'));
+    if (delivery.outcome === 'completed') return '本次交付已完成，成果评审尚有' + pending.join('，');
+  }
   if (pending.length) return '继续成果评审，还有 ' + pending.join('，');
   return review.findings?.some(f => f.kind === 'environment') ? '恢复环境后继续成果评审' : '继续核对尚未完成的成果评审';
 }
@@ -696,7 +701,7 @@ function deliveryGuidance(state, verified) {
     return [reviewResult(label), planAgain('要换方案，并明确选择跳过本次成果评审')];
   }
   const repairs = repairActions(verified, advice?.status === 'incomplete');
-  if (advice?.status === 'incomplete') return [reviewResult(pendingCoverage(review)), ...repairs];
+  if (advice?.status === 'incomplete') return [reviewResult(pendingCoverage(review, delivery)), ...repairs];
   if (advice?.status === 'current' && review.status === 'passed') {
     return [action('finish', null, '结束本轮任务', '本轮交付已通过成果评审，可在此结束'), ...repairs,
       action('review-result', '$kit-review-result <具体内容>', '复核自测问题或范围内微调',
@@ -1772,6 +1777,7 @@ function reviewMutation(root, id, kind, ticket, report, { hostReceipt, recovered
       review.markdown += '\n\n## 未审范围\n' + report.unreviewed.map(area => '- ' + area).join('\n');
     }
     if (kind === 'result') {
+      review.deliveryOutcome = state.delivery.outcome;
       review.approvedSuggestionIds = [];
       for (const item of review.findings) {
         if (item.approval !== undefined && !(item.kind === 'suggestion' && item.approval?.inScope === true &&

@@ -46,7 +46,7 @@ export async function openHostReview(root, id, options = {}) {
     supplements: state.supplements, decisions: promptDecisions(state), plan: state.plan, delivery: state.delivery,
     previousFindings: state.resultReview?.findings ?? [], notes: state.reviewNotes?.[draft.ticket.token],
     skippedPlanReview: skippedPlanReview(state), projectChecks,
-    verificationOutcomes: verificationReceipts(state, draft.ticket.hash, projectChecks.checks) };
+    verificationOutcomes: verificationReceipts(state, draft.ticket.hash, projectChecks.checks, root) };
 }
 
 export function submitHostReview(root, id, input) {
@@ -56,14 +56,14 @@ export function submitHostReview(root, id, input) {
     if (!isDeepStrictEqual(state.draft?.ticket, ticket)) throw Error('成果评审票据已变化。');
     const projectChecks = projectChecksView(root).checks ?? [];
     const observations = readHostObservations(root, state.draft.commandWindow, projectChecks) ?? [];
-    const outcomes = verificationReceipts(state, ticket.hash, projectChecks);
+    const outcomes = verificationReceipts(state, ticket.hash, projectChecks, root);
     // Only the public report schema is supplied by the reviewer. Attribution,
     // native observations and isolated execution receipts come from the task.
     const report = Object.fromEntries(Object.keys(resultReviewSchema.properties)
       .filter(key => Object.hasOwn(fields, key)).map(key => [key, fields[key]]));
     const checked = resultReviewReport(report, { ...ticket, hostReview: true, reviewMaterials: true,
       skippedPlanReview: skippedPlanReview(state),
-      verificationOutcomes: outcomes.map(({ name, receiptHash, status, exitCode }) => ({ name, receiptHash, status, exitCode })), projectChecks },
+      verificationOutcomes: outcomes, projectChecks },
     observations.map(item => item.type === 'command' ? { ...item, cwd: root } : item), root, state);
     for (const check of checked.reviewerCommandChecks ?? []) {
       const copy = outcomes.find(item => item.source === 'isolated-verifier' && item.name === check.name &&

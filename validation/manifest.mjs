@@ -8,6 +8,7 @@ const skills = fileURLToPath(new URL('../.agents/skills/', import.meta.url));
 const readme = fileURLToPath(new URL('../README.md', import.meta.url));
 const writing = process.argv.includes('--write');
 const files = {};
+const identityFile = 'kit/scripts/distribution-id.mjs';
 const packageText = (file) => readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
 
 function generated(file, content) {
@@ -28,7 +29,7 @@ function walk(relative) {
     a.name.localeCompare(b.name, 'en'),
   )) {
     const name = relative + '/' + entry.name;
-    if (name === 'kit/manifest.json') continue;
+    if (name === 'kit/manifest.json' || name === identityFile) continue;
     if (entry.isDirectory()) walk(name);
     else if (entry.isFile()) hashFile(name);
     else throw Error('Unexpected package entry: ' + name);
@@ -100,5 +101,9 @@ const original = packageText(readme);
 const region = /<!-- kit-commands -->[\s\S]*?<!-- end-kit-commands -->/;
 if (!region.test(original)) throw Error('README missing Kit command table markers');
 generated(readme, original.replace(region, '<!-- kit-commands -->\n' + table + '\n<!-- end-kit-commands -->'));
+// Pin the distributed file table in the verifier, excluding its generated identity.
+const identity = createHash('sha256').update(JSON.stringify(files)).digest('hex');
+generated(join(skills, identityFile), "export const distributionId = '" + identity + "';\n");
+hashFile(identityFile);
 generated(join(skills, 'kit', 'manifest.json'), JSON.stringify({ version: '3.0.0', files }, null, 2) + '\n');
 console.log(commands.length + ' skill entries, ' + Object.keys(files).length + ' package files verified');

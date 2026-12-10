@@ -303,6 +303,10 @@ async function main(action, args, views) {
       planReview,
       planReviewReceipt: await planReviewReceipt(state),
       resultReview,
+      ...(['current', 'incomplete'].includes(advice.status) && previous?.verificationOutcomes?.length && {
+        lastVerificationOutcomes: previous.verificationOutcomes.map(({ name, status, exitCode, reason, receiptHash }) =>
+          ({ name, status, exitCode, reason, receiptHash })),
+      }),
       lastFileReview: lastCoverage ? {
         deliveryId: state.resultReview.deliveryId,
         total: lastCoverage.files.length,

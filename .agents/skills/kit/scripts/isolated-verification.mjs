@@ -3,12 +3,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { deliveryRanCommands, userAuthorizedVerification } from './host-commands.mjs';
+import { childJournalCommands, deliveryRanCommands, userAuthorizedVerification } from './host-commands.mjs';
 import { projectChecks, projectChecksView } from './named-checks.mjs';
 import { verificationSpec } from './delivery-report.mjs';
 import { snapshot } from './snapshot.mjs';
 import { reportHash, Unchanged, updateBoundTask, verifiedChild } from './store.mjs';
 import { withVerificationSandbox } from './transport.mjs';
+import { verificationBaselineMatches } from './verification-baseline.mjs';
 
 const maxBytes = 64 * 1024 * 1024;
 const outputLimit = 4096;
@@ -24,12 +25,22 @@ function currentDelivery(state, id) {
   return delivery;
 }
 
-function authorization(root, state, spec, checks, host) {
-  const run = state.runs?.findLast(item => item.id === state.delivery.id);
+function authorization(root, state, spec, checks, host, journalCache) {
+  const delivery = state.delivery;
+  const run = state.runs?.findLast(item => item.id === delivery.id);
   const matches = check => check.name === spec.name && spec.commands.length === 1 && isDeepStrictEqual(check.command, spec.commands[0]);
   if (checks.some(matches) && run?.projectChecks?.some(matches)) return 'configured';
-  if (verifiedChild(run) && ['child-response', 'child-history', 'saved-response'].includes(run.receiptSource) &&
-      state.delivery.verifiedRequestCommands?.some(commands => isDeepStrictEqual(commands, spec.commands))) return 'delivery-journal';
+  if (verifiedChild(run) && ['child-response', 'child-history', 'saved-response'].includes(run.receiptSource)) {
+    const matchesArgv = commands => isDeepStrictEqual(commands, spec.commands);
+    if (delivery.verifiedRequestCommands?.some(matchesArgv)) return 'delivery-journal';
+    const requests = delivery.verificationRequests ?? [];
+    if (run.executor !== 'host' && ['implement', 'fix'].includes(run.action) && run.action === delivery.action &&
+        run.planVersion === delivery.planVersion && run.threadId === delivery.threadId && run.turnId && run.turnId === delivery.turnId &&
+        requests.some(request => sameRequest(request, spec))) {
+      if (!journalCache.has(run.id)) journalCache.set(run.id, childJournalCommands(root, run, requests));
+      if (journalCache.get(run.id).some(matchesArgv)) return 'delivery-journal';
+    }
+  }
   if (deliveryRanCommands(root, run, spec.commands)) return 'delivery-journal';
   if (userAuthorizedVerification(root, host, spec)) return 'current-user';
   return null;
@@ -83,22 +94,35 @@ function sameRequest(item, spec) {
   return item.name === spec.name && isDeepStrictEqual(item.commands, spec.commands) && isDeepStrictEqual(item.expectedOutput, spec.expectedOutput);
 }
 
-export function verificationReceipts(state, workspaceHash, checks = []) {
+export function verificationReceipts(state, workspaceHash, checks = [], root) {
+  if (!state.delivery?.verificationRequests?.length && !state.verifications?.length) return [];
+  const comparable = state.delivery && (workspaceHash === state.delivery.afterHash ||
+    (root && verificationBaselineMatches(root, state, workspaceHash)));
+  return collectReceipts(state, workspaceHash, checks, comparable);
+}
+
+function collectReceipts(state, workspaceHash, checks, comparable) {
   const requests = state.delivery && state.delivery.planVersion === state.plan?.version ?
     state.delivery.verificationRequests ?? [] : [];
   const pending = new Set(requests);
+  const missingHashes = new Set((state.missingVerificationAuthorizations ?? [])
+    .filter(item => comparable && item.deliveryId === state.delivery.id && item.workspaceHash === workspaceHash)
+    .map(item => item.requestHash));
+  const missing = new Set(missingHashes.size ? requests.filter(spec => missingHashes.has(reportHash(spec))) : []);
   const results = (state.verifications ?? []).flatMap(item => {
     if (!item || item.source !== 'isolated-verifier' || item.taskId !== state.id ||
         item.deliveryId !== state.delivery?.id || item.planVersion !== state.plan?.version ||
-        item.workspaceHash !== workspaceHash || workspaceHash !== state.delivery?.afterHash) return [];
+        item.workspaceHash !== workspaceHash || !comparable) return [];
     if (item.authorization === 'configured' && !checks.some(c => c.name === item.name && isDeepStrictEqual(c.command, item.command))) return [];
-    for (const spec of pending) if (sameRequest(item, spec)) pending.delete(spec);
     const { receiptHash, ...receipt } = item;
     let reason;
     try {
       if (reportHash(receipt) !== receiptHash || !['passed', 'failed', 'blocked'].includes(item.status)) reason = 'Verification receipt integrity check failed.';
       else if (item.runtimeHash !== runtimeHash(item.commands)) reason = 'Verification environment has changed.';
     } catch { reason = 'Verification environment could not be checked.'; }
+    const request = requests.find(spec => sameRequest(item, spec));
+    if (reason && missing.has(request)) return []; // The latest preflight diagnosed why it could not rerun this request.
+    pending.delete(request);
     if (!reason) return [item];
     // A previously required check still needs a fresh result. Do not expose
     // stale stdout or silently remove the obligation from the final review.
@@ -106,10 +130,12 @@ export function verificationReceipts(state, workspaceHash, checks = []) {
       name: item.name, previousReceiptHash: receiptHash, reason, status: 'blocked', exitCode: null })];
   });
   for (const spec of pending) {
-    const reason = workspaceHash === state.delivery.afterHash ? '缺少有效副本回执。请核对命名配置、交付命令记录或当前用户的精确授权，再用 verify-check 复跑。' :
-      '工作区已变化，无法将该请求的副本结果绑定到当前交付。';
+    let reason = '尚无当前交付的副本执行回执。请在成果评审中核对并复跑该请求。';
+    if (!comparable) reason = '工作区已变化，无法将该请求的副本结果绑定到当前交付。';
+    else if (missing.has(spec)) reason = '上次核对未找到该命令的授权，尚未执行本次副本验证。请核对命名配置、原写入轮次的原生命令记录或当前用户的精确授权。';
     results.push(seal({ source: 'verification-request', taskId: state.id, deliveryId: state.delivery.id,
-      planVersion: state.plan.version, workspaceHash, ...spec, status: 'blocked', exitCode: null, reason }));
+      planVersion: state.plan.version, workspaceHash, ...spec, ...(missing.has(spec) && { authorization: null }),
+      status: 'blocked', exitCode: null, reason }));
   }
   return results;
 }
@@ -137,26 +163,29 @@ function writableSourceSample(root, entries) {
   throw Error('No writable ordinary source file for the read-only sandbox probe.');
 }
 
-export async function verifyCheck(root, id, input, { sandbox = withVerificationSandbox, signal, automatic = false } = {}) {
+export function verifyCheck(root, id, input, options = {}) {
+  return runVerification(root, id, input, options, new Map());
+}
+
+async function runVerification(root, id, input, { sandbox = withVerificationSandbox, signal, automatic = false }, journalCache) {
   const state = updateBoundTask(root, id, s => new Unchanged(s)), spec = verificationSpec(input);
   if (input.timeoutMs != null && (!Number.isSafeInteger(input.timeoutMs) || input.timeoutMs < 1 || input.timeoutMs > 2_147_483_647)) throw Error('Invalid verification timeoutMs.');
   const delivery = currentDelivery(state, input.deliveryId);
   const baseline = snapshot(root);
-  if (baseline.hash !== delivery.afterHash) {
+  if (!verificationBaselineMatches(root, state, baseline.hash, baseline)) {
     if (automatic) return;
     throw Error('Delivery workspace has changed before verification.');
   }
   const checks = projectChecks(root);
-  const granted = authorization(root, state, spec, checks, process.env.CODEX_THREAD_ID);
+  const prior = input.force === true ? null : collectReceipts(state, baseline.hash, checks, true).find(item =>
+    item.source === 'isolated-verifier' && sameRequest(item, spec));
+  if (automatic && prior) return { ...prior, reused: true };
+  const granted = authorization(root, state, spec, checks, process.env.CODEX_THREAD_ID, journalCache);
   if (!granted) {
-    if (automatic) return; // Expose the still-pending obligation without resolving or launching an untrusted executable.
+    if (automatic) return { authorization: null, workspaceHash: baseline.hash };
     throw Error('No matching verification authorization for this command. Check the delivery journal, named checks or explicit user request.');
   }
-  if (input.force !== true) {
-    const prior = verificationReceipts(state, baseline.hash, checks).find(item => item.source === 'isolated-verifier' &&
-      sameRequest(item, spec) && (item.status === 'passed' || automatic));
-    if (prior) return { ...prior, reused: true };
-  }
+  if (prior?.status === 'passed') return { ...prior, reused: true };
   const receipt = { source: 'isolated-verifier', taskId: id, deliveryId: delivery.id, planVersion: state.plan.version,
     workspaceHash: baseline.hash, ...spec, ...(spec.commands.length === 1 && { command: spec.commands[0] }),
     authorization: granted, runtimeHash: runtimeHash(spec.commands), startedAt: new Date().toISOString(), steps: [], exitCode: null, status: 'blocked' };
@@ -236,8 +265,19 @@ export async function verifyDeliveryRequests(root, id, state, options = {}) {
   if (state.run || (state.draft && state.draft.phase !== 'review') || state.questions.some(q => !q.closed && q.answer == null) ||
       !delivery || delivery.cancelled || delivery.planVersion !== state.plan?.version ||
       !delivery.verificationRequests?.length || projectChecksView(root).error) return;
+  const journalCache = new Map();
+  const missing = [];
   for (const request of delivery.verificationRequests) {
     options.signal?.throwIfAborted();
-    await verifyCheck(root, id, { ...verificationSpec(request), deliveryId: delivery.id }, { ...options, automatic: true });
+    const spec = verificationSpec(request);
+    const result = await runVerification(root, id, { ...spec, deliveryId: delivery.id }, { ...options, automatic: true }, journalCache);
+    if (result?.authorization === null) missing.push({ deliveryId: delivery.id, workspaceHash: result.workspaceHash, requestHash: reportHash(spec) });
   }
+  // Report an authorization gap only if this preflight actually checked it.
+  // A missing receipt alone can also mean preflight has not run yet.
+  if (missing.length || state.missingVerificationAuthorizations?.length) updateBoundTask(root, id, current => {
+    currentDelivery(current, delivery.id);
+    if (isDeepStrictEqual(current.missingVerificationAuthorizations ?? [], missing)) return new Unchanged();
+    current.missingVerificationAuthorizations = missing;
+  });
 }
