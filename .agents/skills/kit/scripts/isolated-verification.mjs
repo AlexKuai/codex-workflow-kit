@@ -137,7 +137,14 @@ export async function verifyCheck(root, id, input, { sandbox = withVerificationS
   const delivery = currentDelivery(state, input.deliveryId);
   const baseline = snapshot(root);
   if (baseline.hash !== delivery.afterHash) throw Error('Delivery workspace has changed before verification.');
-  const granted = authorization(root, state, spec, projectChecks(root), process.env.CODEX_THREAD_ID);
+  const checks = projectChecks(root);
+  const granted = authorization(root, state, spec, checks, process.env.CODEX_THREAD_ID);
+  if (input.force !== true) {
+    const prior = verificationReceipts(state, baseline.hash, checks).find(item => item.status === 'passed' &&
+      item.name === spec.name && isDeepStrictEqual(item.commands, spec.commands) &&
+      isDeepStrictEqual(item.expectedOutput, spec.expectedOutput));
+    if (prior) return { ...prior, reused: true };
+  }
   const receipt = { source: 'isolated-verifier', taskId: id, deliveryId: delivery.id, planVersion: state.plan.version,
     workspaceHash: baseline.hash, ...spec, ...(spec.commands.length === 1 && { command: spec.commands[0] }),
     authorization: granted, runtimeHash: runtimeHash(spec.commands), startedAt: new Date().toISOString(), steps: [], exitCode: null, status: 'blocked' };

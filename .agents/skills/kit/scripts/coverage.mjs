@@ -33,6 +33,12 @@ function evidenceFor(file, row) {
   const { fileRole = 'unknown' } = row;
   if (!fileRoles.includes(fileRole)) throw Error('Invalid coverage fileRole: ' + fileRole);
   const result = { status: row.status, evidence: row.evidence, fileRole };
+  if (row.relatedPaths != null) {
+    if (!Array.isArray(row.relatedPaths) || row.relatedPaths.some(path =>
+      !nonempty(path) || path.includes('\0') || path.split('/').some(p => !p || p === '.' || p === '..') ||
+      (process.platform === 'win32' && /[\\:]/u.test(path)))) throw Error('Invalid coverage relatedPaths');
+    result.relatedPaths = [...new Set(row.relatedPaths)].sort();
+  }
   if (row.inspection !== undefined) result.inspection = checkedInspection(row.inspection);
   if (row.status !== 'reviewed' || (!file.requiresInspection && !result.inspection)) return result;
   const { content, rendering } = result.inspection ?? {};
@@ -140,13 +146,68 @@ export function observedPaths(before, after) {
   return [...files.keys()].sort();
 }
 
-function coverageResult(files, issues, rules, ruleChanges) {
+function coverageResult(files, issues, rules, ruleChanges, recheck) {
   const complete = !issues.length && files.every(file =>
     file.status === 'reviewed' && (file.fileRole === 'code' || file.fileRole === 'non-code'));
-  return { files, issues, rules, ruleChanges, complete };
+  return { files, issues, rules, ruleChanges, complete, ...(recheck && { recheck }) };
 }
 
-export function expectedCoverage(state, workspace, readArtifact, reuseEvidence) {
+// Follow recorded callers, tests and other dependencies in both directions.
+function fixScope(state, prior, files, workspace, baseline) {
+  const full = reason => ({ mode: 'full', reason });
+  if (!baseline) return full('前次评审的计划、环境、范围或原始证据无法核对。');
+  if (baseline.hash !== state.delivery.beforeHash || state.delivery.afterHash !== workspace.hash) {
+    return full('修复前后存在本次交付之外的变化。');
+  }
+  const entries = new Map(baseline.entries.map(entry => [entry.path, entry.type]));
+  const graph = new Map();
+  function neighbors(path) {
+    if (!graph.has(path)) graph.set(path, new Set());
+    return graph.get(path);
+  }
+  for (const row of prior.values()) {
+    if (row.status !== 'reviewed') continue;
+    if (!Array.isArray(row.relatedPaths) || !['code', 'non-code'].includes(row.fileRole)) {
+      return full('前次已读文件缺少可核对的关联范围。');
+    }
+    const related = neighbors(row.path);
+    if (entries.get(row.path) === 'symlink') return full('链接目标需要重新核实：' + row.path);
+    for (const path of row.relatedPaths) {
+      if (entries.get(path) !== 'file' && !(prior.has(path) && !entries.has(path))) {
+        return full('关联路径缺少可核对的文件快照：' + path);
+      }
+      related.add(path);
+      neighbors(path).add(row.path);
+    }
+  }
+  const affected = new Set(observedPaths(baseline, workspace));
+  for (const file of files.values()) {
+    if (prior.has(file.path) && prior.get(file.path).fingerprint !== file.fingerprint) affected.add(file.path);
+  }
+  for (const finding of state.resultReview.findings) {
+    if (finding.kind === 'suggestion' && !finding.approval && !finding.blocking) continue;
+    if (finding.kind === 'environment' || !Array.isArray(finding.paths) || !finding.paths.length) {
+      return full('前次发现的影响范围需要重新核实。');
+    }
+    for (const path of finding.paths) affected.add(path);
+  }
+  for (const path of affected) {
+    if (!graph.has(path)) return full('前次评审未确定关联范围：' + path);
+  }
+  for (const file of files.values()) {
+    if (prior.get(file.path)?.status !== 'reviewed' && graph.has(file.path)) affected.add(file.path);
+  }
+  // Set iteration visits the newly added neighbors, including transitive ones.
+  for (const path of affected) {
+    for (const neighbor of graph.get(path)) affected.add(neighbor);
+  }
+  for (const file of files.values()) {
+    if (prior.get(file.path)?.status !== 'reviewed') affected.add(file.path);
+  }
+  return { mode: 'incremental', sourceToken: state.resultReview.token, paths: [...affected].sort() };
+}
+
+export function expectedCoverage(state, workspace, readArtifact, reuseEvidence, baseline) {
   const issues = [];
   const ruleChanges = [];
   const files = new Map();
@@ -190,15 +251,20 @@ export function expectedCoverage(state, workspace, readArtifact, reuseEvidence) 
       }
     }
   }
+  const fix = state.delivery.action === 'fix' && review && review.deliveryId !== state.delivery.id;
+  const recheck = fix ? fixScope(state, prior, files, workspace, !issues.length && reuseEvidence && baseline) :
+    reuseEvidence && review?.status === 'incomplete' ? review.coverage.recheck : undefined;
+  const reread = new Set(fix ? recheck?.paths : []);
+  const fullRestart = fix && recheck?.mode === 'full';
   const rows = [...files.keys()].sort().map(path => {
     const file = files.get(path);
     if (current.entries.get(path)?.type === 'file' && visualFormats.test(path)) file.requiresInspection = true;
     const old = prior.get(path);
-    const same = reuseEvidence && old && old.fingerprint === file.fingerprint;
+    const same = reuseEvidence && !fullRestart && old && (!reread.has(path) || old.status !== 'reviewed') && old.fingerprint === file.fingerprint;
     const evidence = same ? evidenceFor(file, old) : { status: 'unread', evidence: '', fileRole: 'unknown' };
     return { ...file, ...evidence };
   });
-  return coverageResult(rows, issues, current.scope, ruleChanges);
+  return coverageResult(rows, issues, current.scope, ruleChanges, recheck);
 }
 
 export function saveCoverage(expected, submitted = []) {
@@ -212,11 +278,23 @@ export function saveCoverage(expected, submitted = []) {
     }
     evidence.set(row.path, evidenceFor(paths.get(row.path), row));
   }
+  let recheck = expected.recheck;
+  let expanded = false;
+  if (recheck?.mode === 'incremental') {
+    const scope = new Set(recheck.paths);
+    expanded = [...evidence].some(([path, row]) => row.status === 'reviewed' &&
+      (!scope.has(path) || !row.relatedPaths || row.relatedPaths.some(related => !scope.has(related))));
+    if (expanded) recheck = { mode: 'full', reason: '本轮发现新增或不确定的关联，需要重新核对全部文件。' };
+  }
   return coverageResult(expected.files.map(file => {
-    if (!evidence.has(file.path)) return file;
-    const { inspection, fileRole, ...prior } = file;
+    if (!evidence.has(file.path)) {
+      if (!expanded) return file;
+      const { inspection, relatedPaths, ...prior } = file;
+      return { ...prior, status: 'unread', evidence: '', fileRole: 'unknown' };
+    }
+    const { inspection, fileRole, relatedPaths, ...prior } = file;
     return { ...prior, ...evidence.get(file.path) };
-  }), expected.issues, expected.rules, expected.ruleChanges);
+  }), expected.issues, expected.rules, expected.ruleChanges, recheck);
 }
 
 export function coverageMarkdown(markdown, status, coverage, findings, checks = [], engineeringChecks = []) {
@@ -237,6 +315,7 @@ export function coverageMarkdown(markdown, status, coverage, findings, checks = 
     lines.push('', '尚待完成评审的代码文件', '');
     for (const file of pendingCode) lines.push('    ' + JSON.stringify(file.path));
   }
+  if (coverage.recheck) lines.push('', '本次复核范围：' + JSON.stringify(coverage.recheck));
   for (const issue of coverage.issues) lines.push('', '快照无法核验：' + JSON.stringify(issue));
   if (coverage.rules) lines.push('', '本次快照扫描规则：' + JSON.stringify(coverage.rules));
   for (const transition of coverage.ruleChanges ?? []) {
@@ -267,6 +346,7 @@ export function coverageMarkdown(markdown, status, coverage, findings, checks = 
     lines.push('', '## 逐文件评审记录', '');
     for (const file of coverage.files) {
       lines.push('    ' + [file.status, file.change, file.fileRole ?? 'unknown', JSON.stringify(file.path), JSON.stringify(file.evidence)].join('  '));
+      if (file.relatedPaths) lines.push('      已核对的关联路径  ' + JSON.stringify(file.relatedPaths));
       for (const [label, lookup] of [['变更前原文', file.beforeBackup], ['变更后原文', file.afterBackup]]) {
         if (lookup) lines.push('      ' + label + '  ' + JSON.stringify(lookup));
       }

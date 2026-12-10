@@ -9,9 +9,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import { rulesDigest, snapshot, snapshotFingerprint, snapshotPolicy } from './snapshot.mjs';
 import { editBody, draftCredentials, matchesDraft, savePayload, confirmReplay } from './plan-drafts.mjs';
 import { validateContract, renderPlan } from './goal-contract.mjs';
-import { editablePlanBody, mergePlanDecisions, renderPlanDecisions, assessReviewCarry } from './plan-decisions.mjs';
+import { editablePlanBody, mergePlanDecisions, renderPlanDecisions, assessReviewCarry, planLineDelta, planReportStatus, repeatedPlanDisputes } from './plan-decisions.mjs';
 import { expectedCoverage, saveCoverage, coverageMarkdown, scanScope } from './coverage.mjs';
 import { reviewCheckSections } from './result-review.mjs';
+import { addQuestions, promptDecisions } from './questions.mjs';
 import { renderQuestionHistory } from './question-history.mjs';
 export { snapshot };
 export { snapshotRules } from './snapshot.mjs';
@@ -649,6 +650,10 @@ function nextGuidance(state, verified = {}) {
   }
   if (!verified.planReview && state.planReview?.status === 'passed') return ['$kit-status', '核对计划评审是否仍有效'];
   if (verified.implementation?.ok) return ['$kit-implement', '按已评审计划实现'];
+  if (verified.planReview === 'blocked' && state.planReview?.findings.some(item => item.kind === 'environment' && item.blocking) &&
+      !state.planReview.findings.some(item => item.kind !== 'environment' && item.blocking)) {
+    return ['$kit-review-plan', '恢复评审所需环境后重新核验当前计划'];
+  }
   if (['blocked', 'changes-requested'].includes(verified.planReview)) return ['$kit-revise-plan', '根据评审修订计划'];
   if (verified.planReview === 'incomplete') return ['$kit-review-plan', '补齐未审范围并重新评审完整计划'];
   const step = state.planReview ? '重新评审当前计划' : '评审计划';
@@ -973,10 +978,59 @@ function verifyPlanReview(root, state, review) {
   }
 }
 
+export function planInputHash(state) {
+  return digest(JSON.stringify([state.requirement, state.supplements ?? [], promptDecisions(state)]));
+}
+
+// A delta is only a reading shortcut. The full current plan stays in the
+// immutable materials, and a new independent receipt still owns the verdict.
+export function planReviewDelta(root, state, ticket) {
+  const review = state.reviews.findLast(row => row.kind === 'plan');
+  const source = state.plan.reviewSource;
+  if (!review?.planInputHash || review.planInputHash !== planInputHash(state) ||
+      ticket.reviewScope !== 'full' || review.reviewScope !== 'full' ||
+      review.focus !== ticket.focus || review.hash !== ticket.hash || review.rulesHash !== ticket.rulesHash ||
+      !['passed', 'changes-requested'].includes(review.status) ||
+      !(review.version === state.plan.version || (source?.artifact === review.artifact &&
+        source.artifactHash === review.artifactHash && source.planVersion === review.version))) return;
+  const base = state.plans.find(plan => plan.version === review.version);
+  if (!base || typeof base.body !== 'string' || typeof state.plan.body !== 'string' ||
+      base.artifactHash !== review.planArtifactHash || !isDeepStrictEqual(base.contract, state.plan.contract)) return;
+  try {
+    ensureArtifact(root, state, review);
+    ensureArtifact(root, state, base);
+    if (renderPlan(base.contract, renderPlanDecisions(base.body, base.dispositions ?? [])) !== base.markdown) return;
+  } catch { return; }
+  return { sourcePlanVersion: base.version, sourceArtifact: review.artifact,
+    ...planLineDelta(base.body, state.plan.body),
+    priorFindings: review.findings.filter(item => item.blocking),
+    dispositions: (state.plan.dispositions ?? []).filter(row => row.sourceArtifact === review.artifact) };
+}
+
+function recordPlanDispute(state, review) {
+  const previous = state.reviews.findLast(row => row.kind === 'plan');
+  if (!previous || previous.planInputHash !== review.planInputHash ||
+      state.plan.reviewSource?.artifact !== previous.artifact || previous.hash !== review.hash ||
+      previous.reviewScope !== 'full' || previous.focus !== review.focus ||
+      !isDeepStrictEqual(state.plans.find(plan => plan.version === previous.version)?.contract, state.plan.contract)) return;
+  const disputeKey = item => digest(JSON.stringify([item.blockingBasis[0].requirement, item.blockingBasis[0].failureScenario,
+    item.evidence].map(value => value.trim().replace(/\s+/gu, ' '))));
+  const asked = new Set(state.questions.flatMap(q => q.planDisputeKeys ?? []));
+  const disputes = repeatedPlanDisputes(previous, review, state.plan.dispositions ?? []).filter(item => !asked.has(disputeKey(item)));
+  if (!disputes.length) return;
+  const prompt = disputes.map(item => item.id + '（' + item.blockingBasis[0].requirement + '）：' +
+    item.blockingBasis[0].failureScenario + '。关闭条件：' + item.blockingBasis[0].closesWhen).join('\n');
+  const [question] = addQuestions(state, 'review-plan', [{ id: 'plan-scope', header: '确认验收范围',
+    question: '连续两轮对以下范围有分歧，证据相同。请确认哪些情形属于本次验收，并说明边界。\n' + prompt,
+    options: ['全部属于本次验收', '全部移出本次范围'] }], null, review.token);
+  question.planDisputeKeys = disputes.map(disputeKey);
+  review.scopeQuestionId = question.id;
+}
+
 export function verifiedPlanReviewStatus(root, state, currentHash) {
   const review = state.planReview;
   if (!review) return 'none';
-  if (review.version !== state.plan?.version) return 'stale';
+  if (review.version !== state.plan?.version || (review.planInputHash && review.planInputHash !== planInputHash(state))) return 'stale';
   try {
     ensureArtifact(root, state, state.plan);
     verifyPlanReview(root, state, review);
@@ -1038,7 +1092,9 @@ function preparePlanReview(root, state, draft, input, contract, baseline) {
           (draft.sourceArtifactHash && draft.sourceArtifactHash !== prior.artifactHash) || prior.hash !== baseline.hash) {
         throw Error('来源计划、评审或工作区指纹已变化。');
       }
-      if (result.carry) {
+      if (result.carry && prior.planInputHash && prior.planInputHash !== planInputHash(state)) {
+        planFields.reviewCarryReason = '用户要求、补充或已答决策已变化，需要重新评审。';
+      } else if (result.carry) {
         const linked = { ...prior, version: state.plan.version + 1, sourcePlanVersion: sourceVersion, sourcePlanHash: sourcePlan.artifactHash };
         verifyPlanReview(root, state, linked);
         review = linked;
@@ -1214,20 +1270,41 @@ function subject(state, kind) {
   return { version, deliveryId: requiredText(state.delivery.id, 'delivery ID') };
 }
 
-function coverageFor(root, state, workspace) {
+// Pin structured evidence in the independently archived report. A changed task
+// index must not silently narrow the next fix review's dependency scope.
+function reuseMarker(review) {
+  const hash = digest(JSON.stringify([review.contextHash, review.hash, review.deliveryId, review.coverage, review.findings]));
+  return '<!-- kit-result-evidence ' + hash + ' -->';
+}
+
+function resultContextHash(state, focus, ticket) {
+  return digest(JSON.stringify([state.plan.artifactHash, state.plan.contract, state.requirement, state.supplements,
+    state.questions.filter(q => q.answer && !q.closed).map(q => [q.id, q.prompt, q.answer]),
+    state.planReview?.token, focus, ticket.browserRequired, ticket.browserReview,
+    hostname(), process.platform, process.arch, process.version]));
+}
+
+function coverageFor(root, state, workspace, ticket, focus) {
   const dir = taskDir(root, state.id);
   let reuseEvidence = false;
-  let previousRules;
+  let previousRules, baseline;
   if (state.resultReview?.version === state.plan.version && state.resultReview.coverageVersion === 1) {
     try {
       ensureArtifact(root, state, state.resultReview);
       const saved = reviewedSnapshot(root, state, state.resultReview);
       previousRules = scanScope(saved);
-      reuseEvidence = rulesDigest(saved) === rulesDigest(workspace) && isDeepStrictEqual(previousRules, scanScope(workspace));
+      const previous = state.resultReview;
+      const fix = state.delivery.action === 'fix' && previous.deliveryId !== state.delivery.id;
+      reuseEvidence = (!fix || previous.markdown.endsWith(reuseMarker(previous))) &&
+        previous.contextHash === ticket.contextHash && ticket.contextHash === resultContextHash(state, focus, ticket) &&
+        (fix || (previous.deliveryId === state.delivery.id && saved.hash === workspace.hash)) &&
+        saved.checksHash === workspace.checksHash && rulesDigest(saved) === rulesDigest(workspace) &&
+        isDeepStrictEqual(previousRules, scanScope(workspace));
+      if (reuseEvidence) baseline = saved;
     }
     catch { /* Review the files afresh when the previous artifact was edited or removed. */ }
   }
-  const coverage = expectedCoverage(state, workspace, name => readFile(path.join(dir, name)), reuseEvidence);
+  const coverage = expectedCoverage(state, workspace, name => readFile(path.join(dir, name)), reuseEvidence, baseline);
   if (previousRules && !isDeepStrictEqual(previousRules, coverage.rules)) {
     coverage.ruleChanges.push({ deliveryId: state.resultReview.deliveryId, stage: 'review', before: previousRules, after: coverage.rules });
   }
@@ -1261,7 +1338,9 @@ export function beginReview(root, id, kind, { draft = false, focus = '', reviewS
         throw Error('计划评审有关注点时须明确 reviewScope 为 full 或 partial，局部评审需要说明范围');
       }
       ticket.reviewScope = scope;
+      if (focus.trim()) ticket.focus = focus.trim();
     }
+    const resultFocus = refresh ? state.draft.focus : focus;
     if (kind === 'result') {
       if (typeof browserRequired !== 'boolean' || typeof browserReview !== 'boolean') throw Error('浏览器评审选项须为布尔值。');
       const previous = state.resultReview;
@@ -1270,6 +1349,7 @@ export function beginReview(root, id, kind, { draft = false, focus = '', reviewS
       ticket.browserRequired = browserRequired || (previous?.version === target.version && previous.browser?.required === true) ||
         priorTicket?.browserRequired === true;
       ticket.browserReview = browserReview || ticket.browserRequired || priorTicket?.browserReview === true;
+      ticket.contextHash = resultContextHash(state, resultFocus, ticket);
     }
     if (refresh) {
       const previous = state.reviewTickets.result;
@@ -1285,22 +1365,24 @@ export function beginReview(root, id, kind, { draft = false, focus = '', reviewS
     const continuingReview = draft && prior?.status === 'incomplete' && prior.version === target.version &&
       prior.deliveryId === target.deliveryId && prior.hash === ticket.hash;
     const returnToPlan = fromPlan?.command ?? state.draft?.returnToPlan ?? (continuingReview ? prior.returnToPlan : undefined);
-    if (draft) state.draft = { phase: 'review', baseVersion: target.version, focus: refresh ? state.draft.focus : focus,
+    if (draft) state.draft = { phase: 'review', baseVersion: target.version, focus: resultFocus,
       ...(returnToPlan && { returnToPlan }),
-      ticket, evidenceVersion: 2, coverage: coverageFor(root, state, workspace),
+      ticket, evidenceVersion: 2, coverage: coverageFor(root, state, workspace, ticket, resultFocus),
       ...(state.delivery?.commandSummary && { commandSummary: state.delivery.commandSummary }),
       ...(state.delivery?.commandLog && { commandLog: state.delivery.commandLog }) };
     return returnDraft ? state.draft : ticket;
   });
 }
 
-function continueFindings(previous, issued, findings) {
-  if (!previous || previous.deliveryId !== issued.deliveryId ||
-      previous.version !== issued.version || previous.hash !== issued.hash) return findings;
+function continueFindings(previous, issued, findings, checks, isFix) {
+  if (!previous || previous.version !== issued.version || (!isFix &&
+      (previous.deliveryId !== issued.deliveryId || previous.hash !== issued.hash))) return findings;
   const submitted = new Map(findings.map(item => [item.id, item]));
   const merged = [...findings];
-  for (const defect of previous.findings.filter(item => item.kind === 'defect')) {
+  for (const defect of previous.findings.filter(item => item.kind === 'defect' || (isFix && item.blocking))) {
     const item = submitted.get(defect.id);
+    if (!item && isFix && checks?.some(check => check.description === '复核 ' + defect.id &&
+        check.status === 'passed' && typeof check.evidence === 'string' && check.evidence.trim())) continue;
     if (!item) merged.push(defect);
     else if (item.reassesses !== defect.id &&
         (item.kind !== defect.kind || item.description !== defect.description || item.blocking !== defect.blocking)) {
@@ -1466,6 +1548,26 @@ export function saveReview(root, id, kind, ticket, report, { hostReceipt, recove
       ? { model: run.actualModel, effort: run.actualEffort, source: 'child', threadId: run.threadId }
       : kind === 'result' && hostReceipt ? hostStageModel(state) : null;
     const review = { ...report, ...issued, status, artifact, stageModel, createdAt: now() };
+    if (kind === 'plan' && run?.planReviewProtocol === 2) {
+      if (!verifiedChild(run) || run.planReviewToken !== issued.token ||
+          [state.plan.hostThreadId, state.plan.stageModel?.hostThreadId].includes(run.threadId) ||
+          !['child-response', 'child-history', 'saved-response'].includes(receiptSource)) {
+        throw Error('计划评审须提交绑定本轮票据的独立子线程回执。');
+      }
+      Object.assign(review, { runId: run.id, reviewerThreadId: run.threadId, receiptSource });
+      const answered = state.questions.filter(q => q.runId === run.id && q.submittedAt && !q.closed);
+      const decisions = [...promptDecisions(state), ...answered].flatMap(q => [q.prompt, ...[q.answer].flat()]);
+      review.status = planReportStatus(report, [state.requirement, ...(state.supplements ?? []), ...decisions]);
+      for (const item of review.findings.filter(f => f.blocking)) {
+        const [basis] = item.blockingBasis;
+        review.markdown += '\n\n' + item.id + ' · 要求：' + basis.requirement + '\n\n失败场景：' + basis.failureScenario +
+          '\n\n证据：' + item.evidence + '\n\n关闭条件：' + basis.closesWhen;
+      }
+      if (planInputHash(state) !== run.planInputHash) throw Error('用户要求或决策在评审期间发生变化，请重新核验。');
+      review.planInputHash = planInputHash({ ...state, planReview: review });
+      review.planArtifactHash = state.plan.artifactHash;
+      if (issued.reviewScope === 'full') recordPlanDispute(state, review);
+    }
     if (kind === 'result' && run) {
       Object.assign(review, { receiptSource, runId: run.id, reviewerThreadId: run.threadId });
     }
@@ -1474,7 +1576,7 @@ export function saveReview(root, id, kind, ticket, report, { hostReceipt, recove
     if (kind === 'plan' && issued.reviewScope === 'partial') {
       if (!Array.isArray(report.unreviewed) || !report.unreviewed.length ||
           report.unreviewed.some(area => typeof area !== 'string' || !area.trim())) throw Error('局部评审需要列出未审范围');
-      review.status = status === 'passed' ? 'incomplete' : status;
+      if (review.status === 'passed') review.status = 'incomplete';
       review.markdown += '\n\n## 未审范围\n' + report.unreviewed.map(area => '- ' + area).join('\n');
     }
     if (kind === 'result') {
@@ -1488,15 +1590,17 @@ export function saveReview(root, id, kind, ticket, report, { hostReceipt, recove
         }
         if (item.approval) review.approvedSuggestionIds.push(item.id);
       }
-      review.coverage = saveCoverage(coverageFor(root, state, workspace), report.coverage);
+      review.coverage = saveCoverage(coverageFor(root, state, workspace, issued, state.draft?.focus ?? ''), report.coverage);
+      if (run && review.coverage.recheck) run.resultReviewMode = review.coverage.recheck.mode;
       review.snapshotFile = 'review-result-' + issued.token + '.snapshot.json';
       writeJson(path.join(taskDir(root, id), review.snapshotFile), workspace);
       delete review.complete;
-      review.findings = continueFindings(state.resultReview, issued, review.findings);
+      review.findings = continueFindings(state.resultReview, issued, review.findings, report.checks, state.delivery.action === 'fix');
       const { general, engineering } = reviewCheckSections(review.coverage.files, report.checks);
       if (engineering.length) review.checks = [...general, ...engineering];
       if (!review.coverage.complete || engineering.some(check => check.status === 'blocked')) review.status = 'incomplete';
-      else if (review.status === 'passed' && review.findings.some(f => f.kind === 'defect')) review.status = 'changes-requested';
+      else if (review.findings.some(f => f.kind === 'environment' && f.blocking)) review.status = 'incomplete';
+      else if (review.status === 'passed' && review.findings.some(f => f.kind === 'defect' || f.blocking)) review.status = 'changes-requested';
       const warnings = state.delivery.contractWarnings ?? [];
       if (report.changeAssessment !== undefined && typeof report.changeAssessment !== 'string') throw Error('changeAssessment 需要提供文字依据');
       if (warnings.length && review.status === 'passed' && !report.changeAssessment?.trim()) {
@@ -1537,6 +1641,7 @@ export function saveReview(root, id, kind, ticket, report, { hostReceipt, recove
       review.markdown += '\n\n## 发现严重度与是否阻塞\n\n' + ratings.map(finding =>
         [finding.id, finding.severity, finding.blocking ? '阻塞' : '不阻塞'].join(' · ')).join('\n\n');
     }
+    if (kind === 'result') review.markdown += '\n\n' + reuseMarker(review);
     review.artifactHash = digest(review.markdown);
     atomicWrite(path.join(taskDir(root, id), artifact), review.markdown);
     state.reviews.push(review);
@@ -1579,7 +1684,7 @@ function evaluateGate(root, state, action, { skipReview = false, ids, reviewToke
         if (review.status !== 'passed' || review.findings.some(f => f.blocking)) return denied('Revise the plan or resolve its review findings');
         if (review.version === planVersion) {
           const check = receipt();
-          if (review.hash === check.hash) return check;
+          if (review.hash === check.hash && (!review.planInputHash || review.planInputHash === planInputHash(state))) return check;
           if (skipReview === true) return { ...check, skippedPlanReview: true };
         }
       }

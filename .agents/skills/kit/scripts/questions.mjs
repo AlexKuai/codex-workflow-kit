@@ -158,6 +158,7 @@ export function submittedAnswers(s, entries) {
 export function promptDecisions(s) {
   return s.questions.filter(q => {
     if (q.answer == null || q.closed) return false;
+    if (q.planDisputeKeys?.length) return true;
     if (['review', 'review-result'].includes(q.phase)) return !!q.reviewToken && q.reviewToken === s.resultReview?.token;
     if (q.runId && q.phase === 'review-plan') return !!q.reviewToken && q.reviewToken === s.planReview?.token;
     if (q.phase === 'fix' && q.reviewToken && q.reviewToken !== s.resultReview?.token) return false;

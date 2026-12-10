@@ -1,7 +1,7 @@
 # 调用与回执
 
-从项目根目录运行 `node .agents/skills/kit/scripts/kit.mjs <操作> --compact`。用 `--input <UTF-8 JSON 文件>` 或 `--stdin` 传 JSON，短关注点也可用 `--text <文本>`。用安全的文件工具把请求写入任务目录或系统临时目录，保留用户参数原文，避免改变项目指纹。省略 `--compact` 可取得完整 JSON。
+在项目根目录运行 `node .agents/skills/kit/scripts/kit.mjs <操作> --compact`。JSON 用 `--stdin` 或 `--input <UTF-8 JSON 文件>`，短文本用 `--text`。请求文件存任务目录或系统临时目录，保留用户原文。
 
-主会话负责规划、修订、实现、修复和问答。独立 CLI 负责计划评审、成果评审与浏览器验收。保存状态的阶段使用默认交互模式，原生 Plan 模式可查看帮助和状态。每次完成用户指定的一阶段，保存结果后运行 `status --compact`。用用户的语言报告任务 ID、版本、产物位置和保存时的 `stageModel`，按 `nextStep` 展示结论、`nextCommand` 和适用选项。模型未知时标明未知。主会话模型变化时先用 `$kit-model` 校准。由用户发起下一阶段。
+当前会话规划、修订、实现、修复、问答；独立 CLI 评审计划、成果并验收网页。写入用默认模式。阶段回执已有 `nextStep` 时直接报告任务 ID、版本、产物、`stageModel` 和 `nextCommand`。用 `openFindings` 汇报阻塞依据与关闭条件；截断或用户要明细时，用 `findingDetail` 加 `id` 取单项证据。回执丢失用 `status --compact`。用户发起下一阶段。模型变化先用 `$kit-model` 校准。
 
-取证时先用 `context --compact` 定位任务目录和产物。按需用同一命令的 JSON 输入 `{"section":"…"}` 读取单项原文。可选 `requirement`、`contract`、`decisions`、`draft`、`planReview`、`delivery`、`resultReview`、`questions`、`reviewNotes`、`run`。传 `token` 可取旧评审批注，传 `runId` 可取指定运行记录。
+`context --compact` 返回任务目录和产物索引。用 `{"section":"…"}` 取单项原文，`token` 取旧评审批注，`runId` 取指定运行。省略 `--compact` 获取完整回执。

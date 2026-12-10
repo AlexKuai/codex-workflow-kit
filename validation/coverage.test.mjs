@@ -8,7 +8,7 @@ import { beginReview, createTask, gate, readTask, saveHostReview, savePlan, save
 
 const clear = { status: 'passed', markdown: 'Looks good', findings: [] };
 const defect = { id: 'R1', kind: 'defect', description: 'Wrong greeting', evidence: 'a.txt line 1', blocking: true };
-const reviewed = name => ({ path: name, fileRole: 'non-code', status: 'reviewed', evidence: 'Compared before and after for ' + name });
+const reviewed = name => ({ path: name, relatedPaths: [], fileRole: 'non-code', status: 'reviewed', evidence: 'Compared before and after for ' + name });
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-coverage-'));
@@ -203,15 +203,79 @@ test('fixes retain pending paths and invalidate changed paths even after a later
   deliver(() => write('a.txt', 'different'), 'fix');
   let current = draft();
   assert.deepEqual(current.coverage.files.map(f => [f.path, f.status]), [
-    ['a.txt', 'unread'], ['b.txt', 'unread'], ['c.txt', 'reviewed'], ['gap.txt', 'unread'],
+    ['a.txt', 'unread'], ['b.txt', 'unread'], ['c.txt', 'unread'], ['gap.txt', 'unread'],
   ]);
-  save(current, { coverage: [reviewed('a.txt'), reviewed('b.txt')] });
+  assert.equal(current.coverage.recheck.mode, 'full');
+  save(current, { coverage: [reviewed('a.txt'), reviewed('b.txt'), reviewed('c.txt')] });
   deliver(() => write('a.txt', 'original'), 'fix');
   current = draft();
   assert.deepEqual(current.coverage.files.map(f => f.status), ['unread', 'reviewed', 'reviewed', 'unread']);
   const result = save(current, { coverage: [reviewed('a.txt'), reviewed('gap.txt')] });
   assert.equal(result.status, 'passed');
 });
+
+test('a fix reopens the dependency component and outstanding findings while retaining independent evidence', t => {
+  const { deliver, draft, save, write } = fixture(t);
+  write('caller.js', 'imports public.js');
+  deliver(() => {
+    for (const name of ['core.js', 'public.js', 'test.js', 'guide.md', 'todo.txt']) write(name, name);
+  });
+  const evidence = (name, relatedPaths) => ({ ...reviewed(name), relatedPaths });
+  const first = draft();
+  assert.ok(first.coverage.files.every(row => row.status === 'unread'));
+  const initial = save(first, { status: 'changes-requested', findings: [{ ...defect, paths: ['core.js'] }],
+    coverage: [evidence('core.js', ['public.js']), evidence('public.js', ['caller.js']),
+      evidence('test.js', ['caller.js']), reviewed('guide.md')] });
+  deliver(() => write('core.js', 'corrected'), 'fix');
+  const repair = draft();
+  assert.deepEqual(repair.coverage.recheck, { mode: 'incremental', sourceToken: initial.token,
+    paths: ['caller.js', 'core.js', 'public.js', 'test.js', 'todo.txt'] });
+  assert.deepEqual(repair.coverage.files.filter(row => row.status === 'reviewed').map(row => row.path), ['guide.md']);
+  const unclosed = save(repair, { coverage: repair.coverage.files.filter(row => row.status === 'unread').map(row => reviewed(row.path)) });
+  assert.equal(unclosed.status, 'changes-requested');
+  assert.deepEqual(unclosed.findings, initial.findings);
+  const closed = save(draft(), { checks: [{ description: '复核 R1', status: 'passed', evidence: 'Verified corrected core.js against caller.js.' }] });
+  assert.equal(closed.status, 'passed');
+  assert.equal(closed.coverage.files.find(row => row.path === 'guide.md').evidence, reviewed('guide.md').evidence);
+});
+
+test('a newly discovered or unbounded dependency reopens the full ledger at submission', t => {
+  for (const relatedPaths of [['stable.txt'], null]) {
+    const { deliver, draft, save, write } = fixture(t);
+    deliver(() => { write('change.txt', 'old'); write('stable.txt', 'stable'); });
+    save(draft(), { coverage: [reviewed('change.txt'), reviewed('stable.txt')] });
+    deliver(() => write('change.txt', 'fixed'), 'fix');
+    const partial = draft();
+    assert.deepEqual(partial.coverage.recheck.paths, ['change.txt']);
+    const expanded = save(partial, { coverage: [{ ...reviewed('change.txt'), relatedPaths }] });
+    assert.equal(expanded.coverage.recheck.mode, 'full');
+    assert.equal(expanded.status, 'incomplete');
+    const next = draft();
+    assert.equal(next.coverage.recheck.mode, 'full');
+    assert.deepEqual(next.coverage.files.map(row => row.status), ['reviewed', 'unread']);
+    assert.equal(save(next, { coverage: [reviewed('stable.txt')] }).status, 'passed');
+  }
+});
+
+for (const cause of ['legacy relationships', 'unknown relationship', 'changed ledger', 'new file', 'focus', 'contract', 'environment', 'unmapped finding']) {
+  test('fix re-review falls back to all files for ' + cause, t => {
+    const { root, id, deliver, write, draft, save } = fixture(t);
+    deliver(() => { write('first.txt', 'old'); write('second.txt', 'unrelated'); });
+    const first = reviewed('first.txt');
+    if (cause === 'legacy relationships') delete first.relatedPaths;
+    if (cause === 'unknown relationship') first.relatedPaths = ['absent.js'];
+    const findings = cause === 'environment' ? [{ ...defect, kind: 'environment', paths: ['first.txt'] }] :
+      cause === 'unmapped finding' ? [defect] : [];
+    save(draft(), { status: findings.length ? 'changes-requested' : 'passed', findings, coverage: [first, reviewed('second.txt')] });
+    deliver(() => write(cause === 'new file' ? 'third.txt' : 'first.txt', 'fixed'), 'fix');
+    if (cause === 'changed ledger') updateTask(root, id, state => { state.resultReview.coverage.files[0].evidence = 'Edited index'; });
+    if (cause === 'contract') updateTask(root, id, state => { state.plan.contract.acceptanceCriteria.push('additional check'); });
+    const next = beginReview(root, id, 'result', { draft: true, returnDraft: true, focus: cause === 'focus' ? 'new focus' : '' });
+    assert.equal(next.coverage.recheck.mode, 'full');
+    assert.ok(next.coverage.files.every(row => row.status === 'unread'));
+    assert.equal(save(next, {}).status, 'incomplete');
+  });
+}
 
 test('a post-delivery edit that disappears still requires a review of its restoration', t => {
   const { root, deliver, write, draft, save } = fixture(t);

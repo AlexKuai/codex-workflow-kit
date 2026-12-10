@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { beginReview, saveReview, updateTask } from '../.agents/skills/kit/scripts/store.mjs';
-import { compactOutput } from '../.agents/skills/kit/scripts/output-view.mjs';
+import { compactOutput, contextView } from '../.agents/skills/kit/scripts/output-view.mjs';
 
 const contract = { kind: 'modify', deliverables: [{ id: 'D1', description: '导出中文表格' }],
   allowedChanges: ['export.js'], excludedChanges: ['db'], acceptanceCriteria: ['保留列顺序'] };
@@ -259,4 +259,21 @@ test('host write receipts keep plan scope and retrieve only the active round of 
   assert.throws(() => read(previous, 'contract'), /运行或批准范围/);
   assert.throws(() => call('context', { ...previous, part: 'contract' }, false), /运行或批准范围/);
   t.diagnostic(JSON.stringify(measured));
+});
+
+test('ordinary compact blockers give the host a complete brief and truncated blockers support direct lookup', () => {
+  const f = { id: 'R1', kind: 'defect', blocking: true, severity: 'high', description: 'Breaks reopen',
+    evidence: 'readStore rejects old files', blockingBasis: [{ requirement: 'preserve files', failureScenario: 'reopen old file', closesWhen: 'original file can reopen' }] };
+  const report = { kind: 'plan', token: 'ticket', findings: [f] };
+  const compact = compactOutput('review-plan', report);
+  assert.equal(compact.findingsTruncated, false);
+  assert.equal(compact.openFindings[0].severity, f.severity);
+  assert.equal(compact.openFindings[0].evidence, f.evidence);
+  assert.equal(compact.openFindings[0].closesWhen, f.blockingBasis[0].closesWhen);
+  const long = { ...report, findings: [{ ...f, evidence: 'X'.repeat(600) }] };
+  const clipped = compactOutput('review-plan', long);
+  assert.equal(clipped.findingsTruncated, true);
+  const detail = contextView({ planReview: long }, '.', { ...clipped.findingDetail, id: 'R1' });
+  assert.equal(detail.findings.evidence.length, 600);
+  assert.throws(() => contextView({ planReview: report }, '.', { ...clipped.findingDetail, token: 'stale', id: 'R1' }));
 });

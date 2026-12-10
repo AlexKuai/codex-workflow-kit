@@ -24,10 +24,12 @@ async function nativeTurns(id, root) {
       }
       if (type !== 'event_msg') continue;
       if (payload.type === 'task_started') {
-        turn = { id: payload.turn_id, start: Date.parse(timestamp), end: null, before: last, after: null };
+        turn = { id: payload.turn_id, start: Date.parse(timestamp), end: null, before: last, after: null, measuredResponses: 0 };
         turns.push(turn);
       } else if (payload.type === 'token_count' && valid(payload.info?.total_token_usage)) {
-        last = payload.info.total_token_usage;
+        const next = payload.info.total_token_usage;
+        if (turn && last && next.total_tokens > last.total_tokens) turn.measuredResponses++;
+        last = next;
         if (turn) turn.after = last;
       } else if (turn && ['task_complete', 'turn_aborted'].includes(payload.type) && payload.turn_id === turn.id) {
         turn.end = Date.parse(timestamp);
@@ -61,6 +63,8 @@ export async function taskMetrics(root, state) {
     if (run.threadId && run.threadId !== run.hostThreadId) children.set(run.threadId, run.action);
   }
   const stages = {}, unavailable = [], observed = zero();
+  const reviewerRetries = new Set(runs.filter(r => r.retryOf && r.turnId).map(r => r.threadId + '/' + r.turnId));
+  const retryTokens = zero();
   let countedHostTurns = 0, countedReviewTurns = 0, countedWorkerTurns = 0;
   for (const id of new Set([...hosts.keys(), ...children.keys()])) {
     try {
@@ -83,11 +87,13 @@ export async function taskMetrics(root, state) {
         if (reviewer) countedReviewTurns++;
         else if (child) countedWorkerTurns++;
         else countedHostTurns++;
-        const row = stages[stage] ??= { turns: 0, turnWallMs: 0, tokens: zero() };
+        const row = stages[stage] ??= { turns: 0, measuredResponses: 0, turnWallMs: 0, tokens: zero() };
         row.turns++; row.turnWallMs += turn.end - turn.start;
+        row.measuredResponses += turn.measuredResponses;
         for (const k of fields) {
           const delta = turn.after[k] - turn.before[k];
           observed[k] += delta; row.tokens[k] += delta;
+          if (reviewer && reviewerRetries.has(id + '/' + turn.id)) retryTokens[k] += delta;
         }
       }
       if (matched.size !== markers.length) unavailable.push({ thread: id, reason: '有任务事件未匹配到原生轮次' });
@@ -103,6 +109,12 @@ export async function taskMetrics(root, state) {
     reviewerThreads: [...children.values()].filter(action => ['review-plan', 'review-result'].includes(action)).length,
     redispatches: runs.filter(r => r.retryOf).length,
     correctedFindingIds: (state.reviews ?? []).reduce((n, review) => n + (review.findingIdRepairs?.length ?? 0), 0),
+    reviewModes: runs.filter(r => r.action === 'review-plan' || r.action === 'review-result').reduce((counts, run) => {
+      const key = run.action + '/' + (run.planReviewMode ?? run.resultReviewMode ?? 'unknown');
+      counts[key] = (counts[key] ?? 0) + 1;
+      return counts;
+    }, {}),
+    retryTokens, retryTurnsWithoutId: runs.filter(r => r.retryOf && (!r.threadId || !r.turnId)).length,
     observed, stages, unavailable,
-    scope: '仅统计与任务事件匹配的主会话轮次及已登记的独立评审线程。缓存输入包含于输入；自动审批、其他宿主轮次不计入。阶段耗时可能重叠。' };
+    scope: '仅统计与任务事件匹配的主会话轮次及已登记的独立评审线程。measuredResponses 为原生用量递增次数，含派发和报告；retryTokens 已计入总量。缓存输入包含于输入；自动审批、其他宿主轮次不计入。阶段耗时可能重叠。' };
 }

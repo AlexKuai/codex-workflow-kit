@@ -67,14 +67,33 @@ export function verifyReviewMaterials(dir, run, ticket) {
   }
 }
 
+// A single paged read covers the ordinary review handoff. Original fields,
+// including full reports and the generated plan Markdown, remain addressable.
+function reviewBrief(sections) {
+  const { plan, planReview, ...brief } = sections;
+  if (plan) {
+    brief.plan = { version: plan.version, contract: plan.contract, dispositions: plan.dispositions,
+      ...(!sections.planDelta && { body: plan.body ?? plan.markdown }) };
+  }
+  const coverage = sections.coverage;
+  if (coverage?.recheck?.mode === 'incremental' && Array.isArray(coverage.recheck.paths)) {
+    const affected = new Set(coverage.recheck.paths);
+    const files = coverage.files.filter(row => row.status !== 'reviewed' || row.fileRole === 'unknown' || affected.has(row.path));
+    brief.coverage = { ...coverage, files, totalFiles: coverage.files.length, inheritedFiles: coverage.files.length - files.length };
+  }
+  if (planReview) brief.planReview = { status: planReview.status, findings: planReview.findings,
+    reviewScope: planReview.reviewScope, unreviewed: planReview.unreviewed, artifact: planReview.artifact };
+  return brief;
+}
+
 export function readReviewMaterial(source, section, offset = 0, limit = 4096) {
   const { sections } = loadMaterials(source);
-  let value = sections;
-  for (const key of section.split('.')) {
+  let value = section === '@brief' ? reviewBrief(sections) : sections;
+  for (const key of section === '@brief' ? [] : section.split('.')) {
     if (!value || typeof value !== 'object' || !Object.hasOwn(value, key)) throw Error('评审材料中没有 ' + section);
     value = value[key];
   }
-  const body = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+  const body = typeof value === 'string' ? value : JSON.stringify(value, null, section === '@brief' ? undefined : 2);
   if (!Number.isSafeInteger(offset) || offset < 0 || offset > body.length ||
       !Number.isSafeInteger(limit) || limit <= 0 || limit > 16384) throw Error('无效的评审材料分页参数');
   const end = Math.min(body.length, offset + limit);

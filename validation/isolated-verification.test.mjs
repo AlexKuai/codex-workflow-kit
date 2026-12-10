@@ -65,6 +65,12 @@ test('delivery-journal commands share a private copy, persist exact stdout asser
   assert.equal(result.status, 'passed'); assert.equal(result.authorization, 'delivery-journal');
   assert.equal(result.steps[1].stdout.trim(), '10'); assert.equal(result.steps[1].expectedMatched, true);
   assert.equal(fs.existsSync(path.join(root, 'stock.json')), false); assert.equal(snapshot(root).hash, hash);
+  const reused = await verifyCheck(root, id, input, { sandbox: () => assert.fail('verification already exists') });
+  assert.equal(reused.reused, true);
+  assert.equal(reused.receiptHash, result.receiptHash);
+  const fresh = await verifyCheck(root, id, { ...input, force: true }, { sandbox });
+  assert.equal(fresh.status, 'passed');
+  assert.notEqual(fresh.receiptHash, reused.receiptHash);
   const state = readTask(root, id);
   assert.equal(verificationReceipts(state, hash, []).length, 1);
   assert.equal(verificationReceipts(state, 'different', []).length, 0);
