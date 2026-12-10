@@ -35,14 +35,14 @@ function reading(start, conditions = new Set()) {
   return { files, bytes };
 }
 
-const conditions = ['reviewer', 'code', 'web', 'artifacts', 'snapshot', 'checks', 'questions', 'model', 'transport', 'review-choice', 'prior-review'];
-const resumePhases = ['planning', 'result', 'child', 'host', 'model'];
+const conditions = ['code', 'web', 'artifacts', 'snapshot', 'checks', 'questions', 'model', 'transport', 'review-choice', 'prior-review'];
+const resumePhases = ['planning', 'result', 'child', 'model'];
 const knownConditions = new Set([...conditions, ...commands.map(c => 'entry-' + c.name),
   ...resumePhases.map(phase => 'resume-' + phase)]);
 const baseCaps = { help: 3000, new: 6500, plan: 6500, 'revise-plan': 6500,
-  'review-plan': 4500, implement: 4500, fix: 5000, 'review-result': 2500, resume: 5000 };
+  'review-plan': 4500, implement: 3500, fix: 3500, 'review-result': 6500, resume: 5000 };
 const fullCaps = { help: 3000, new: 14000, plan: 33000, 'revise-plan': 14000,
-  'review-plan': 7000, implement: 9500, fix: 9500, 'review-result': 26000, resume: 30000,
+  'review-plan': 7000, implement: 6500, fix: 6500, 'review-result': 24500, resume: 30000,
   doctor: 6500, status: 6500, model: 6500 };
 
 test('each of the sixteen shipped entrypoints stays within its UTF-8 reading budgets', t => {
@@ -85,11 +85,15 @@ test('rules are reachable from the stages that use them and skipped by the other
   };
   for (const name of ['new', 'plan', 'revise-plan']) check(name, ['code'], 'engineering');
   for (const [flag, rule] of [['code', 'engineering'], ['web', 'browser'], ['artifacts', 'deliverables'], ['snapshot', 'snapshots'], ['checks', 'named-checks']]) {
-    check('review-result', ['reviewer', flag], rule);
-    if (flag !== 'checks') check('review-result', [flag], rule, false);
+    check('review-result', [flag], rule);
+    check('review-result', [], rule, false);
     check('review-plan', conditions, rule, false);
     check('status', ['web', 'code', 'artifacts'], rule, false);
   }
+  for (const name of ['review-plan', 'implement', 'fix']) check(name, [], 'child');
+  check('review-result', [], 'review-result');
+  for (const name of ['implement', 'fix']) check(name, conditions, 'review-result', false);
+  check('review-result', conditions, 'child', false);
   check('resume', ['resume-planning', 'code'], 'engineering');
   check('resume', ['resume-result', 'web'], 'browser');
   check('plan', ['review-choice', 'prior-review', 'web'], 'browser');

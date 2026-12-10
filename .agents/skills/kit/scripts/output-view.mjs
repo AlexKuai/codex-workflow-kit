@@ -26,6 +26,8 @@ function coverageSummary(coverage) {
   if (!coverage) return coverage;
   const files = coverage.files ?? [];
   return { complete: coverage.complete, issues: coverage.issues, total: files.length,
+    ...(coverage.recheck && { recheck: { ...fields(coverage.recheck, ['mode', 'reason', 'sourceToken']),
+      pathCount: coverage.recheck.paths?.length } }),
     remaining: files.filter(file => file.status !== 'reviewed' || file.fileRole === 'unknown').length };
 }
 
@@ -33,7 +35,11 @@ function draftReceipt(draft) {
   if (!draft) return draft;
   return { ...fields(draft, ['taskId', 'phase', 'draftId', 'baseVersion', 'draftRevision', 'draftFile',
     'ticket', 'notesRevision', 'sourceKind', 'sourceArtifact', 'evidenceVersion', 'projectChecks', 'commandSummary', 'commandLog']),
-    focus: preview(draft.focus), supplementCount: draft.supplements?.length, coverage: coverageSummary(draft.coverage) };
+    focus: preview(draft.focus), supplementCount: draft.supplements?.length, coverage: coverageSummary(draft.coverage),
+    ...(draft.phase === 'review' && { executor: draft.ticket?.hostThreadId ? 'host' : undefined,
+      skippedPlanReview: draft.skippedPlanReview, planArtifact: draft.plan?.artifact, planVersion: draft.ticket?.version,
+      detail: { section: 'review-files', token: draft.ticket?.token },
+      verificationOutcomes: draft.verificationOutcomes?.map(row => fields(row, ['name','status','exitCode','reason','receiptHash'])) }) };
 }
 
 function planReceipt(plan) {
@@ -100,7 +106,8 @@ function hostWriteReceipt(value) {
 function recoveryReceipt(recovery) {
   if (!recovery) return recovery;
   if (recovery.plan && recovery.hostExecution) return hostWriteReceipt(recovery);
-  return { ...recovery, delivery: reportReceipt(recovery.delivery), review: reportReceipt(recovery.review) };
+  return { ...recovery, delivery: reportReceipt(recovery.delivery), review: recovery.review?.phase === 'review'
+    ? draftReceipt(recovery.review) : reportReceipt(recovery.review) };
 }
 
 function compactStatus(value) {
@@ -127,12 +134,13 @@ export function compactOutput(action, value) {
     case 'revise-plan':
     case 'checkpoint-plan': return value.requiresReviewChoice ? { ...value, advice: planningAdvice(value.advice) } : draftReceipt(value);
     case 'save-plan': return planReceipt(value);
-    case 'review-plan':
     case 'review-result':
-    case 'restart-review':
+    case 'restart-review': return value.phase === 'review' ? draftReceipt(value) : reportReceipt(value);
+    case 'review-plan':
+    case 'save-review':
     case 'finish-write': return reportReceipt(value);
     case 'implement':
-    case 'fix': return hostWriteReceipt(value);
+    case 'fix': return value.hostExecution && value.plan ? hostWriteReceipt(value) : reportReceipt(value);
     case 'review-notes': return fields(value, ['revision', 'ticket']);
     case 'verify-check': return { ...fields(value, ['taskId', 'deliveryId', 'name', 'status', 'reason', 'exitCode', 'receiptHash', 'reused']),
       stepCount: value.steps?.length, detail: { section: 'verification', receiptHash: value.receiptHash } };
@@ -148,8 +156,8 @@ export function compactError(error) {
     ...(error.decisions ? { detail: { section: 'decisions' } } : {}) };
 }
 
-const sections = ['requirement', 'contract', 'decisions', 'draft', 'draft-lines', 'planReview', 'delivery',
-  'resultReview', 'plan-findings', 'result-findings', 'host-write', 'questions', 'reviewNotes', 'run', 'verification'];
+const sections = ['requirement', 'contract', 'decisions', 'draft', 'draft-lines', 'plan-lines', 'planReview', 'delivery',
+  'resultReview', 'plan-findings', 'result-findings', 'review-files', 'host-write', 'questions', 'reviewNotes', 'run', 'verification'];
 
 function windowOf(items, { start = 1, count = 20 }) {
   if (!Number.isSafeInteger(start) || start < 1 || !Number.isSafeInteger(count) || count < 1 || count > 80) {
@@ -204,8 +212,18 @@ export function contextView(state, taskDir, input, readChanges) {
       questionCount: state.questions.length, sections };
     case 'requirement': return { requirement: state.requirement, supplements: state.supplements ?? [] };
     case 'contract': return state.plan?.contract ?? null;
+    case 'plan-lines': {
+      if (!state.plan || (input.version !== undefined && input.version !== state.plan.version)) throw Error('请核对当前计划版本。');
+      const window = windowOf((state.plan.body ?? state.plan.markdown).split(/\r?\n/), input);
+      return { version: state.plan.version, artifact: state.plan.artifact, start: window.start, totalLines: window.total, lines: window.items };
+    }
     case 'decisions': return { answers: promptDecisions(state), dispositions: state.plan?.dispositions ?? [] };
     case 'host-write': return hostWriteDetail(state, input, readChanges);
+    case 'review-files': {
+      if (state.draft?.phase !== 'review' || input.token !== state.draft.ticket?.token) throw Error('请核对当前成果评审票据。');
+      if (input.part === 'recheck') return windowOf(state.draft.coverage.recheck?.paths ?? [], input);
+      return windowOf(state.draft.coverage.files, input);
+    }
     case 'plan-findings':
     case 'result-findings': {
       const review = input.section === 'plan-findings' ? state.planReview : state.resultReview;

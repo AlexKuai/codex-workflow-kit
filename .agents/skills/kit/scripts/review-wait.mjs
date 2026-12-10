@@ -5,7 +5,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 export async function waitForReview(read, pause = () => sleep(1000)) {
   for (;;) {
     const { taskId, runId, run, current, live, questions } = read();
-    if (!run || !['review-plan', 'review-result'].includes(run.action)) throw Error('等待需要独立评审的运行 ID');
+    if (!run || !['review-plan', 'implement', 'fix'].includes(run.action)) throw Error('等待需要独立评审、实现或修复的运行 ID');
     const handle = { taskId, runId };
     if (!current) return { ...handle, event: 'finished', status: run.status };
     if (!live) return { ...handle, event: 'interrupted', status: run.status, error: run.error, nextCommand: '$kit-resume' };

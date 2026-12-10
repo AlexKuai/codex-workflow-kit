@@ -13,8 +13,11 @@ export function reviewerFixture(t, root) {
       { path: { type: 'special', value: { kind: 'root' } }, access: 'read' },
       { path: { type: 'path', path: host.context.cwd }, access: 'write' },
     ] } } });
-  return { id: host.id, env: { ...host.env, CODEX_KIT_CHILD: '', KIT_TEST_EXEC: 'review-report',
+  return { id: host.id, file: host.file, env: { ...host.env, CODEX_KIT_CHILD: '', KIT_TEST_EXEC: 'review-report',
     CODEX_KIT_TRANSPORT: 'exec', CODEX_KIT_CLI: fileURLToPath(new URL('./exec-cli.mjs', import.meta.url)) },
+    write(report, files = {}, modes = {}) {
+      writeFileSync(join(home, 'writer-fixture.json'), JSON.stringify({ report: { verificationRequests: [], ...report }, files, modes }));
+    },
     reply: report => writeFileSync(join(home, 'review.json'), JSON.stringify(report)) };
 }
 

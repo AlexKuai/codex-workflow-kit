@@ -4,8 +4,8 @@
 
 - 规划草稿有 `pending` 时，用户说“继续”或调用本入口即按[问答](questions.md "questions")重开原卡片。只展示未答题。已答决定按原阶段接续；用 `context --compact` 定位草稿原文。
 - 用 `poll {"runId":"运行ID"}` 查看同一次运行的存活状态、最新进度、管道诊断和待答问题。新会话先 `use` 绑定，再 `resume {"runId":"运行ID"}` 接管问答。原会话可继续观察，新的回答由接管会话提交。子进程仍存活时继续等待。
-- 主会话实现或修复中断时用 `resume` 核对初始快照、已改文件和当前执行者，按[主会话写入](host-write.md "resume-host")接续剩余工作。
-- 独立计划评审和成果评审用 `resume` 核对原运行回执。线程正在运行、被占用或历史读取失败时，按 `inspect` 提示等待或检查。返回 `next:"rebuild-review"` 表示原线程已明确丢失；用交互卡片让用户选择继续等待或重建，只有选中重建才提交 `resume {"runId":"原运行ID","rebuildThread":true}`。
+- 实现或修复中断时用 `resume` 核对原子线程、执行回执及工作区。可能已写入时先确认线程状态，按 `inspect` 提示核实已落盘的改动。只有确认子线程已停止且要交付当前状态供评审时，才传 `reconcile {"runId":"原运行 ID","confirmedStopped":true}`。
+- 独立计划评审用 `resume` 核对原运行回执。线程正在运行、被占用或历史读取失败时，按 `inspect` 提示等待或检查。返回 `next:"rebuild-review"` 表示原线程已明确丢失；用交互卡片让用户选择继续等待或重建，只有选中重建才提交 `resume {"runId":"原运行ID","rebuildThread":true}`。
 - 状态文件锁遗留时，核实锁持有者退出后运行 `recover-lock`。
 
 无待办时用 `recap` 只读回顾最后一次归档运行，指定其他运行可传 `runId`。说明引用的运行、原子线程回执或本地归档及下一步。用户要求取消活动运行时，用 `cancel-run` 传刚核对的 `runId`；换终端先绑定并接管，再轮询至结束后核对交付。

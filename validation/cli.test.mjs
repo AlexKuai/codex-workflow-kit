@@ -16,7 +16,7 @@ import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { reviewerFixture, textReview } from './fixtures/reviewer.mjs';
-import { reviewIndex, reviewText } from './fixtures/review-input.mjs';
+import { observeHost } from './fixtures/host-observations.mjs';
 import { commands } from '../.agents/skills/kit/scripts/commands.mjs';
 
 function copyKit(source, target) {
@@ -148,46 +148,42 @@ for (const git of [false, true])
     cli('save-plan', { ...plan, markdown: '生成 UTF-8 问候', ...credentials(revision) });
     assert.equal(cli('status').planVersion, 2);
 
-    const start = cli('$kit-implement');
-    assert.equal(start.hostExecution.executor, 'host');
     const file = join(root, 'hello.txt');
-    writeFileSync(file, 'hello');
-    const resumed = cli('resume', {}, 'two').recovery;
-    assert.equal(resumed.runId, start.runId);
-    cli('resume');
     const deliveryReport = { outcome: 'completed', markdown: 'Wrote hello.txt',
       deliverables: [{ id: 'D1', status: 'completed', evidence: 'hello.txt' }],
       verification: [{ description: 'Read output', status: 'passed', evidence: 'Read hello.txt' }], unfinished: [] };
-    const done = cli('finish-write', { runId: start.runId, report: deliveryReport });
+    reviewer.write(deliveryReport, { 'hello.txt': 'hello' });
+    const done = cli('$kit-implement');
+    assert.equal(done.childExecution.executor, 'independent-cli');
     assert.equal(done.nextCommand, '$kit-review-result');
-    assert.equal(cli('finish-write', { runId: start.runId, report: deliveryReport }).id, done.id);
-    assert.throws(() => cli('save-review', { status: 'passed' }), /独立评审线程/u);
+    assert.throws(() => cli('finish-write', { runId: done.id, report: deliveryReport }));
+    assert.throws(() => cli('save-review', { status: 'passed' }));
 
+    function finishReview(report, options = {}, flags = []) {
+      const draft = cli('$kit-review-result', options, 'one', flags);
+      assert.ok(draft.ticket);
+      return cli('save-review', { ...report, ticket: draft.ticket }, 'one', flags);
+    }
     const planningCommand = '$kit-plan 按新的方向调整\n保留备注';
     const { advice } = cli('$kit-plan', { focus: '按新的方向调整\n保留备注' });
     const defect = { id: 'R1', kind: 'defect', severity: 'medium', blocking: true, description: 'Expected a Chinese greeting', evidence: 'hello.txt contains hello.' };
-    reviewer.reply({ ...textReview([]), status: 'incomplete', findings: [defect] });
-    const partial = cli('$kit-review-result', { fromPlan: { choiceKey: advice.choiceKey, command: planningCommand } });
+    const partial = finishReview({ ...textReview([]), status: 'incomplete', findings: [defect] },
+      { fromPlan: { choiceKey: advice.choiceKey, command: planningCommand } });
     assert.equal(partial.nextCommand, '$kit-review-result');
     assert.equal(cli('status').lastFileReview.remaining, 1);
     assert.ok(partial.nextStep.endsWith(planningCommand));
     const checkedFile = [{ path: 'hello.txt', fileRole: 'non-code', status: 'reviewed', evidence: 'Read hello.txt' }];
-    reviewer.reply({ ...textReview(checkedFile), status: 'changes-requested', findings: [defect] });
-    const review = cli('$kit-review-result', {}, 'one', ['--compact']);
+    const review = finishReview({ ...textReview(checkedFile), status: 'changes-requested', findings: [defect] }, {}, ['--compact']);
     assert.equal(review.nextCommand, '$kit-fix');
     assert.ok(review.nextStep.endsWith(planningCommand));
     assert.equal(cli('help').next, review.nextCommand);
+    reviewer.write({ ...deliveryReport, markdown: '修复 R1' }, { 'hello.txt': '你好' });
     const fix = cli('$kit-fix', { ids: ['R1'], reviewToken: review.token });
-    assert.deepEqual(fix.ids, ['R1']);
-    writeFileSync(file, '你好');
-    cli('finish-write', { runId: fix.runId, report: { ...deliveryReport, markdown: '修复 R1' } });
+    assert.equal(fix.childExecution.status, 'completed');
     const fixedReview = textReview(checkedFile);
     fixedReview.checks.push({ description: '复核 R1', status: 'passed', evidence: 'hello.txt now contains the requested greeting.' });
-    reviewer.reply(fixedReview);
-    const passed = cli('$kit-review-result');
+    const passed = finishReview(fixedReview);
     assert.equal(passed.status, 'passed');
-    const invocation = JSON.parse(readFileSync(join(reviewer.env.CODEX_HOME, 'invocation.json'), 'utf8'));
-    assert.ok(!reviewIndex(invocation.prompt).sections.includes('skippedPlanReview'));
     assert.equal(passed.nextCommand, '$kit-plan');
     for (const cmd of ['$kit-new', '$kit-plan', '$kit-review-result']) assert.ok(passed.nextStep.includes(cmd));
     writeFileSync(file, '您好');
@@ -209,7 +205,7 @@ for (const git of [false, true])
     assert.deepEqual(JSON.parse(doctor.stdout).packageIssues, ['kit-unlock/SKILL.md']);
   });
 
-test('copied independent reviewer verifies named checks and exposes configuration diagnostics', t => {
+test('copied host reviewer verifies named checks and exposes configuration diagnostics', t => {
   const root = mkdtempSync(join(tmpdir(), 'kit-review-checks-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const skills = join(root, '.agents', 'skills');
@@ -246,31 +242,28 @@ test('copied independent reviewer verifies named checks and exposes configuratio
     kind: 'investigate', deliverables: [{ id: 'D1', description: 'Report the output' }],
     allowedChanges: [], excludedChanges: [], acceptanceCriteria: ['Confirm the example output'],
   } });
-  const start = cli('implement', { skipReview: true });
-  cli('finish-write', { runId: start.runId, report: { outcome: 'completed', markdown: 'Checked output',
+  reviewer.write({ outcome: 'completed', markdown: 'Checked output',
     deliverables: [{ id: 'D1', status: 'completed', evidence: 'Verified example' }],
     verification: [{ description: 'Read the output', status: 'passed', evidence: 'verified example' }], unfinished: [],
-    namedChecks: [{ name, command, status: 'passed', exitCode: 0, evidence: 'Author verification' }] } });
-  reviewer.reply(textReview());
-  const missing = cli('review-result');
+    namedChecks: [{ name, command, status: 'passed', exitCode: 0, evidence: 'Author verification' }] });
+  const start = cli('implement', { skipReview: true });
+  const first = cli('review-result');
+  const missing = cli('save-review', { ...textReview(), ticket: first.ticket });
   assert.equal(missing.status, 'incomplete');
   assert.equal(missing.checks.find(row => row.description === '原始需求逐项核对').status, 'blocked');
-  const invocation = JSON.parse(readFileSync(join(reviewer.env.CODEX_HOME, 'invocation.json'), 'utf8'));
-  assert.match(invocation.prompt, /本次实施明确跳过计划评审/);
-  assert.deepEqual(JSON.parse(reviewText(invocation.prompt, 'skippedPlanReview')), {
-    runId: start.runId, planVersion: 1, workspaceHash: start.beforeHash,
-  });
+  assert.equal(first.skippedPlanReview.runId, start.id);
   assert.equal(missing.projectCheckReview.missing[0].name, name);
+  const second = cli('review-result');
   const actual = spawnSync(process.execPath, [command[1]], { cwd: root, encoding: 'utf8' });
   assert.equal(actual.status, 0, actual.stderr);
-  reviewer.reply({ ...textReview(), checks: [{ description: '原始需求逐项核对', status: 'passed',
+  observeHost(reviewer, { type: 'command', argv: command, cwd: root, exitCode: actual.status });
+  const passed = cli('save-review', { ticket: second.ticket, ...textReview(), checks: [{ description: '原始需求逐项核对', status: 'passed',
     evidence: 'The request to verify the example is in D1 and the independently observed output matches.' }],
     namedChecks: [{ name, command, status: 'passed', exitCode: 0, evidence: actual.stdout.trim() }] });
-  const passed = cli('review-result');
   assert.equal(passed.status, 'passed');
   assert.equal(passed.nextCommand, '$kit-plan');
   assert.equal(passed.namedChecks[0].evidence, 'verified example');
-  assert.equal(passed.projectCheckReview.source, 'independent-review');
+  assert.equal(passed.projectCheckReview.source, 'host-review');
   assert.equal(passed.projectCheckReview.evidence[0].author.exitCode, 0);
   assert.equal(passed.projectCheckReview.evidence[0].observed.verification, 'unverified');
   assert.equal(passed.projectCheckReview.evidence[0].reviewer.exitCode, 0);

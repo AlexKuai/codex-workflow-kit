@@ -1,18 +1,19 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { join } from 'node:path';
 import { readFileSync, readdirSync } from 'node:fs';
 import { reviewIndex, reviewText } from './review-input.mjs';
 
 // Deterministic reviewer for the copied-Kit formatter scenario. This runs in
 // the exec fixture child, with the sample project as its working directory.
-export function reviewFormatter(prompt, observed) {
-  const read = path => readFileSync(path, 'utf8');
-  const caller = readdirSync('.').filter(path => path.endsWith('.mjs'))
+export function reviewFormatter(prompt, observed, root = process.cwd()) {
+  const read = path => readFileSync(join(root, path), 'utf8');
+  const caller = readdirSync(root).filter(path => path.endsWith('.mjs'))
     .find(path => read(path).includes("format('Ada')"));
   assert.ok(caller, 'expected to find the pre-existing positional caller');
   const callerLine = read(caller).split('\n').findIndex(line => line.includes("format('Ada')")) + 1;
   const location = `${caller}:${callerLine} calls format('Ada')`;
-  if (!reviewIndex(prompt).sections.includes('delivery')) {
+  if (prompt && !reviewIndex(prompt).sections.includes('delivery')) {
     const plan = reviewText(prompt, 'plan.body');
     const findings = plan.includes('format({ value, upper })') ? [{
       id: 'F1', kind: 'defect', severity: 'medium', blocking: true, evidence: location,
@@ -24,7 +25,7 @@ export function reviewFormatter(prompt, observed) {
   }
 
   const source = read('format.mjs'), test = read('format.test.mjs'), guide = read('guide.md');
-  const rerun = spawnSync(process.execPath, ['--test', 'format.test.mjs'], { encoding: 'utf8' });
+  const rerun = spawnSync(process.execPath, ['--test', 'format.test.mjs'], { cwd: root, encoding: 'utf8', env: Object.fromEntries(Object.entries(process.env).filter(([key]) => key !== 'NODE_TEST_CONTEXT')) });
   observed({ type: 'command_execution', id: 'test', command: 'node --test format.test.mjs', exit_code: rerun.status,
     status: rerun.status === 0 ? 'completed' : 'failed', aggregated_output: rerun.stdout });
   assert.equal(rerun.status, 0, rerun.stderr || rerun.stdout);

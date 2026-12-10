@@ -1281,6 +1281,7 @@ function resultContextHash(state, focus, ticket) {
   return digest(JSON.stringify([state.plan.artifactHash, state.plan.contract, state.requirement, state.supplements,
     state.questions.filter(q => q.answer && !q.closed).map(q => [q.id, q.prompt, q.answer]),
     state.planReview?.token, focus, ticket.browserRequired, ticket.browserReview,
+    ...(ticket.hostThreadId ? [ticket.hostThreadId] : []),
     hostname(), process.platform, process.arch, process.version]));
 }
 
@@ -1311,7 +1312,7 @@ function coverageFor(root, state, workspace, ticket, focus) {
   return coverage;
 }
 
-export function beginReview(root, id, kind, { draft = false, focus = '', reviewScope, refresh = false, returnDraft = false, fromPlan, browserRequired = false, browserReview = false } = {}) {
+export function beginReview(root, id, kind, { draft = false, focus = '', reviewScope, refresh = false, returnDraft = false, fromPlan, browserRequired = false, browserReview = false, hostReview = false } = {}) {
   return updateTask(root, id, state => {
     if (state.run) throw Error('Complete or recover the active run before opening a review');
     if (draft && kind !== 'result') throw Error('Only the result review has a host review draft');
@@ -1340,12 +1341,17 @@ export function beginReview(root, id, kind, { draft = false, focus = '', reviewS
       ticket.reviewScope = scope;
       if (focus.trim()) ticket.focus = focus.trim();
     }
-    const resultFocus = refresh ? state.draft.focus : focus;
+    const resultFocus = refresh && !focus ? state.draft.focus : focus;
     if (kind === 'result') {
       if (typeof browserRequired !== 'boolean' || typeof browserReview !== 'boolean') throw Error('浏览器评审选项须为布尔值。');
       const previous = state.resultReview;
       const priorTicket = refresh && state.draft.ticket;
       ticket.coverageVersion = 1;
+      if (hostReview) {
+        if (!draft) throw Error('主会话成果评审需要草稿。');
+        Object.assign(ticket, reviewHostBinding(root, state));
+        (state.hostReviewActivity ??= []).push({ hostThreadId: ticket.hostThreadId, token: ticket.token, at: now() });
+      }
       ticket.browserRequired = browserRequired || (previous?.version === target.version && previous.browser?.required === true) ||
         priorTicket?.browserRequired === true;
       ticket.browserReview = browserReview || ticket.browserRequired || priorTicket?.browserReview === true;
@@ -1368,10 +1374,27 @@ export function beginReview(root, id, kind, { draft = false, focus = '', reviewS
     if (draft) state.draft = { phase: 'review', baseVersion: target.version, focus: resultFocus,
       ...(returnToPlan && { returnToPlan }),
       ticket, evidenceVersion: 2, coverage: coverageFor(root, state, workspace, ticket, resultFocus),
+      ...(hostReview && { commandWindow: startCommandWindow(ticket.hostThreadId) }),
       ...(state.delivery?.commandSummary && { commandSummary: state.delivery.commandSummary }),
       ...(state.delivery?.commandLog && { commandLog: state.delivery.commandLog }) };
     return returnDraft ? state.draft : ticket;
   });
+}
+
+export function currentReviewHost(root, state, ticket) {
+  const binding = reviewHostBinding(root, state);
+  return binding.hostThreadId === ticket?.hostThreadId && binding.hostSelection === ticket.hostSelection;
+}
+
+export function reviewHostBinding(root, state) {
+  const host = sessionId();
+  const dir = directory(root, ['.codex-workflow', 'sessions']);
+  const binding = host && readBinding(path.join(dir, sessionKey(host) + '.json'));
+  if (binding?.id !== state.id || process.env.CODEX_KIT_CHILD === '1' ||
+      state.runs?.some(run => run.threadId === host && run.executor !== 'host')) {
+    throw Error('请在绑定当前任务的主会话进行成果评审。');
+  }
+  return { hostThreadId: host, hostSelection: binding.selection ?? null };
 }
 
 function continueFindings(previous, issued, findings, checks, isFix) {
@@ -1406,6 +1429,7 @@ export function checkpointReviewNotes(root, id, { ticket, notesRevision, markdow
   requiredText(markdown, 'review notes');
   return updateTask(root, id, state => {
     const issued = state.draft?.ticket;
+    if (issued?.hostThreadId && !currentReviewHost(root, state, issued)) throw Error('主会话或任务绑定已变化，请用 restart-review 重新取证。');
     if (state.run || state.draft?.phase !== 'review' || !issued || !ticket ||
         Object.keys(issued).some(key => issued[key] !== ticket[key]) || snapshot(root).hash !== issued.hash) {
       throw Error('评审来源已变化，请重新核对当前票据。');
@@ -1416,6 +1440,7 @@ export function checkpointReviewNotes(root, id, { ticket, notesRevision, markdow
     if (old && markdown === old.markdown && (notesRevision === revision || notesRevision === revision - 1)) return new Unchanged(old);
     if (notesRevision !== revision) throw Error('评审笔记已更新，请读取当前笔记后重试。');
     const note = { revision: revision + 1, ticket: issued, markdown };
+    if (issued.hostThreadId) (state.hostReviewActivity ??= []).push({ hostThreadId: issued.hostThreadId, token: issued.token, at: now() });
     state.draft.notesRevision = note.revision;
     state.reviewNotes[issued.token] = note;
     return note;
@@ -1442,12 +1467,14 @@ export function reportHash(report) {
   return digest(json);
 }
 
-function reviewProjectChecks(root, input) {
+function reviewProjectChecks(root, input, requireObserved = false) {
   const { projectCheckReview: _storedSummary, ...report } = input;
   const project = projectChecksView(root);
   if (project.error) return { ...report, status: 'incomplete', projectCheckReview: { error: project.error } };
   let status = namedCheckStatus(project.checks, report.namedChecks);
-  if (status === 'passed' && report.reviewerCommandChecks?.some(check => check.lastExitCode !== null && check.lastExitCode !== 0)) status = 'failed';
+  if (status === 'passed' && report.reviewerCommandChecks?.some(check => check.verification === 'failed' ||
+      (check.lastExitCode !== null && check.lastExitCode !== 0))) status = 'failed';
+  if (requireObserved && report.reviewerCommandChecks?.some(check => check.lastExitCode === null || check.verification === 'unverified')) status = 'incomplete';
   if (!project.checks.length) return report;
   const reported = new Set((report.namedChecks ?? []).map(row => row.name));
   report.projectCheckReview = { status, missing: project.checks.filter(row => !reported.has(row.name)) };
@@ -1462,14 +1489,19 @@ export function saveHostReview(root, id, input, validate) {
   const receipt = fs.existsSync(file) ? JSON.parse(readFile(file)) : null;
   if (receipt && (!receipt.ticket || Object.keys(receipt.ticket).some(k => receipt.ticket[k] !== ticket[k]))) throw Error('评审票据已变化');
   if (!receipt && !Object.keys(fields).length) throw Error('此票据尚无待重试的正式报告');
-  const validateResult = fields => reviewProjectChecks(root, validate(fields));
+  const validateResult = fields => reviewProjectChecks(root, validate(fields), !!ticket.hostThreadId);
+  if (ticket.hostThreadId && receipt) {
+    if (receipt.reportHash !== reportHash(receipt.report)) throw Error('暂存的主评审报告校验失败，请用 restart-review 重新核实。');
+    if (Object.keys(fields).length && receipt.inputHash !== reportHash(fields)) throw Error('重试的正式报告与已暂存内容不同');
+    return saveReview(root, id, 'result', ticket, receipt.report, { hostReceipt: file, inputHash: receipt.inputHash });
+  }
   let report = validateResult(Object.keys(fields).length ? fields : receipt.report);
   if (receipt) {
     const stored = validateResult(receipt.report);
     if (!isDeepStrictEqual(stored, report)) throw Error('重试的正式报告与已暂存内容不同');
     report = stored;
   }
-  return saveReview(root, id, 'result', ticket, report, { hostReceipt: file });
+  return saveReview(root, id, 'result', ticket, report, { hostReceipt: file, inputHash: reportHash(fields) });
 }
 
 function verifyResultReviewer(state, ticket, receiptSource, report) {
@@ -1491,7 +1523,7 @@ function verifyResultReviewer(state, ticket, receiptSource, report) {
   }
 }
 
-export function saveReview(root, id, kind, ticket, report, { hostReceipt, recoveredRunId, receiptSource } = {}) {
+export function saveReview(root, id, kind, ticket, report, { hostReceipt, recoveredRunId, receiptSource, inputHash } = {}) {
   if (kind === 'result' && !hostReceipt) report = reviewProjectChecks(root, report);
   requiredText(report.markdown, 'review markdown');
   checkedItems(report.findings, 'finding');
@@ -1510,6 +1542,8 @@ export function saveReview(root, id, kind, ticket, report, { hostReceipt, recove
   }
   if (status === 'passed' && blocking) throw Error('Passed review conflicts with its findings');
   return updateTask(root, id, state => {
+    if (kind === 'result' && ticket?.hostThreadId && (!hostReceipt || state.run || receiptSource ||
+        !currentReviewHost(root, state, ticket))) throw Error('主会话或任务绑定已变化，请用 restart-review 重新取证。');
     if (hostReceipt && !state.draft) {
       const previous = state.resultReview;
       if (state.run || !previous || previous.token !== ticket.token || previous.version !== state.plan?.version ||
@@ -1538,7 +1572,7 @@ export function saveReview(root, id, kind, ticket, report, { hostReceipt, recove
     if (run && (run.action !== 'review-' + kind || (run.status !== 'running' && recoveredRunId === undefined))) {
       throw Error('An active run owns this task');
     }
-    if (kind === 'result' && (run || state.delivery?.executor === 'host' || receiptSource)) {
+    if (kind === 'result' && !ticket?.hostThreadId && (run || state.delivery?.executor === 'host' || receiptSource)) {
       verifyResultReviewer(state, ticket, receiptSource, report);
     }
     const target = subject(state, kind);
@@ -1557,6 +1591,9 @@ export function saveReview(root, id, kind, ticket, report, { hostReceipt, recove
       ? { model: run.actualModel, effort: run.actualEffort, source: 'child', threadId: run.threadId }
       : kind === 'result' && hostReceipt ? hostStageModel(state) : null;
     const review = { ...report, ...issued, status, artifact, stageModel, createdAt: now() };
+    if (kind === 'result' && issued.hostThreadId) {
+      Object.assign(review, { executor: 'host', receiptSource: 'host-review', reviewerThreadId: issued.hostThreadId });
+    }
     if (kind === 'plan' && run?.planReviewProtocol === 2) {
       if (!verifiedChild(run) || run.planReviewToken !== issued.token ||
           [state.plan.hostThreadId, state.plan.stageModel?.hostThreadId].includes(run.threadId) ||
@@ -1643,7 +1680,7 @@ export function saveReview(root, id, kind, ticket, report, { hostReceipt, recove
         const staged = JSON.parse(readFile(hostReceipt));
         review.stageModel = staged.stageModel ?? null;
         if (!isDeepStrictEqual(staged.report, report)) throw Error('正式报告已暂存，请使用原票据重试或重新开始评审');
-      } else writeJson(hostReceipt, { ticket: issued, report, stageModel });
+      } else writeJson(hostReceipt, { ticket: issued, report, stageModel, inputHash, reportHash: reportHash(report) });
     }
     const ratings = review.findings.filter(finding => finding.severity);
     if (ratings.length) {

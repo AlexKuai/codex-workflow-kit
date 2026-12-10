@@ -37,13 +37,27 @@ test('counts task-linked host turns and shared reviewer journals only once, expo
       startedAt: at(22), finishedAt: at(26), delivery: {} }], plans: [] };
   const result = await taskMetrics(dir, state);
   assert.equal(result.observed.total_tokens, 50 + 30 + 19);
-  assert.equal(result.stages['host/review-plan'].turns, 1);
-  assert.equal(result.stages['host/review-plan'].measuredResponses, 1);
+  assert.equal(result.stages['host/dispatch-review-plan'].turns, 1);
+  assert.equal(result.stages['host/dispatch-review-plan'].measuredResponses, 1);
   assert.equal(result.reviewModes['review-plan/unknown'], 2);
   assert.equal(result.reviewerThreads, 1);
   assert.equal(result.countedReviewTurns, 2);
   assert.equal(result.firstDeliveryMs, 16000);
   assert.equal(result.unavailable.length, 1);
+  const writer = journal(2, [15, 35, 60]);
+  const split = await taskMetrics(dir, { ...state, hostReviewActivity: [
+    { hostThreadId: host, token: 'review', at: at(2) }, { hostThreadId: host, token: 'review', at: at(7) },
+  ], runs: [
+    { action: 'implement', threadId: writer, turnId: '0', startedAt: at(1) },
+    { action: 'fix', threadId: writer, turnId: '2', retryOf: 'old' },
+  ], reviews: [{ kind: 'result', hostThreadId: host, createdAt: at(12), coverage: { recheck: { mode: 'incremental' } } }] });
+  assert.equal(split.workerThreads, 1);
+  assert.equal(split.stages['worker/implement'].tokens.total_tokens, 15);
+  assert.equal(split.stages['worker/fix'].tokens.total_tokens, 25);
+  assert.equal(split.stages['host/review-result'].tokens.total_tokens, 70);
+  assert.equal(split.retryTokens.total_tokens, 25);
+  assert.equal(split.observed.total_tokens, 110);
+  assert.equal(split.reviewModes['review-result/incremental'], 1);
   const other = await taskMetrics(tmpdir(), state);
   assert.equal(other.countedHostTurns, 0);
   assert.equal(other.unavailable.length, 2);

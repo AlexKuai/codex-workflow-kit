@@ -317,8 +317,10 @@ for (const interrupted of [false, true]) test('observed command failures survive
   mkdirSync(join(root, '.codex'), { recursive: true });
   const check = { name: 'unit', command: ['npm', 'test'] };
   writeFileSync(join(root, '.codex', 'kit.json'), JSON.stringify({ checks: [check] }));
-  const report = { ...noteReport, namedChecks: [{ ...check, status: 'passed', exitCode: 0, evidence: 'worker response' }] };
-  const command = { id: 'cmd', type: 'command', command: 'pwsh -Command "npm test"', exitCode: 1, status: 'failed', durationMs: 3 };
+  const report = { ...noteReport, namedChecks: [{ ...check, status: 'passed', exitCode: 0, evidence: 'worker response' }],
+    verificationRequests: [check, { name: 'unobserved', command: ['npm', 'run', 'other'] },
+      { name: 'not observed twice', commands: [check.command, check.command] }] };
+  const command = { id: 'cmd', type: 'command', cwd: root, command: 'pwsh -Command "npm test"', exitCode: 1, status: 'failed', durationMs: 3 };
   const search = { id: 'web', type: 'search' };
   const running = execute(root, id, 'implement', { skipReview: true }, { inspect, transport: async options => {
     await options.onThread('writer', { model: 'm', effort: 'low' });
@@ -337,10 +339,12 @@ for (const interrupted of [false, true]) test('observed command failures survive
       text: JSON.stringify(report), observations: [command, search] }) }));
   } else delivery = await running;
   assert.equal(delivery.namedChecks[0].exitCode, 0);
-  assert.deepEqual(delivery.commandSummary, { total: 1, failed: 1, webSearches: 1,
-    checks: [{ name: 'unit', ran: 1, lastExitCode: 1 }], failedCommands: [{ command: command.command, exitCode: 1 }] });
+  assert.equal(delivery.outcome, 'partial');
+  assert.deepEqual(delivery.verifiedRequestCommands, [[check.command]]);
+  assert.deepEqual(delivery.commandSummary, { total: 1, failed: 1, webSearches: 1, source: 'child-turn',
+    checks: [{ ...check, ran: 1, lastExitCode: 1, verification: 'conflict' }], failedCommands: [{ command: command.command, exitCode: 1 }] });
   const log = JSON.parse(readFileSync(join(taskDir(root, id), delivery.commandLog), 'utf8'));
-  assert.deepEqual(log, { webSearches: 1, commands: [{ command: command.command, exitCode: 1, status: 'failed', durationMs: 3 }] });
+  assert.deepEqual(log, { webSearches: 1, commands: [{ command: command.command, checkNames: ['unit'], exitCode: 1, status: 'failed', durationMs: 3 }] });
   assert.deepEqual(readTask(root, id).runs.at(-1).delivery.commandSummary, delivery.commandSummary);
   const draft = beginReview(root, id, 'result', { draft: true, returnDraft: true });
   assert.deepEqual(draft.commandSummary, delivery.commandSummary);
@@ -517,7 +521,11 @@ test('child review, implementation, result review and targeted fix form a manual
   const inspect = async () => ({ models: [{ id: 'example', efforts: ['low', 'medium', 'high'] }] });
   const transport = async (options) => {
     calls.push(options);
-    await options.onThread('example-thread', { model: 'example', effort: 'high' });
+    const threadId = options.writing ? 'author' : 'reviewer';
+    await options.onThread(threadId, { model: 'example', effort: 'high', approvalHost: 'native-daemon',
+      approvalPolicy: 'on-request', approvalsReviewer: 'user', previousWriterTurnId: options.priorWriter?.turnId });
+    options.onTurnSending();
+    options.onTurnAcknowledged('turn-' + calls.length);
     let report;
     if (!options.writing) {
       report = { status: 'passed', markdown: 'Reviewed sources', findings: [] };
@@ -531,7 +539,7 @@ test('child review, implementation, result review and targeted fix form a manual
         unfinished: [],
       };
     }
-    return { model: 'example', effort: 'high', text: JSON.stringify(report), threadId: 'example-thread' };
+    return { model: 'example', effort: 'high', text: JSON.stringify(report), threadId };
   };
   await execute(root, id, 'review-plan', { focus: 'Check the greeting acceptance', reviewScope: 'full' }, { inspect, transport });
   assert.equal(calls[0].writing, false);
@@ -591,6 +599,16 @@ test('child review, implementation, result review and targeted fix form a manual
   assert.equal(readTask(root, id).delivery.outcome, 'completed');
   const retried = readTask(root, id).runs.at(-1);
   assert.equal(retried.action, 'fix');
+  assert.ok(readTask(root, id).runs.every(run => Date.parse(run.finishedAt) >= Date.parse(run.startedAt)));
+  assert.equal(retried.resumedThreadId, 'author');
+  assert.equal(retried.previousWriterTurnId, 'turn-2');
+  assert.equal(retried.delivery.turnId, 'turn-3');
+  assert.ok(calls[2].prompt.startsWith('Workflow Kit writer run ' + retried.id + '\n\n'));
+  const context = JSON.parse(calls[2].prompt.split('\n\n').at(-1));
+  assert.equal(context.plan.body, revised.body);
+  assert.deepEqual(context.plan.contract, revised.contract);
+  assert.equal(context.plan.markdown, undefined);
+  assert.equal(context.previousDelivery.markdown, undefined);
   assert.equal(retried.reviewToken, restored.token);
   assert.deepEqual(retried.ids, ['R1']);
   await assert.rejects(execute(root, id, 'fix', {}, { inspect, transport }));

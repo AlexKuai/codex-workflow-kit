@@ -95,6 +95,9 @@ export async function runExec(options) {
   const cwd = await realpath(options.cwd);
   const host = await hostRecord();
   checkHostScope(host, cwd, options.writing);
+  if ((host.context.model && host.context.model !== options.model) || (host.context.effort && host.context.effort !== options.effort)) {
+    throw Error('当前主会话模型或思考强度已变化，请用 $kit-model 核对后重新派发。');
+  }
   if (options.preflightReview && !sameWorkspace(host.context.cwd, cwd)) throw Error('评审材料预检无法核实活跃主会话的项目目录。请用 $kit-resume 恢复。');
   const signals = [options.signal, options.timeoutMs === undefined ? undefined : AbortSignal.timeout(options.timeoutMs)].filter(Boolean);
   const signal = AbortSignal.any(signals);

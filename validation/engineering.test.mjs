@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { reviewFormatter } from './fixtures/engineering-reviewer.mjs';
 import { reviewerFixture } from './fixtures/reviewer.mjs';
 
 const referencePath = fileURLToPath(new URL('../.agents/skills/kit/references/engineering.md', import.meta.url));
@@ -26,7 +27,7 @@ test('the shared engineering reference covers the thirteen dimensions and scopes
   assert.match(reference, /改变行为或修复缺陷时.*改代码前运行.*改后重跑同一用例/u);
 });
 
-test('a copied Kit carries code design from plan review through host implementation, fix and independent re-review', t => {
+test('a copied Kit carries code design from plan review through independent implementation, fix and host re-review', t => {
   const root = mkdtempSync(join(tmpdir(), 'kit-engineering-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const skills = join(root, '.agents', 'skills');
@@ -78,54 +79,55 @@ test('a copied Kit carries code design from plan review through host implementat
   save(cli('$kit-revise-plan'), plan, [{ id: 'F1', decision: 'accepted', reason: 'Preserve the positional caller in display.mjs.' }]);
   assert.equal(cli('$kit-review-plan').status, 'passed');
 
-  const start = cli('$kit-implement');
-  assert.equal(start.hostExecution.executor, 'host');
-  assert.equal(start.plan.body, plan);
-  write('format.test.mjs', [
+  const testSource = [
     "import assert from 'node:assert/strict';", "import { spawnSync } from 'node:child_process';",
     "import { test } from 'node:test';", "import { format } from './format.mjs';",
     "test('preserves the caller and uppercases on request', () => {",
     "  const old = spawnSync(process.execPath, ['display.mjs'], { encoding: 'utf8' });",
     '  assert.equal(old.status, 0, old.stderr);', "  assert.equal(old.stdout.trim(), 'Ada');",
     "  assert.equal(format(0), '0');", "  assert.equal(format('Ada', { upper: true }), 'ADA');", '});', '',
-  ].join('\n'));
+  ].join('\n');
+  write('format.test.mjs', testSource);
   const testArgs = ['--test', 'format.test.mjs'];
   const before = run(...testArgs);
   assert.equal(before.status, 1, before.stderr || before.stdout);
   assert.match(before.stdout, /ERR_ASSERTION/);
   assert.match(before.stdout, /'Ada'/);
   assert.match(before.stdout, /'ADA'/);
-  write('format.mjs', [
+  rmSync(join(root, 'format.test.mjs'));
+  const implementation = [
     'export function format(value, { upper = false } = {}) {', '  const text = String(value);',
     '  return upper ? text.toUpperCase() : text;', '}', '',
-  ].join('\n'));
-  write('guide.md', "format('Ada') returns Ada.\n");
-  function finish(runId, markdown) {
+  ].join('\n');
+  function execute(action, markdown, files, options = {}) {
+    const verification = [{ description: 'node --test format.test.mjs', status: 'passed',
+      evidence: 'The original formatter failed the added uppercase regression case.' }];
+    reviewer.write({ outcome: 'completed', markdown, unfinished: [], verification,
+      deliverables: [{ id: 'D1', status: 'completed', evidence: 'format.mjs and format.test.mjs' },
+        { id: 'D2', status: 'completed', evidence: 'guide.md' }] }, files);
+    const delivery = cli(action, options);
+    assert.equal(delivery.childExecution.executor, 'independent-cli');
+    assert.deepEqual(delivery.verification, verification);
     const after = run(...testArgs);
     assert.equal(after.status, 0, after.stderr || after.stdout);
-    const verification = [{ description: 'node --test format.test.mjs', status: 'passed',
-      evidence: `Before implementation: exit ${before.status}, ERR_ASSERTION. Current run: exit ${after.status}. ${after.stdout.trim()}` }];
-    const delivery = cli('finish-write', { runId, report: { outcome: 'completed', markdown, unfinished: [], verification,
-      deliverables: [{ id: 'D1', status: 'completed', evidence: 'format.mjs and format.test.mjs' },
-        { id: 'D2', status: 'completed', evidence: 'guide.md' }] } });
-    assert.deepEqual(delivery.verification, verification);
   }
-  finish(start.runId, 'Updated the formatter and its guide.');
-  const review = cli('$kit-review-result');
-  assert.equal(review.receiptSource, 'child-response');
+  function reviewResult() {
+    const draft = cli('$kit-review-result');
+    const report = reviewFormatter(null, () => {}, root);
+    return cli('save-review', { ticket: draft.ticket, ...report });
+  }
+  execute('$kit-implement', 'Updated the formatter and its guide.', {
+    'format.mjs': implementation, 'format.test.mjs': testSource, 'guide.md': "format('Ada') returns Ada.\n",
+  });
+  const review = reviewResult();
   assert.match(review.markdown, /R1 · medium · 阻塞/);
   assert.equal(cli('context', { section: 'result-findings' }).findings.items[0].severity, 'medium');
-  const fix = cli('$kit-fix', { ids: ['R1'], reviewToken: review.token });
-  assert.equal(fix.hostExecution.executor, 'host');
-  assert.equal(fix.plan.body, plan);
-  assert.equal(fix.selectedFindings[0].id, 'R1');
-  write('guide.md', "format('Ada', { upper: true }) returns ADA.\n");
-  finish(fix.runId, 'Corrected the guide example for R1.');
-  const final = cli('$kit-review-result');
+  execute('$kit-fix', 'Corrected the guide example for R1.', { 'guide.md': "format('Ada', { upper: true }) returns ADA.\n" },
+    { ids: ['R1'], reviewToken: review.token });
+  const final = reviewResult();
   assert.equal(final.status, 'passed');
   assert.equal(final.coverage.complete, true);
-  assert.notEqual(final.reviewerThreadId, reviewer.id);
-  assert.equal(final.receiptSource, 'child-response');
+  assert.equal(final.hostThreadId, reviewer.id);
   assert.match(final.markdown, /逐文件覆盖：共 3 项，已评 3/u);
   assert.match(final.markdown, /代码文件已读 2 \/ 共 2 个/u);
   assert.deepEqual(Object.fromEntries(final.coverage.files.map(file => [file.path, file.fileRole])), {

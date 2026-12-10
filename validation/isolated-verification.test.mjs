@@ -6,10 +6,9 @@ import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { reviewerFixture, textReview } from './fixtures/reviewer.mjs';
-import { reviewText } from './fixtures/review-input.mjs';
 import { resultReviewReport } from '../.agents/skills/kit/scripts/result-review.mjs';
 import { fixtureHost } from './fixtures/host-record.mjs';
-import { beginReview, createTask, readTask, savePlan, updateTask } from '../.agents/skills/kit/scripts/store.mjs';
+import { createTask, readTask, savePlan, updateTask } from '../.agents/skills/kit/scripts/store.mjs';
 import { snapshot } from '../.agents/skills/kit/scripts/snapshot.mjs';
 import { verificationReceipts, verifyCheck, verifyDeliveryRequests } from '../.agents/skills/kit/scripts/isolated-verification.mjs';
 
@@ -66,6 +65,24 @@ function fixture(t, configured = false) {
 function declare(root, id, requests) {
   updateTask(root, id, state => Object.assign(state.delivery, { executor: 'host', verificationRequests: requests }));
 }
+
+test('only attributable native child commands authorize automatic replay in a verification copy', async t => {
+  const { root, id, hash, input, sandbox } = fixture(t);
+  const spec = { name: input.name, commands: input.commands, expectedOutput: input.expectedOutput };
+  updateTask(root, id, state => {
+    Object.assign(state.delivery, { verificationRequests: [spec], verifiedRequestCommands: [commands] });
+    state.runs[0] = { id: state.delivery.id, action: 'implement', hostThreadId: 'host', threadId: 'worker',
+      model: 'm', actualModel: 'm', effort: 'high', actualEffort: 'high' };
+  });
+  await verifyDeliveryRequests(root, id, readTask(root, id), { sandbox: () => assert.fail('unverified child cannot authorize replay') });
+  assert.equal(verificationReceipts(readTask(root, id), hash)[0].status, 'blocked');
+  updateTask(root, id, state => { state.runs[0].receiptSource = 'child-response'; });
+  await verifyDeliveryRequests(root, id, readTask(root, id), { sandbox });
+  const [verified] = verificationReceipts(readTask(root, id), hash);
+  assert.equal(verified.status, 'passed');
+  assert.equal(verified.authorization, 'delivery-journal');
+  assert.equal(verified.steps[1].expectedMatched, true);
+});
 
 test('review preflight runs journal-authorized steps with assertions and reuses the same receipt', async t => {
   const { root, id, hash, input, sandbox } = fixture(t);
@@ -141,7 +158,7 @@ test('the automatic verifier keeps the original environment blocker and an expli
 });
 
 for (const action of ['review-result', 'resume']) {
-  test(action + ' supplies the host verifier receipt to the independent reviewer before dispatch', t => {
+  test(action + ' exposes the isolated verification receipt to the host reviewer', t => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-review-preflight-'));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const skills = path.join(root, '.agents', 'skills');
@@ -161,16 +178,17 @@ for (const action of ['review-result', 'resume']) {
     cli('save-plan', { taskId, baseVersion: 0, draftId: draft.draftId, draftRevision: draft.draftRevision, markdown: 'Run suite.',
       contract: { kind: 'investigate', deliverables: [{ id: 'D1', description: 'Suite result' }],
         allowedChanges: [], excludedChanges: [], acceptanceCriteria: ['Observe the exit code'] } });
-    const start = cli('implement', { skipReview: true });
     const namedChecks = [{ ...check, status: 'passed', exitCode: 0, evidence: 'Author reported a passed suite.' }];
-    cli('finish-write', { runId: start.runId, report: { outcome: 'completed', markdown: 'Suite inspected.',
+    reviewer.write({ outcome: 'completed', markdown: 'Suite inspected.',
       deliverables: [{ id: 'D1', status: 'completed', evidence: 'Inspected project' }], unfinished: [], namedChecks,
       verification: [{ description: 'suite', status: 'passed', evidence: 'Author reported completion.' }],
-      verificationRequests: [check] } });
-    if (action === 'resume') beginReview(root, taskId, 'result', { draft: true });
-    reviewer.reply({ ...textReview(), namedChecks, checks: [{ description: '原始需求逐项核对', status: 'passed', evidence: 'The suite was requested.' }] });
+      verificationRequests: [check] });
+    assert.equal(cli('implement', { skipReview: true }).outcome, 'completed');
+    if (action === 'resume') cli('review-result');
+    const report = { ...textReview(), namedChecks, checks: [{ description: '原始需求逐项核对', status: 'passed', evidence: 'The suite was requested.' }] };
     const result = cli(action);
-    const saved = action === 'resume' ? result.recovery.review : result;
+    const opened = action === 'resume' ? result.recovery.review : result;
+    const saved = cli('save-review', { ticket: opened.ticket, ...report });
     const [receipt] = readTask(root, taskId).verifications;
     assert.equal(receipt.authorization, 'configured');
     // Only Kit and configuration exist, so the native read-only-source probe
@@ -178,9 +196,8 @@ for (const action of ['review-result', 'resume']) {
     assert.match(receipt.reason, /No writable ordinary source file/);
     assert.deepEqual(receipt.steps, []);
     assert.equal(saved.status, 'incomplete');
-    assert.deepEqual(saved.verificationOutcomes, [{ name: 'suite', receiptHash: receipt.receiptHash, status: 'blocked', exitCode: null }]);
-    const invocation = JSON.parse(fs.readFileSync(path.join(reviewer.env.CODEX_HOME, 'invocation.json'), 'utf8'));
-    assert.deepEqual(JSON.parse(reviewText(invocation.prompt, 'verifiedChecks')), [receipt]);
+    assert.deepEqual(opened.verificationOutcomes, [receipt]);
+    assert.equal(saved.verificationOutcomes[0].receiptHash, receipt.receiptHash);
   });
 }
 
