@@ -77,7 +77,7 @@ class AppServer {
     });
     this.process.ended.then(({ code, signal, error }) => {
       clearTimeout(closedOutput);
-      if (shared) this.disconnected = true;
+      if (shared && !this.failure) this.disconnected = true;
       this.stop(error ?? new Error('Codex app-server exited (' + (signal ?? code) + ').'));
     });
     const receive = line => {
@@ -88,7 +88,7 @@ class AppServer {
       } catch (error) { this.stop(error); }
     };
     if (shared) this.channel = daemonChannel(this.child, receive, error => {
-      this.disconnected = true;
+      if (!this.failure) this.disconnected = true;
       this.stop(error);
     });
     else {
@@ -205,8 +205,10 @@ class AppServer {
   }
 }
 
-function detachedBrowserReview(server, options) {
-  return options.browserReview && server.channel && (server.disconnected || options.signal?.reason?.code === 'KIT_HOST_DETACHED');
+function detachedNativeTurn(server, options) {
+  if (!server.channel || !server.threadId || !(options.writing || options.browserReview)) return false;
+  if (options.signal?.aborted) return options.signal.reason?.code === 'KIT_HOST_DETACHED';
+  return server.disconnected === true;
 }
 
 async function withServer(options, action) {
@@ -248,7 +250,7 @@ async function withServer(options, action) {
   } finally {
     clearTimeout(deadline);
     options.signal?.removeEventListener('abort', aborted);
-    if (server.failure && server.turn?.turnId && !server.turnEnded && !detachedBrowserReview(server, options)) {
+    if (server.failure && server.turn?.turnId && !server.turnEnded && !detachedNativeTurn(server, options)) {
       if (server.channel) {
         try { await server.request('turn/interrupt', server.turn, 2000); }
         catch {
@@ -294,9 +296,18 @@ export async function inspectCodex(options) {
     const model = config.model || defaultModel?.model || defaultModel?.id || null;
     // Unloaded threads expose only the last persisted settings, which can predate this turn.
     const thread = host?.thread;
-    const hostSettings = thread?.id === hostId && thread?.status?.type === 'active' &&
+    let hostSettings = thread?.id === hostId && thread?.status?.type === 'active' &&
       thread.originator !== clientName && thread.threadSource !== clientName && thread.model && thread.reasoningEffort
       ? { model: thread.model, effort: thread.reasoningEffort } : null;
+    if (!hostSettings && thread?.id === hostId && thread.originator !== clientName && thread.threadSource !== clientName &&
+        sameWorkspace(thread.cwd, options.cwd)) {
+      const record = await hostRecord(thread.path);
+      if (record?.context.model && record.context.effort && record.meta.originator !== clientName &&
+          sameWorkspace(record.context.cwd, options.cwd) &&
+          (!process.env.CODEX_SESSION_ID || !record.meta.session_id || record.meta.session_id === process.env.CODEX_SESSION_ID)) {
+        hostSettings = { model: record.context.model, effort: record.context.effort };
+      }
+    }
     const cli = info.userAgent?.split(' ')[0] ?? null;
     return { model, effort: config.model_reasoning_effort || models.find(item => item.id === model)?.defaultEffort || null,
       models, hostSettings, cli, cliPath: command[0] === process.execPath && command[1] ? command[1] : command[0],
@@ -397,8 +408,16 @@ async function activeHostContext(server, cwd, writing, requireReadScope) {
   return context;
 }
 
-async function hostApprovals(server, cwd, mode, writing, requireReadScope) {
-  const context = await activeHostContext(server, cwd, writing, requireReadScope);
+function matchHostSettings(context, options) {
+  if ((context.model && context.model !== options.model) || (context.effort && context.effort !== options.effort)) {
+    throw Error('当前主会话的模型或思考强度已变化，请用 $kit-model 核对后重新派发。');
+  }
+}
+
+async function hostApprovals(server, options, mode) {
+  const { cwd, writing, preflightReview } = options;
+  const context = await activeHostContext(server, cwd, writing, !!preflightReview);
+  matchHostSettings(context, options);
   const policy = approvalPolicy(context.approval_policy);
   const route = reviewer(context.approvals_reviewer);
   if (!policy || !route || (mode === 'auto' && route !== 'auto_review')) {
@@ -457,7 +476,8 @@ export async function withVerificationSandbox(root, cwd, sourceProbe, copyProbe,
 }
 
 async function startThread(server, options) {
-  const { cwd, writing, model, threadId, approvalMode = 'inherit' } = options;
+  const { cwd, writing, model, priorWriter, approvalMode = 'inherit' } = options;
+  let threadId = options.threadId;
   if (!['auto', 'inherit'].includes(approvalMode)) throw approvalBlocked('Unknown Codex approval mode.');
   const { config } = await server.request('config/read', { cwd });
   if (writing && config.sandbox_mode === 'read-only') throw approvalBlocked('Blocked by configured read-only sandbox.');
@@ -471,14 +491,34 @@ async function startThread(server, options) {
   const params = { cwd, runtimeWorkspaceRoots: [path.resolve(cwd)], sandbox: writing ? 'workspace-write' : 'read-only', model,
     config: stageConfig(config, options), developerInstructions: 'Execute only the assigned Workflow Kit stage in this workspace. Never invoke Kit commands, launch another Codex, delegate to other agents, or change Kit state. Ask genuine questions via request_user_input. Report any unavailable required permission.' };
   if (options.browserReview) params.developerInstructions += ' Use Playwright MCP for browser evidence. If an operation is declined or unavailable, record the block, continue only other permitted checks, and return an incomplete review. Never retry a denied operation.';
-  // Shared threads retain the daemon's originator, so persist our own source on creation.
-  if (server.channel && !threadId) params.threadSource = clientName;
   const inheritApproval = writing || options.browserReview;
-  if (inheritApproval) Object.assign(params, await hostApprovals(server, cwd, approvalMode, writing, !!options.preflightReview));
+  if (inheritApproval) Object.assign(params, await hostApprovals(server, options, approvalMode));
   else {
-    if (options.preflightReview) await activeHostContext(server, cwd, false, true);
+    if (options.preflightReview || options.authorStage) matchHostSettings(await activeHostContext(server, cwd, false, true), options);
     params.approvalPolicy = 'never';
   }
+  let previousWriterTurnId;
+  if (!threadId && priorWriter && ![process.env.CODEX_THREAD_ID, process.env.CODEX_SESSION_ID].includes(priorWriter.threadId) &&
+      priorWriter.approvalHost === (server.channel ? 'native-daemon' : 'private-stdio') &&
+      isDeepStrictEqual(approvalPolicy(priorWriter.approvalPolicy), params.approvalPolicy) &&
+      (!inheritApproval || reviewer(priorWriter.approvalsReviewer) === params.approvalsReviewer)) {
+    // Only the archived author of this delivery is eligible. Check the last
+    // native turn before attaching and record the predecessor for recovery.
+    const reply = await server.request('thread/read', { threadId: priorWriter.threadId, includeTurns: true })
+      .catch(error => { if (error.code !== 'THREAD_NOT_FOUND') throw error; });
+    const thread = reply?.thread;
+    if (thread && thread.id === priorWriter.threadId && samePath(thread.cwd, cwd) &&
+        (server.channel ? thread.threadSource : thread.originator) === clientName) {
+      if (thread.turns?.some(turn => turn.status === 'inProgress')) throw Error('原写入线程仍有活动回合，请先核对。');
+      const last = thread.turns?.at(-1);
+      if (last?.id === priorWriter.turnId && last.status === 'completed') {
+        threadId = thread.id;
+        previousWriterTurnId = last.id;
+      }
+    }
+  }
+  // Shared threads retain the daemon's originator, so persist our own source on creation.
+  if (server.channel && !threadId) params.threadSource = clientName;
   const started = threadId
     ? await server.request('thread/resume', { ...params, threadId, excludeTurns: true })
     : await server.request('thread/start', params);
@@ -518,7 +558,7 @@ async function startThread(server, options) {
       throw approvalBlocked('The child has no available Playwright MCP browser tools (' + status + ', ' + Object.keys(active[0]?.tools ?? {}).length + ' advertised).');
     }
   }
-  return started;
+  return { ...started, previousWriterTurnId };
 }
 
 function observedItem(item, browserReview) {
@@ -530,8 +570,8 @@ function observedItem(item, browserReview) {
   return commandObservation(item);
 }
 
-// Write stages always start a dedicated, fresh thread. Read its journal without
-// resuming it or issuing another turn, even if the first acknowledgement was lost.
+// Read the journal without issuing a turn. A fix on a reused writer must be
+// distinguishable from that thread's previous, already delivered response.
 export async function readChildTurn(options) {
   options = { ...options, cwd: realpathSync.native(options.cwd) };
   const { threadId, turnId, cwd } = options;
@@ -545,12 +585,26 @@ export async function readChildTurn(options) {
         !Array.isArray(thread.turns)) throw new Error('Cannot verify child thread history for this workspace.');
     if (!thread.turns.length) return { status: 'empty' };
     let turn;
+    const issuedByWriter = item => options.writerRunId && item.items?.some(message =>
+      message.type === 'userMessage' && message.content?.some(part => part.type === 'text' &&
+        part.text?.startsWith('Workflow Kit writer run ' + options.writerRunId + '\n\n')));
     if (options.review) {
       const active = thread.turns.find(item => item.status === 'inProgress');
       if (active) return { turnId: active.id, status: active.status };
       turn = turnId ? thread.turns.find(item => item.id === turnId) : thread.turns.at(-1);
+    } else if (options.previousTurnId) {
+      const prior = thread.turns.findIndex(item => item.id === options.previousTurnId);
+      if (prior < 0) throw Error('Cannot verify the previous writer turn.');
+      const later = thread.turns.slice(prior + 1);
+      if (!later.length) return { status: 'empty' };
+      const matches = later.filter(turnId ? item => item.id === turnId : issuedByWriter);
+      if (matches.length === 1) [turn] = matches;
+      if (!turn && later.some(item => item.status === 'inProgress')) return { status: 'inProgress' };
     } else if (thread.turns.length === 1) {
       [turn] = thread.turns;
+    } else if (turnId) {
+      // An archived implementation may be read after its thread hosted fixes.
+      turn = thread.turns.find(item => item.id === turnId && issuedByWriter(item));
     }
     if (!turn?.id || (turnId && turn.id !== turnId)) {
       throw new Error('Child thread history does not match the interrupted run.');
@@ -559,7 +613,9 @@ export async function readChildTurn(options) {
     const observations = (turn.items ?? []).map(item => observedItem(item, options.browserReview)).filter(item => item?.id &&
       (item.type === 'search' ? turn.status === 'completed' :
         item.exitCode !== null || ['completed', 'failed', 'declined'].includes(item.status)));
-    return { turnId: turn.id, status: turn.status, text, ...(observations.length ? { observations } : {}) };
+    return { turnId: turn.id, status: turn.status, text,
+      ...(options.previousTurnId && !turnId && { writerRunId: options.writerRunId }),
+      ...(observations.length ? { observations } : {}) };
   });
 }
 
@@ -578,7 +634,8 @@ export async function runCodex(options) {
     server.threadId = threadId;
     const details = { model: started.model, effort: started.reasoningEffort ?? options.effort,
       approvalHost: server.channel ? 'native-daemon' : 'private-stdio',
-      approvalPolicy: started.approvalPolicy, approvalsReviewer: started.approvalsReviewer };
+      approvalPolicy: started.approvalPolicy, approvalsReviewer: started.approvalsReviewer,
+      ...(started.previousWriterTurnId && { previousWriterTurnId: started.previousWriterTurnId }) };
     await options.onThread?.(threadId, details);
     let text;
     let complete;
@@ -711,7 +768,7 @@ export async function runCodex(options) {
         // The human's native client sends the decision directly. A resolved
         // notification may also mean cancellation, so never turn it into a grant.
         await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
-        if (entry.status === 'pending' && !detachedBrowserReview(server, options)) approvalEvent(entry, 'withdrawn', 'The native approval connection ended.');
+        if (entry.status === 'pending' && !detachedNativeTurn(server, options)) approvalEvent(entry, 'withdrawn', 'The native approval connection ended.');
         signal.throwIfAborted();
       }
       if (method === 'item/tool/requestUserInput' && p.threadId === threadId && options.onQuestions) {

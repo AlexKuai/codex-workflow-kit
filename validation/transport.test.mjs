@@ -82,6 +82,15 @@ for (const [scenario, expected] of [['live-host', { model:'host-model',effort:'x
   });
 }
 
+test('an active native turn supplies the current model when the CLI has only unloaded host metadata', async t => {
+  const { options, host, messages } = await setup(t, 'normal');
+  host.write({ settings: { ...host.context, model: 'second', effort: 'high' } });
+  assert.deepEqual((await inspectCodex(options)).hostSettings, { model: 'second', effort: 'high' });
+  host.write({ settings: { ...host.context, model: 'second', effort: 'low' } });
+  await assert.rejects(runCodex({ ...options, writing: true }), /思考强度/);
+  assert.ok(!(await messages()).some(row => row.method === 'turn/start'));
+});
+
 test('review requests read-only isolation, forwards real answers and reads the completed item', async t => {
   const { options, messages } = await setup(t, 'questions');
   const started = [];
@@ -236,6 +245,41 @@ test('manual and never host settings override machine defaults on a writing chil
   assert.equal(thread.approvalsReviewer, 'user');
 });
 
+test('only a finished writer turn with the same active approval settings is reused for a fix', async t => {
+  for (const [scenario, turnId, reviewer, method] of [
+    ['normal', 'kit-turn', 'auto_review', 'thread/resume'],
+    ['normal', 'kit-turn', 'user', 'thread/start'],
+    ['normal', 'different-turn', 'auto_review', 'thread/start'],
+    ['foreign', 'kit-turn', 'auto_review', 'thread/start'],
+    ['multi-turn-busy', 'kit-turn', 'auto_review', null],
+  ]) {
+    const { options, messages } = await setup(t, scenario);
+    const priorWriter = { threadId: 'kit-thread', turnId, approvalHost: 'private-stdio',
+      approvalPolicy: 'on-request', approvalsReviewer: reviewer };
+    let actual;
+    const attempt = runCodex({ ...options, writing: true, priorWriter, onThread: (_, details) => { actual = details; } });
+    if (method) await attempt;
+    else await assert.rejects(attempt, /活动回合/);
+    const starts = (await messages()).filter(row => ['thread/start', 'thread/resume'].includes(row.method));
+    assert.deepEqual(starts.map(row => row.method), method ? [method] : []);
+    assert.equal(actual?.previousWriterTurnId, method === 'thread/resume' ? turnId : undefined);
+  }
+});
+
+test('writer history attributes a lost acknowledgement only to the run that issued the fix', async t => {
+  const { options, messages } = await setup(t, 'writer-history');
+  const initial = await readChildTurn({ ...options, threadId: 'kit-thread', turnId: 'implementation', writerRunId: 'implementation-id' });
+  assert.equal(initial.text, 'implementation receipt');
+  const previous = { ...options, threadId: 'kit-thread', previousTurnId: 'implementation' };
+  const result = await readChildTurn({ ...previous, writerRunId: 'repair-id' });
+  assert.equal(result.text, 'repair receipt');
+  assert.equal(result.writerRunId, 'repair-id');
+  assert.equal(result.turnId, 'repair');
+  await assert.rejects(readChildTurn({ ...previous, writerRunId: 'unrelated' }), /history does not match/);
+  await assert.rejects(readChildTurn({ ...previous, turnId: 'implementation' }), /history does not match/);
+  assert.ok(!(await messages()).some(row => row.method === 'turn/start'));
+});
+
 test('dispatch journal distinguishes pre-send failure, lost response, and acknowledged turn', async t => {
   for (const scenario of ['journal-failed', 'lost-ack', 'approved']) {
     const { options, messages } = await setup(t, scenario);
@@ -363,6 +407,28 @@ test('closing a review host detaches the daemon turn and explicit cancellation i
     assert.equal(wire.filter(m => m.method === 'turn/start').length, 1);
     assert.equal(wire.filter(m => m.method === 'turn/interrupt').length, detach ? 0 : 1);
     assert.ok(!wire.some(m => m.id === 44 && m.result));
+  }
+});
+
+test('a pending native writer stays attached to the daemon after host or proxy loss; cancellation and timeout still interrupt it', async t => {
+  for (const mode of ['detach', 'disconnect', 'cancel', 'timeout']) {
+    const { options, messages } = await setup(t, mode === 'disconnect' ? 'native-writer-disconnect' : 'native-cancel');
+    const stop = new AbortController();
+    const approvals = [];
+    const detached = ['detach', 'disconnect'].includes(mode);
+    await assert.rejects(runCodex({ ...options, writing: true, signal: stop.signal, timeoutMs: 6000,
+      onApproval: event => {
+        approvals.push(event);
+        if (event.status === 'pending' && ['detach', 'cancel'].includes(mode)) {
+          const reason = mode === 'detach' ? Object.assign(Error('Host closed'), { code: 'KIT_HOST_DETACHED' }) : Error('User cancelled run');
+          setImmediate(() => stop.abort(reason));
+        }
+      } }));
+    assert.deepEqual(approvals.map(e => e.status), detached ? ['pending'] : ['pending', 'withdrawn'], mode);
+    const wire = await messages();
+    assert.equal(wire.filter(m => m.method === 'turn/start').length, 1, mode);
+    assert.equal(wire.filter(m => m.method === 'turn/interrupt').length, detached ? 0 : 1, mode);
+    assert.ok(!wire.some(m => m.id === 13 && (m.result || m.error)), mode);
   }
 });
 

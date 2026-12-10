@@ -7,7 +7,7 @@ import { deliveryRanCommands, userAuthorizedVerification } from './host-commands
 import { projectChecks, projectChecksView } from './named-checks.mjs';
 import { verificationSpec } from './delivery-report.mjs';
 import { snapshot } from './snapshot.mjs';
-import { reportHash, Unchanged, updateBoundTask } from './store.mjs';
+import { reportHash, Unchanged, updateBoundTask, verifiedChild } from './store.mjs';
 import { withVerificationSandbox } from './transport.mjs';
 
 const maxBytes = 64 * 1024 * 1024;
@@ -28,6 +28,8 @@ function authorization(root, state, spec, checks, host) {
   const run = state.runs?.findLast(item => item.id === state.delivery.id);
   const matches = check => check.name === spec.name && spec.commands.length === 1 && isDeepStrictEqual(check.command, spec.commands[0]);
   if (checks.some(matches) && run?.projectChecks?.some(matches)) return 'configured';
+  if (verifiedChild(run) && ['child-response', 'child-history', 'saved-response'].includes(run.receiptSource) &&
+      state.delivery.verifiedRequestCommands?.some(commands => isDeepStrictEqual(commands, spec.commands))) return 'delivery-journal';
   if (deliveryRanCommands(root, run, spec.commands)) return 'delivery-journal';
   if (userAuthorizedVerification(root, host, spec)) return 'current-user';
   return null;
@@ -82,7 +84,7 @@ function sameRequest(item, spec) {
 }
 
 export function verificationReceipts(state, workspaceHash, checks = []) {
-  const requests = state.delivery?.executor === 'host' && state.delivery.planVersion === state.plan?.version ?
+  const requests = state.delivery && state.delivery.planVersion === state.plan?.version ?
     state.delivery.verificationRequests ?? [] : [];
   const pending = new Set(requests);
   const results = (state.verifications ?? []).flatMap(item => {
@@ -232,7 +234,7 @@ export async function verifyCheck(root, id, input, { sandbox = withVerificationS
 export async function verifyDeliveryRequests(root, id, state, options = {}) {
   const delivery = state.delivery;
   if (state.run || (state.draft && state.draft.phase !== 'review') || state.questions.some(q => !q.closed && q.answer == null) ||
-      delivery?.executor !== 'host' || delivery.cancelled || delivery.planVersion !== state.plan?.version ||
+      !delivery || delivery.cancelled || delivery.planVersion !== state.plan?.version ||
       !delivery.verificationRequests?.length || projectChecksView(root).error) return;
   for (const request of delivery.verificationRequests) {
     options.signal?.throwIfAborted();

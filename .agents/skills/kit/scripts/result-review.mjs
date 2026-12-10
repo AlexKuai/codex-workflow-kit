@@ -113,15 +113,15 @@ export function resultReviewReport(input, run, observations = [], root, task) {
   const browser = report.browser;
   const events = (observations ?? []).filter(event => event.type === 'playwright');
   const claimedTools = browser.tool?.match(/browser_[a-z0-9_]+/g) ?? [];
-  const witnessed = run.browserReview && claimedTools.length && claimedTools.every(tool =>
+  const witnessed = (run.hostReview || run.browserReview) && claimedTools.length && claimedTools.every(tool =>
     !['browser_install', 'browser_close'].includes(tool) &&
     events.findLast(event => event.tool === tool)?.status === 'completed');
   let reason;
   const approval = approvalReason(run, observations);
   if (approval) reason = '本轮评审受审批阻塞：' + approval;
-  else if (run.browserRequired && !browser.required) reason = '本轮要求浏览器验收，缺少独立评审线程的场景结果。';
+  else if (run.browserRequired && !browser.required) reason = '本轮要求浏览器验收，缺少评审者的场景结果。';
   else if (browser.required && ['passed', 'failed'].includes(browser.status) && !witnessed) {
-    reason = '独立评审线程没有与报告相符的 Playwright MCP 工具完成记录。';
+    reason = (run.hostReview ? '当前主会话' : '独立评审线程') + '没有与报告相符的 Playwright MCP 工具完成记录。';
   }
   if (reason) {
     report.status = 'incomplete';

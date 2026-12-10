@@ -1,6 +1,6 @@
 ---
 name: kit-review-plan
-description: Codex 工作流 Kit 的 $kit-review-plan 入口。由独立 Codex CLI 只读评审当前计划，解答待决问题后保存意见。
+description: Codex 工作流 Kit 的 $kit-review-plan 入口。由新的独立 Codex CLI 线程只读评审当前计划，解答待决问题后保存意见。
 ---
 
 # $kit-review-plan [关注点]

@@ -6,8 +6,9 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { execute } from '../.agents/skills/kit/scripts/runner.mjs';
-import { createTask, savePlan, updateTask } from '../.agents/skills/kit/scripts/store.mjs';
-import { finishHostWrite, startHostWrite } from '../.agents/skills/kit/scripts/host-write.mjs';
+import { createTask, readTask, savePlan, taskDir, updateTask } from '../.agents/skills/kit/scripts/store.mjs';
+import { openHostReview, submitHostReview } from '../.agents/skills/kit/scripts/host-review.mjs';
+import { compactOutput, contextView } from '../.agents/skills/kit/scripts/output-view.mjs';
 import { preflightReviewMaterials, publishReviewMaterials, readReviewMaterial, verifyReviewMaterials } from '../.agents/skills/kit/scripts/review-materials.mjs';
 import { reviewIndex, reviewText } from './fixtures/review-input.mjs';
 
@@ -36,7 +37,7 @@ test('review material rejects replacement, malformed page requests and other tic
   assert.throws(() => verifyReviewMaterials(root, run, ticket), /指纹/);
 });
 
-test('indexed plan and repeat-fix result prompts stay bounded with 720 plan lines and 240 changed files', async t => {
+test('independent plan prompts and repeated host result review receipts stay bounded with 720 plan lines and 240 changed files', async t => {
   const root = directory(t);
   const host = 'material-budget-host', model = 'm', effort = 'low';
   const previous = process.env.CODEX_THREAD_ID;
@@ -49,61 +50,56 @@ test('indexed plan and repeat-fix result prompts stay bounded with 720 plan line
     allowedChanges: files, excludedChanges: [], acceptanceCriteria: ['Every entry matches its source.'] };
   savePlan(root, id, { baseVersion: 0, markdown: body, contract });
   updateTask(root, id, state => { state.supplements = ['Include the final catalog entry.']; });
-  const prompts = [];
+  let planPrompt;
   const inspect = async () => ({ models: [{ id: model, efforts: [effort] }], hostSettings: { model, effort } });
+  await execute(root, id, 'review-plan', {}, { inspect, transport: async o => {
+    planPrompt = o.prompt;
+    await o.onThread('reader', { model, effort });
+    assert.ok(o.schema.properties.findings.items.required.includes('severity'));
+    return { model, effort, threadId: 'reader', text: JSON.stringify({ status: 'passed', markdown: 'Read all design steps.', findings: [] }) };
+  } });
+  const { materials, binding } = reviewIndex(planPrompt);
+  assert.deepEqual(JSON.parse(readFileSync(materials.file, 'utf8')).binding, binding);
+  assert.ok(Buffer.byteLength(planPrompt) <= 3200);
+  assert.ok(!planPrompt.includes('Plan line 720'));
+  assert.equal(reviewText(planPrompt, 'plan.body'), body);
+  assert.deepEqual(JSON.parse(reviewText(planPrompt, 'plan.contract')), contract);
+  const tail = spawnSync(process.execPath, [materials.reader, materials.file, materials.sha256, 'plan.body', String(body.length - 55)], { encoding: 'utf8' });
+  assert.equal(tail.status, 0, tail.stderr);
+  assert.equal(JSON.parse(tail.stdout).text, body.slice(-55));
+
   const coverage = files.map(path => ({ path, fileRole: 'non-code', status: 'reviewed', evidence: 'Read ' + path }));
   const check = { description: 'Verify catalog', status: 'passed', evidence: 'Read all catalog entries.' };
   const finding = { id: 'R1', kind: 'defect', severity: 'medium', blocking: true,
-    description: 'Correct the first entry.', evidence: 'entry-000.txt differs from the source.' };
+    paths: [files[0]], description: 'Correct the first entry.', evidence: 'entry-000.txt differs from the source.' };
   const browser = { required: false, status: 'not-applicable', reason: 'Plain text entries.', scenarios: [] };
-  const review = (action, report) => execute(root, id, action, {}, { inspect, transport: async o => {
-    prompts.push(o.prompt);
-    await o.onThread('reader-' + prompts.length, { model, effort });
-    assert.ok(o.schema.properties.findings.items.required.includes('severity'));
-    return { model, effort, threadId: 'reader-' + prompts.length, text: JSON.stringify(report) };
-  } });
-  await review('review-plan', { status: 'passed', markdown: 'Read all design steps.', findings: [] });
-  let fixOptions;
+  let prior;
   for (let revision = 0; revision <= 2; revision++) {
-    const { runId } = startHostWrite(root, id, revision ? 'fix' : 'implement', fixOptions);
-    for (const file of revision ? files.slice(0, 1) : files) writeFileSync(join(root, file), 'Catalog revision ' + revision);
-    finishHostWrite(root, id, { runId, report: { markdown: 'Published catalog revision ' + revision, outcome: 'completed',
-      deliverables: [{ id: 'D1', status: 'completed', evidence: files.join(', ') }], verification: [check], unfinished: [] } });
-    const result = await review('review-result', { status: revision < 2 ? 'changes-requested' : 'passed',
-      markdown: 'Read the refreshed catalog.', findings: revision < 2 ? [finding] : [], coverage, checks: [check], browser });
-    fixOptions = { ids: ['R1'], reviewToken: result.token };
+    const action = revision ? 'fix' : 'implement';
+    const options = prior ? { ids: ['R1'], reviewToken: prior.token } : {};
+    await execute(root, id, action, options, { inspect, transport: async o => {
+      const threadId = 'writer-' + revision;
+      await o.onThread(threadId, { model, effort });
+      for (const file of revision ? files.slice(0, 1) : files) writeFileSync(join(root, file), 'Catalog revision ' + revision);
+      return { model, effort, threadId, text: JSON.stringify({ markdown: 'Published catalog revision ' + revision, outcome: 'completed',
+        deliverables: [{ id: 'D1', status: 'completed', evidence: files.join(', ') }], verification: [check], unfinished: [], verificationRequests: [] }) };
+    } });
+    const draft = await openHostReview(root, id);
+    assert.notEqual(draft.ticket.token, prior?.token);
+    assert.match(draft.delivery.markdown, new RegExp('revision ' + revision));
+    if (revision) assert.equal(draft.previousFindings[0].id, 'R1');
+    const receipt = compactOutput('review-result', draft);
+    assert.ok(Buffer.byteLength(JSON.stringify(receipt)) <= 4400);
+    assert.equal(receipt.coverage.total, files.length);
+    const state = readTask(root, id), dir = taskDir(root, id);
+    const paths = [1, 81, 161].flatMap(start =>
+      contextView(state, dir, { ...receipt.detail, start, count: 80 }).items.map(row => row.path));
+    assert.deepEqual(paths.sort(), files);
+    const checks = revision === 2 ? [check, { description: '复核 R1', status: 'passed', evidence: 'Read the repaired first entry.' }] : [check];
+    prior = submitHostReview(root, id, { ticket: draft.ticket, status: revision === 2 ? 'passed' : 'changes-requested',
+      markdown: 'Read the refreshed catalog.', findings: revision === 2 ? [] : [finding], checks, browser, coverage });
   }
-  // Complete prompts measured on 13c0afa with the same fixture and transport.
-  // Absolute installation paths can vary across supported runners.
-  for (const [label, prompt, previousBytes, budget] of [
-    ['plan', prompts[0], 104463, 3200], ['result after two fixes', prompts.at(-1), 222826, 4400],
-  ]) {
-    const { materials, binding } = reviewIndex(prompt);
-    const raw = JSON.parse(readFileSync(materials.file, 'utf8'));
-    assert.deepEqual(raw.binding, binding);
-    const promptBytes = Buffer.byteLength(prompt);
-    t.diagnostic(label + ': previous prompt ' + previousBytes + ' bytes, indexed prompt ' + promptBytes + ', budget ' + budget);
-    assert.ok(promptBytes <= budget, label + ' used ' + promptBytes + ' bytes');
-    assert.ok(promptBytes < previousBytes / 10);
-    assert.ok(!prompt.includes('Plan line 720'));
-    assert.equal(reviewText(prompt, 'plan.body'), body);
-    assert.deepEqual(JSON.parse(reviewText(prompt, 'plan.contract')), contract);
-    const tail = spawnSync(process.execPath, [materials.reader, materials.file, materials.sha256, 'plan.body', String(body.length - 55)], { encoding: 'utf8' });
-    assert.equal(tail.status, 0, tail.stderr);
-    assert.equal(JSON.parse(tail.stdout).text, body.slice(-55));
-  }
-  const result = prompts.at(-1);
-  const protocol = result.match(/先完整读取成果评审协议：([^\r\n]+)/)?.[1];
-  assert.match(readFileSync(protocol, 'utf8'), /coverage\.files/);
-  assert.match(result, /涉及文档、示例、配置、二进制或混合交付时，读取交付物取证规则：[^\n]+deliverables\.md/);
-  assert.match(result, /涉及网页场景或票据要求浏览器验收时，读取浏览器协议：[^\n]+browser\.md/);
-  assert.match(result, /涉及代码调查、设计、修改或修复时，先读取[^\n]+engineering\.md/);
-  assert.match(result, /设计遗漏或过度设计至少为 medium。单独判断 blocking/);
-  assert.match(reviewText(result, 'delivery.markdown'), /revision 2/);
-  assert.equal(JSON.parse(reviewText(result, 'previousFindings'))[0].id, 'R1');
-  assert.deepEqual(JSON.parse(reviewText(result, 'coverage.files')).map(row => row.path).sort(), files);
-  assert.match(reviewText(prompts[1], 'delivery.markdown'), /revision 0/);
-  assert.notEqual(reviewIndex(result).binding.ticket, reviewIndex(prompts[1]).binding.ticket);
+  assert.equal(prior.status, 'passed');
 });
 
 test('independent reader checks the actual bytes and retries only a missing layout', async t => {

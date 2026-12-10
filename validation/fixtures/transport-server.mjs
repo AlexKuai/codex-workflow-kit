@@ -77,6 +77,19 @@ for await (const line of createInterface({ input: endpoint.input })) {
           turns: [{ id: 'old', status: 'failed', items: [] }, { id: turnId, status: scenario === 'multi-turn-busy' ? 'inProgress' : 'completed', items: [] }] } });
         break;
       }
+      if (scenario === 'writer-history') {
+        reply({ thread: { id: params.threadId, cwd: process.cwd(), originator: 'codex-workflow-kit', turns: [
+          { id: 'implementation', status: 'completed', items: [
+            { type: 'userMessage', content: [{ type: 'text', text: 'Workflow Kit writer run implementation-id\n\nWrite the greeting' }] },
+            { type: 'agentMessage', phase: 'final_answer', text: 'implementation receipt' },
+          ] },
+          { id: 'repair', status: 'completed', items: [
+            { type: 'userMessage', content: [{ type: 'text', text: 'Workflow Kit writer run repair-id\n\nFix the greeting' }] },
+            { type: 'agentMessage', phase: 'final_answer', text: 'repair receipt' },
+          ] },
+        ] } });
+        break;
+      }
       reply({ thread: { id: params.threadId, cwd: process.cwd(), model: 'host-model', reasoningEffort: 'xhigh',
       ...(params.includeTurns ? { turns: [{id: turnId, status: 'completed', items: [
         {type: 'agentMessage', phase: 'final_answer', text: '{"ok":true}'}, ...(browser ? [browserItem] : []),
@@ -159,7 +172,8 @@ for await (const line of createInterface({ input: endpoint.input })) {
         if (scenario === 'native-conflict') send({ ...req, params: { ...req.params, command: 'other-command' } });
         notify('serverRequest/resolved', { threadId:'foreign', requestId:id });
         notify('serverRequest/resolved', { turnId:'foreign', requestId:id });
-        if (scenario !== 'native-cancel') setTimeout(() => {
+        if (scenario === 'native-writer-disconnect') setTimeout(() => process.exit(7), 85);
+        else if (scenario !== 'native-cancel') setTimeout(() => {
           notify('serverRequest/resolved', { requestId: id });
           if (scenario !== 'native-withdraw') notify('item/completed', { item: { id:itemId,
             type:file ? 'fileChange' : 'commandExecution', status:scenario === 'native-deny' ? 'declined' : 'completed' } });

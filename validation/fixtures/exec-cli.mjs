@@ -44,8 +44,23 @@ if (args[0] === 'sandbox') {
   if (mode === 'bad-jsonl') console.log('{');
   send({ type: 'item.completed', item: { type: 'agent_message', text: 'intermediate message' } });
   let receipt = '{"answer":"final"}';
-  if (mode === 'review-report') receipt = fs.readFileSync(path.join(process.env.CODEX_HOME, 'review.json'), 'utf8');
-  if (mode === 'engineering-review') {
+  const writingStage = Object.hasOwn(JSON.parse(fs.readFileSync(flag('--output-schema'), 'utf8')).properties ?? {}, 'outcome');
+  if (mode === 'review-report' && !writingStage) receipt = fs.readFileSync(path.join(process.env.CODEX_HOME, 'review.json'), 'utf8');
+  const writerFixture = path.join(process.env.CODEX_HOME, 'writer-fixture.json');
+  if (writingStage && fs.existsSync(writerFixture)) {
+    const { files, modes, report } = JSON.parse(fs.readFileSync(writerFixture, 'utf8'));
+    for (const [name, content] of Object.entries(files)) {
+      const destination = path.resolve(cwd, name);
+      if (!destination.startsWith(cwd + path.sep)) throw Error('Invalid fixture path');
+      if (content === null) fs.unlinkSync(destination);
+      else {
+        fs.mkdirSync(path.dirname(destination), { recursive: true });
+        fs.writeFileSync(destination, content);
+      }
+    }
+    for (const [name, mode] of Object.entries(modes)) fs.chmodSync(path.join(cwd, name), mode);
+    receipt = JSON.stringify(report);
+  } else if (mode === 'engineering-review') {
     const { reviewFormatter } = await import('./engineering-reviewer.mjs');
     receipt = JSON.stringify(reviewFormatter(prompt, item => send({ type: 'item.completed', item })));
   }

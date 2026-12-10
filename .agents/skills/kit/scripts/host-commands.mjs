@@ -39,7 +39,7 @@ function* records(fd, start, end) {
   if (length) throw Error('incomplete journal record');
 }
 
-function readWindow(root, cursor, checks = []) {
+export function readHostObservations(root, cursor, checks = []) {
   if (!cursor) return null;
   let fd;
   try {
@@ -54,15 +54,38 @@ function readWindow(root, cursor, checks = []) {
     if (first?.type !== 'session_meta' || first.payload?.id !== cursor.threadId ||
         !sameCommandWorkspace(first.payload.cwd, root)) return null;
     const completed = new Map();
+    const browserCalls = new Map();
     const end = Date.now();
     for (const { type, payload } of records(fd, cursor.offset, size)) {
       if (type === 'session_meta') return null;
+      // Some native journals emit paired legacy MCP events instead of TurnItem.
+      // Both records must be in this window and refer to the same tool call.
+      if (type === 'event_msg' && payload?.invocation?.server === 'playwright' &&
+          /^browser_[a-z0-9_]+$/.test(payload.invocation.tool) && typeof payload.call_id === 'string' &&
+          (!payload.thread_id || payload.thread_id === cursor.threadId)) {
+        const id = payload.call_id, tool = payload.invocation.tool;
+        if (payload.type === 'mcp_tool_call_begin') browserCalls.set(id, tool);
+        if (payload.type === 'mcp_tool_call_end' && browserCalls.get(id) === tool) {
+          browserCalls.delete(id);
+          const ok = payload.result?.Ok;
+          completed.set(id, { type: 'playwright', id, tool,
+            status: ok && !ok.isError && !ok.is_error ? 'completed' : 'failed',
+            receipt: { completedAtMs: end } });
+        }
+      }
       const item = payload?.item;
-      if (type !== 'event_msg' || payload.type !== 'item_completed' || item?.type !== 'CommandExecution' ||
+      if (type !== 'event_msg' || payload.type !== 'item_completed' ||
           payload.thread_id !== cursor.threadId || !Number.isSafeInteger(payload.started_at_ms) ||
           !Number.isSafeInteger(payload.completed_at_ms) || payload.started_at_ms < cursor.started ||
           payload.completed_at_ms < payload.started_at_ms || payload.completed_at_ms > end ||
-          !sameCommandWorkspace(item.cwd, root) || typeof item.id !== 'string' || !item.id ||
+          typeof item?.id !== 'string' || !item.id) continue;
+      if (item.type === 'McpToolCall' && item.server === 'playwright' && /^browser_[a-z0-9_]+$/.test(item.tool)) {
+        completed.set(item.id, { type: 'playwright', id: item.id, tool: item.tool,
+          status: item.status === 'completed' && item.result && !item.error && !item.result.isError && !item.result.is_error ? 'completed' : 'failed',
+          receipt: { completedAtMs: payload.completed_at_ms } });
+        continue;
+      }
+      if (item.type !== 'CommandExecution' || !sameCommandWorkspace(item.cwd, root) ||
           !Array.isArray(item.command) || !item.command.length || !item.command.every(arg => typeof arg === 'string') ||
           !['completed', 'failed'].includes(item.status) || !Number.isSafeInteger(item.exit_code)) continue;
       const seconds = item.duration?.secs, nanos = item.duration?.nanos;
@@ -80,7 +103,7 @@ function readWindow(root, cursor, checks = []) {
 }
 
 export function closeCommandWindow(root, run) {
-  const observed = readWindow(root, run.commandWindow, run.projectChecks);
+  const observed = readHostObservations(root, run.commandWindow, run.projectChecks);
   (run.commandWindows ??= []).push(observed);
   delete run.commandWindow;
 }
@@ -146,7 +169,7 @@ export function userAuthorizedVerification(root, host, spec) {
 }
 
 export function hostCommandEvidence(root, run, rows) {
-  const windows = [...(run.commandWindows ?? []), readWindow(root, run.commandWindow, run.projectChecks)];
+  const windows = [...(run.commandWindows ?? []), readHostObservations(root, run.commandWindow, run.projectChecks)];
   const { summary, log } = commandEvidence(windows.flatMap(window => window ?? []), run.projectChecks);
   const missing = windows.filter(window => !window).length;
   const availability = !summary.total ? 'unavailable' : missing ? 'partial' : 'observed';

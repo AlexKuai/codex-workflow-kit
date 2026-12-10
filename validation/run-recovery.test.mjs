@@ -157,6 +157,7 @@ test('recovery queries the original native daemon and keeps a live child after t
     await o.onThread('writer', { ...settings, approvalHost: 'native-daemon' });
     o.onTurnSending();
     o.onTurnAcknowledged('write-turn');
+    o.onApproval({ requestId: 'native-approval', kind: 'command', scope: 'workspace command', status: 'pending' });
     throw Error('worker lost its connection');
   } }), /lost its connection/);
   const { runId } = pollRun(root, id);
@@ -166,6 +167,11 @@ test('recovery queries the original native daemon and keeps a live child after t
     assert.equal(turnId, 'write-turn');
     return { status: 'inProgress', turnId };
   };
+  const resume = await resumeWrite(root, id, { runId, readTurn, transport: () => assert.fail('dispatched another writer') });
+  assert.equal(resume.next, 'inspect');
+  const pending = pollRun(root, id, { runId }).run;
+  assert.deepEqual(pending.pendingApprovals.map(a => a.requestId), ['native-approval']);
+  assert.deepEqual(pending.approvalCommand, ['codex', 'resume', '--remote', 'unix://', 'writer']);
   const result = await reconcile(root, id, { runId, confirmedStopped: true, readTurn });
   assert.equal(result.evidence.threadStatus, 'inProgress');
   assert.equal(result.next, 'inspect');

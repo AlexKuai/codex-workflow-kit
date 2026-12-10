@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { codeReview, engineeringChecks, reviewerFixture, textReview } from './fixtures/reviewer.mjs';
-import { reviewIndex, reviewText } from './fixtures/review-input.mjs';
+import { observeHost } from './fixtures/host-observations.mjs';
 
 // The CLI and runner are loaded from the copied installation. Review text and
 // transport events are test inputs; the project commands run as subprocesses.
@@ -40,26 +40,18 @@ function project(t) {
     } });
     reviewer.reply({ status: 'passed', markdown: 'Reviewed the fixture plan.', findings: [] });
     assert.equal(cli('review-plan').status, 'passed');
-    const { runId } = cli('implement');
-    for (const [path, value] of Object.entries(changes)) write(path, value);
-    cli('finish-write', { runId, report: { outcome: 'completed', markdown: requirement, unfinished: [], namedChecks,
+    reviewer.write({ outcome: 'completed', markdown: requirement, unfinished: [], namedChecks,
       deliverables: [{ id: 'D1', status: 'completed', evidence: Object.keys(changes).join(', ') }],
       verification: [{ description: 'Read the changed files', status: 'passed', evidence: 'Files present' }],
-    } });
+    }, changes);
+    assert.equal(cli('implement').outcome, 'completed');
     return taskId;
   }
   async function reviewWithEvents(id, options, collect) {
-    const { execute } = await import(pathToFileURL(join(scripts, 'runner.mjs')));
-    const settings = { model: 'fixture-model', effort: 'high' };
-    return execute(root, id, 'review-result', options, {
-      inspect: async () => ({ hostSettings: settings, models: [{ id: settings.model, efforts: [settings.effort] }] }),
-      transport: async session => {
-        assert.equal(session.writing, false);
-        const threadId = randomUUID();
-        await session.onThread(threadId, settings);
-        return { ...settings, threadId, text: JSON.stringify(await collect(session)) };
-      },
-    });
+    const draft = cli('review-result', options);
+    const report = await collect({ browserReview: draft.ticket.browserReview,
+      onObservation: item => observeHost(reviewer, item) });
+    return cli('save-review', { ticket: draft.ticket, ...report });
   }
   return { root, reviewer, cli, read, write, deliver, reviewWithEvents };
 }
@@ -109,11 +101,11 @@ test('without named checks the installed reviewer receives native project check 
   }
   checks.push({ description: 'Required build', status: 'blocked', evidence: 'build.mjs would overwrite format.mjs.' });
   const dimensions = formatterChecks(checks[0].evidence);
-  p.reviewer.reply(codeReview([reviewed('format.mjs', 'code', 'format(3) returns a string.')], [...checks, ...dimensions]));
-  const review = p.cli('review-result');
-  const { prompt } = JSON.parse(readFileSync(join(p.reviewer.env.CODEX_HOME, 'invocation.json'), 'utf8'));
+  const { ticket } = p.cli('review-result');
+  const review = p.cli('save-review', { ticket, ...codeReview([reviewed('format.mjs', 'code',
+    'format(3) returns a string.')], [...checks, ...dimensions]) });
   const protocolPath = join(p.root, '.agents', 'skills', 'kit', 'references', 'review-result.md');
-  assert.ok(prompt.includes(protocolPath));
+  assert.equal(review.reviewerThreadId, p.reviewer.id);
   const protocol = readFileSync(protocolPath, 'utf8');
   for (const rule of [/README.*脚本.*CI/u, /测试.*构建.*类型检查.*lint/u, /只读.*自动格式化.*快照更新/u,
     /工作目录.*参数.*一次/u, /命名.*引用/u, /checks.*命令.*工作目录.*退出码.*证据/u, /blocked.*incomplete/u,
@@ -126,7 +118,7 @@ test('without named checks the installed reviewer receives native project check 
   assert.equal(p.read('format.mjs'), source);
 });
 
-test('one independent run supplies both configured and project check evidence for identical cwd and argv', async t => {
+test('one host command supplies both configured and project check evidence for identical cwd and argv', async t => {
   const p = project(t);
   const command = [process.execPath, 'verify.mjs'];
   const name = 'verify formatter';
@@ -207,8 +199,7 @@ test('a witnessed browser pass preserves unread code and actionable findings acr
   assert.equal(second.status, 'changes-requested');
   assert.equal(second.coverage.complete, true);
   assert.deepEqual(second.findings, [finding, missingExport]);
-  const fix = p.cli('fix', { ids: ['R1', 'R2'], reviewToken: second.token });
-  assert.deepEqual(fix.selectedFindings, [finding, missingExport]);
+  assert.equal(p.cli('status').repair.ok, true);
 });
 
 test('a skipped plan omission remains visible after fixes and clears for the next reviewed plan', t => {
@@ -224,42 +215,38 @@ test('a skipped plan omission remains visible after fixes and clears for the nex
       excludedChanges: [], acceptanceCriteria: [body],
     } });
   }
-  function finish(run, content) {
-    p.write('result.txt', content);
-    p.cli('finish-write', { runId: run.runId, report: { outcome: 'completed', markdown: content, unfinished: [],
+  function writeReport(content) {
+    p.reviewer.write({ outcome: 'completed', markdown: content, unfinished: [],
       deliverables: [{ id: 'D1', status: 'completed', evidence: content }],
-      verification: [{ description: 'Read result.txt', status: 'passed', evidence: content }] } });
+      verification: [{ description: 'Read result.txt', status: 'passed', evidence: content }] }, { 'result.txt': content });
   }
-  const prompt = () => JSON.parse(readFileSync(join(p.reviewer.env.CODEX_HOME, 'invocation.json'), 'utf8')).prompt;
   const base = textReview([reviewed('result.txt', 'non-code', 'Read the reported result.')]);
   save(draft, 'Write the numeric result.');
+  writeReport('42');
   const first = p.cli('implement', { skipReview: true });
-  finish(first, '42');
   function omission(evidence) {
-    p.reviewer.reply({ ...base, status: 'changes-requested', findings: [{ id: 'R1', kind: 'defect',
+    const source = p.cli('review-result');
+    const review = p.cli('save-review', { ticket: source.ticket, ...base, status: 'changes-requested', findings: [{ id: 'R1', kind: 'defect',
       severity: 'medium', blocking: true, description: 'The requested unit is absent from the plan.', evidence }],
       checks: [{ description: '原始需求逐项核对', status: 'failed', evidence }] });
-    const review = p.cli('review-result');
     assert.equal(review.status, 'changes-requested');
     assert.ok(review.markdown.includes(evidence));
-    const source = prompt();
-    assert.equal(JSON.parse(reviewText(source, 'skippedPlanReview')).runId, first.runId);
-    assert.equal(reviewText(source, 'requirement'), requirement);
-    assert.equal(JSON.parse(reviewText(source, 'decisions')).find(q => q.id === question.id).answer, 'milliseconds');
-    assert.equal(reviewText(source, 'plan.body'), 'Write the numeric result.');
+    assert.equal(source.skippedPlanReview.runId, first.id);
+    assert.equal(source.requirement, requirement);
+    assert.equal(source.decisions.find(q => q.id === question.id).answer, 'milliseconds');
+    assert.equal(source.plan.body, 'Write the numeric result.');
     return review;
   }
   const review = omission('D1 and result.txt give only a number. Both omit the requested milliseconds.');
-  const fix = p.cli('fix', { ids: ['R1'], reviewToken: review.token });
-  finish(fix, '42 ms');
+  writeReport('42 ms');
+  assert.equal(p.cli('fix', { ids: ['R1'], reviewToken: review.token }).outcome, 'completed');
   omission('result.txt now gives 42 ms. D1 still omits the requested unit.');
   save(p.cli('plan', { focus: 'Include the unit in D1.' }), 'Write the result in milliseconds.');
   p.reviewer.reply({ status: 'passed', markdown: 'D1 includes the number and the unit.', findings: [] });
   p.cli('review-plan');
-  const next = p.cli('implement', { skipReview: true });
-  assert.equal(next.skipReview, false);
-  finish(next, '42 milliseconds');
-  p.reviewer.reply(base);
-  assert.equal(p.cli('review-result').status, 'passed');
-  assert.ok(!reviewIndex(prompt()).sections.includes('skippedPlanReview'));
+  writeReport('42 milliseconds');
+  assert.equal(p.cli('implement', { skipReview: true }).outcome, 'completed');
+  const next = p.cli('review-result');
+  assert.equal(next.skippedPlanReview, undefined);
+  assert.equal(p.cli('save-review', { ticket: next.ticket, ...base }).status, 'passed');
 });

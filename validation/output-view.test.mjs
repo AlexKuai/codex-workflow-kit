@@ -5,26 +5,28 @@ import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { beginReview, saveReview, updateTask } from '../.agents/skills/kit/scripts/store.mjs';
+import { reviewerFixture, textReview } from './fixtures/reviewer.mjs';
 import { compactOutput, contextView } from '../.agents/skills/kit/scripts/output-view.mjs';
 
 const contract = { kind: 'modify', deliverables: [{ id: 'D1', description: '导出中文表格' }],
   allowedChanges: ['export.js'], excludedChanges: ['db'], acceptanceCriteria: ['保留列顺序'] };
 const credentials = ({ taskId, draftId, draftRevision, baseVersion }) => ({ taskId, draftId, draftRevision, baseVersion });
 
-function install(t) {
+function install(t, independent = false) {
   const root = mkdtempSync(join(tmpdir(), 'kit-output-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const kit = join(root, '.agents', 'skills', 'kit');
   cpSync(new URL('../.agents/skills/kit', import.meta.url), kit, { recursive: true });
+  const reviewer = independent && reviewerFixture(t, root);
   function call(action, data = {}, compact = true) {
     const input = Buffer.from(JSON.stringify(data));
     const args = [join(kit, 'scripts', 'kit.mjs'), action, ...(compact ? ['--compact'] : []), '--stdin'];
     const p = spawnSync(process.execPath, args, { cwd: root, input, maxBuffer: 16 * 1024 * 1024,
-      env: { ...process.env, CODEX_THREAD_ID: 'budget-test', CODEX_KIT_CHILD: '' } });
+      env: { ...process.env, CODEX_THREAD_ID: 'budget-test', CODEX_KIT_CHILD: '', ...(reviewer && reviewer.env) } });
     assert.equal(p.status, 0, p.stderr?.toString());
     return { value: JSON.parse(p.stdout), input: input.length, output: p.stdout.length };
   }
-  return { root, call };
+  return { root, call, reviewer };
 }
 
 test('long plan revisions transmit one paragraph and retain the original decisions', t => {
@@ -171,95 +173,57 @@ test('completed stage and reconciliation receipts omit embedded reports and pres
   assert.deepEqual(compactOutput('reconcile', { next: 'review', delivery: report }).delivery, compactOutput('finish-write', report));
 });
 
-test('host write receipts keep plan scope and retrieve only the active round of a repeated fix', t => {
-  const { root, call } = install(t);
-  const task = call('new', { requestId: 'host-budget', requirement: '按原始顺序导出记录。'.repeat(200) }).value;
-  const [question] = call('ask', { questions: [{ id: 'encoding', question: '导出编码？' }] }).value;
-  const answered = call('answer', { answers: [{ id: question.id, answer: 'UTF-8' }] }).value;
-  const lines = Array.from({ length: 720 }, (_, i) => '步骤 ' + (i + 1) + '：读取原始记录并核对顺序和重复项。');
-  const scoped = { ...contract, allowedChanges: ['records/'], acceptanceCriteria: ['核对逐项导出顺序。'.repeat(500)] };
-  call('save-plan', { ...credentials(answered.draft), markdown: lines.join('\n'), contract: scoped });
-  saveReview(root, task.taskId, 'plan', beginReview(root, task.taskId, 'plan'),
-    { status: 'passed', markdown: '已核对记录顺序和范围。'.repeat(200), findings: [] });
+test('compact child delivery and host review page a large inventory across notes, replay and fix', t => {
+  const { call, reviewer } = install(t, true);
+  const task = call('new', { requestId: 'host-budget', requirement: 'Export in source order.'.repeat(200) }).value;
+  call('save-plan', { ...credentials(task.draft), markdown: 'Check 240 ordered records.', contract });
+  reviewer.reply({ status: 'passed', markdown: 'Checked the ordered export.', findings: [] });
+  call('review-plan');
   const files = Array.from({ length: 240 }, (_, i) => 'records/' + String(i).padStart(3, '0') + '.txt');
-  const report = { outcome: 'completed', markdown: '已写入导出记录',
+  const report = { outcome: 'completed', markdown: 'Wrote ordered records.',
     deliverables: [{ id: 'D1', status: 'completed', evidence: files[0] }],
-    verification: [{ description: '核对记录顺序', status: 'passed', evidence: files[0] }], unfinished: [] };
-  const measured = [];
-  // The previous --compact writer emitted the complete recovery object as one JSON line.
-  const bytes = value => Buffer.byteLength(JSON.stringify(value) + '\n');
-  function measure(started) {
-    const old = call('resume', {}, false).value.recovery;
-    assert.equal(old.runId, started.value.runId);
-    assert.ok(started.output < 3000 && started.output < bytes(old) / 10);
-    measured.push({ action: started.value.action, before: bytes(old), after: started.output });
-  }
+    verification: [{ description: 'Order', status: 'passed', evidence: files[0] }], unfinished: [] };
+  reviewer.write(report, Object.fromEntries(files.map(file => [file, 'record'])));
   const started = call('implement');
-  measure(started);
-  const { detail } = started.value;
-  assert.equal(started.value.planVersion, 1);
-  assert.equal(started.value.contract.acceptanceCount, 1);
-  const read = (pointer, part, options = {}) => call('context', { ...pointer, part, ...options }).value;
-  assert.deepEqual(call('context', started.value.contract.detail).value, scoped);
-  assert.deepEqual(read(detail, 'plan-lines', { start: 718, count: 3 }).items, lines.slice(717));
-  assert.equal(read(detail, 'decisions', { id: question.id }).answer, 'UTF-8');
-  assert.throws(() => read({ ...detail, taskId: 'other' }, 'decisions'), /运行或批准范围/);
-  mkdirSync(join(root, 'records'));
-  for (const file of files) writeFileSync(join(root, file), '记录');
-  const resumed = call('resume');
-  assert.equal(resumed.value.recovery.changedFileCount, 240);
-  assert.equal(resumed.value.recovery.changedFiles.length, 10);
-  assert.deepEqual(read(detail, 'changes', { start: 231, count: 10 }).changedFiles.items, files.slice(230));
-  const fullResume = call('resume', {}, false).value;
-  const previousResume = { ...resumed.value, recovery: fullResume.recovery };
-  assert.ok(resumed.output < bytes(previousResume) / 5);
-  measured.push({ action: 'resume', before: bytes(previousResume), after: resumed.output });
-  const [pending] = call('ask', { runId: detail.runId, phase: 'implement',
-    questions: [{ id: 'duplicates', question: '保留重复项？', options: ['保留', '过滤'] }] }).value;
-  const waiting = call('resume').value;
-  assert.equal(waiting.pending[0].id, pending.id);
-  assert.deepEqual(waiting.pending[0].options, pending.options);
-  call('answer', { answers: [{ id: pending.id, answer: '保留' }] });
-  assert.equal(read(detail, 'decisions', { id: pending.id }).answer, '保留');
-  call('finish-write', { runId: started.value.runId, report });
+  assert.equal(started.value.outcome, 'completed');
+  assert.equal(started.value.changedFileCount, files.length);
+  assert.equal(started.value.changedFiles.length, 10);
+  assert.equal(started.value.childExecution.receiptSource, 'child-response');
 
-  let previous = detail;
-  for (const round of [1, 2]) {
-    const token = beginReview(root, task.taskId, 'result');
-    const id = 'S' + round;
-    const finding = { id, kind: 'suggestion', blocking: false, description: '调整第 ' + round + ' 项',
-      evidence: files[round], approval: { inScope: true, userRequest: '调整该记录', deliverableId: 'D1', scopeEvidence: files[round] } };
-    const other = { id: 'unselected', kind: 'suggestion', blocking: false, description: '其他建议', evidence: files[10] };
-    updateTask(root, task.taskId, s => { s.run = { id: 'reader-' + round, action: 'review-result', status: 'running',
-      hostThreadId: 'budget-test', threadId: 'reader', model: 'm', actualModel: 'm', effort: 'high', actualEffort: 'high',
-      resultReviewTicket: token }; });
-    saveReview(root, task.taskId, 'result', token, { status: 'passed', markdown: '核对逐项记录。', findings: [finding, other],
-      coverage: files.map(path => ({ path, fileRole: 'non-code', status: 'reviewed', evidence: '已读 ' + path })) }, { receiptSource: 'child-response' });
-    updateTask(root, task.taskId, s => { s.run = null; });
-    const list = call('context', { section: 'result-findings', count: 1 });
-    assert.ok(list.output < 1000);
-    assert.equal(list.value.findings.items[0].id, id);
-    assert.equal(list.value.reviewToken, token.token);
-    const fix = call('fix', { ids: [id], reviewToken: token.token });
-    measure(fix);
-    assert.deepEqual(fix.value.ids, [id]);
-    assert.deepEqual(fix.value.approvedSuggestionIds, [id]);
-    assert.equal(fix.value.reviewToken, token.token);
-    const stateFile = join(task.taskDir, 'state.json'), beforeReads = readFileSync(stateFile);
-    assert.deepEqual(read(fix.value.detail, 'findings', { id }), finding);
-    assert.throws(() => read(fix.value.detail, 'findings', { id: 'unselected' }), /当前范围内没有/);
-    assert.throws(() => read(previous, 'findings'), /运行或批准范围/);
-    const coverage = read(fix.value.detail, 'coverage', { start: 240, count: 1 });
-    assert.equal(coverage.total, 240);
-    assert.equal(coverage.items[0].path, files.at(-1));
-    assert.deepEqual(readFileSync(stateFile), beforeReads);
-    writeFileSync(join(root, files[round]), '修复 ' + round);
-    call('finish-write', { runId: fix.value.runId, report });
-    previous = fix.value.detail;
-  }
-  assert.throws(() => read(previous, 'contract'), /运行或批准范围/);
-  assert.throws(() => call('context', { ...previous, part: 'contract' }, false), /运行或批准范围/);
-  t.diagnostic(JSON.stringify(measured));
+  const opened = call('review-result'), { ticket, detail } = opened.value;
+  assert.equal(opened.value.coverage.total, files.length);
+  assert.equal(opened.value.executor, 'host');
+  assert.equal(opened.value.planArtifact, 'plan-v1.md');
+  assert.deepEqual(call('context', { section: 'plan-lines', version: 1, start: 1, count: 1 }).value.lines, ['Check 240 ordered records.']);
+  assert.ok(opened.output < 4000);
+  const page = call('context', { ...detail, start: 231, count: 10 }).value;
+  assert.deepEqual(page.items.map(item => item.path), files.slice(230));
+  assert.throws(() => call('context', { ...detail, token: 'stale' }));
+  const note = call('review-notes', { ticket, notesRevision: 0, markdown: 'Read the first 20 files.' });
+  assert.equal(note.value.revision, 1);
+  assert.equal(call('resume').value.recovery.review.ticket.token, ticket.token);
+  assert.equal(call('context', { section: 'reviewNotes', token: ticket.token }).value.markdown, 'Read the first 20 files.');
+  const coverage = files.map(path => ({ path, relatedPaths: [], status: 'reviewed', fileRole: 'non-code', evidence: 'Compared ' + path }));
+  const finding = { id: 'R1', severity: 'medium', kind: 'defect', blocking: true, paths: [files[0]],
+    description: 'The first record is out of order.', evidence: files[0] + ':1' };
+  const input = { ticket, ...textReview(coverage), status: 'changes-requested', findings: [finding] };
+  const saved = call('save-review', input);
+  assert.equal(saved.value.reviewerThreadId, reviewer.id);
+  assert.equal(saved.value.receiptSource, 'host-review');
+  assert.equal(saved.value.openFindings[0].id, finding.id);
+  assert.equal(saved.value.coverage.remaining, 0);
+  assert.ok(saved.output < 4000);
+  assert.equal(call('save-review', { ticket }).value.token, ticket.token);
+  assert.throws(() => call('save-review', { ...input, markdown: 'different report' }));
+  reviewer.write(report, { [files[0]]: 'first record' });
+  const fix = call('fix', { ids: ['R1'], reviewToken: ticket.token });
+  assert.equal(fix.value.outcome, 'completed');
+  assert.deepEqual(fix.value.changedFiles, [files[0]]);
+  const next = call('review-result').value;
+  assert.notEqual(next.ticket.token, ticket.token);
+  assert.equal(next.coverage.recheck.mode, 'incremental');
+  assert.deepEqual(call('context', { ...next.detail, part: 'recheck' }).value.items, [files[0]]);
+  assert.throws(() => call('context', { ...detail, start: 1 }));
 });
 
 test('ordinary compact blockers give the host a complete brief and truncated blockers support direct lookup', () => {

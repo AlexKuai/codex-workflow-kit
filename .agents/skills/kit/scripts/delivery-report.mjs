@@ -28,6 +28,17 @@ export const deliveryWithChecks = record({
   })),
 });
 
+// Native structured output requires every listed property. Older receipts may
+// omit verificationRequests, so validate them separately when they are read.
+export function writerSchema(hasChecks) {
+  return record({
+    ...(hasChecks ? deliveryWithChecks : deliverySchema).properties,
+    verificationRequests: list(record({
+      name: text, commands: list(list(text)), expectedOutput: list({ type: ['string', 'null'] }),
+    })),
+  });
+}
+
 export function verificationSpec(input) {
   const commands = input.commands ?? [input.command];
   if (typeof input.name !== 'string' || !input.name.trim() || input.name.length > 200 ||

@@ -1,5 +1,5 @@
-# 独立评审传输
+# 独立 CLI 传输
 
-`CODEX_KIT_TRANSPORT` 优先于项目 `.codex/kit.json` 的 `transport`，默认 app-server。网页验收使用本机共享 App Server 和该评审线程的 Playwright MCP。需要人工决定时，打开状态给出的原生审批入口并继续轮询原运行。
+`CODEX_KIT_TRANSPORT` 优先于项目 `.codex/kit.json` 的 `transport`，默认 `app-server`。App Server 按宿主授权处理原生审批，修复可恢复已核实的写入线程。需要人工决定时按状态给出的原生入口操作并轮询原运行。
 
-纯文本评审也可显式选择 exec。它使用只读沙箱和 never 审批。恢复时核对原线程。
+`exec` 使用新线程，只支持与宿主授权兼容的非交互审批。无法满足时按回执处理阻塞。网页验收使用主会话中的 Playwright MCP。

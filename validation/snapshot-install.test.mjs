@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -42,19 +42,14 @@ for (const git of [false, true]) {
     cli('save-plan', { taskId, draftId, baseVersion, draftRevision, markdown: 'Rename old.txt, remove deleted.txt, replace switch and update run.sh.',
       contract: { kind: 'modify', deliverables: [{ id: 'D1', description: 'Reorganized fixture' }],
         allowedChanges: ['Fixture files'], excludedChanges: [], acceptanceCriteria: ['All changes can be inspected'] } });
-    const start = cli('implement', { skipReview: true });
-    renameSync(join(root, 'old.txt'), join(root, 'new.txt'));
-    rmSync(join(root, 'deleted.txt'));
-    rmSync(join(root, 'switch'));
-    mkdirSync(join(root, 'switch'));
-    write('switch/added.txt', 'added');
-    if (process.platform !== 'win32') chmodSync(join(root, 'run.sh'), 0o755);
-    write('test.db', 'new runtime data');
-    const delivery = cli('finish-write', { runId: start.runId, report: { outcome: 'completed', markdown: 'Renamed and removed files.',
+    reviewer.write({ outcome: 'completed', markdown: 'Renamed and removed files.',
       deliverables: [{ id: 'D1', status: 'completed', evidence: 'new.txt and switch/added.txt' }],
-      verification: [{ description: 'Check added file', status: 'passed', evidence: 'switch/added.txt' }], unfinished: [] } });
-    reviewer.reply(textReview());
-    const review = cli('review-result');
+      verification: [{ description: 'Check added file', status: 'passed', evidence: 'switch/added.txt' }], unfinished: [] },
+      { 'old.txt': null, 'new.txt': original, 'deleted.txt': null, switch: null, 'switch/added.txt': 'added', 'test.db': 'new runtime data' },
+      process.platform === 'win32' ? {} : { 'run.sh': 0o755 });
+    const delivery = cli('implement', { skipReview: true });
+    const draft = cli('review-result');
+    const review = cli('save-review', { ticket: draft.ticket, ...textReview() });
     const changes = Object.fromEntries(review.coverage.files.map(row => [row.path, row.change]));
     assert.deepEqual(changes, { 'deleted.txt': 'deleted', 'new.txt': 'added', 'old.txt': 'deleted',
       switch: 'type-changed', 'switch/added.txt': 'added', ...(process.platform === 'win32' ? {} : { 'run.sh': 'permissions-changed' }) });
@@ -93,8 +88,8 @@ for (const git of [false, true]) {
     }));
     refreshed.checks.push({ description: '原始需求逐项核对', status: 'passed',
       evidence: 'D1 covers fixture reorganization. The before and after snapshots show the planned file changes.' });
-    reviewer.reply(refreshed);
-    const report = cli('review-result');
+    const next = cli('review-result');
+    const report = cli('save-review', { ticket: next.ticket, ...refreshed });
     assert.notEqual(report.hash, review.hash);
     assert.equal(report.status, 'passed');
     assert.equal(cli('status').resultReview, 'passed');

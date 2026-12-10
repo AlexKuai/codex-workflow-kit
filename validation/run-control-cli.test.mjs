@@ -99,9 +99,9 @@ test('doctor reports an unavailable App Server and probes exec only as an explic
   assert.equal(changed.availableModels, null);
 });
 
-test('wait ignores progress and answered questions and returns only the bound review event', async () => {
+test('wait ignores progress and answered questions and returns only the bound independent run event', async () => {
   const { waitForReview } = await import('../.agents/skills/kit/scripts/review-wait.mjs');
-  const run = { action: 'review-result', status: 'waiting', threadId: 'reviewer' };
+  const run = { action: 'fix', status: 'waiting', threadId: 'reviewer' };
   const state = { taskId: 'task', runId: 'id', run, current: true, live: true, questions: [{ answer: 'yes' }] };
   let reads = 0;
   const terminal = await waitForReview(() => ({ ...state, current: ++reads < 3 }), async () => {});

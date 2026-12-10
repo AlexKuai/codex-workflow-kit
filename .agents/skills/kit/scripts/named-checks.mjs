@@ -33,7 +33,7 @@ export function compareCheckEvidence(delivery, review) {
   return [...declared, ...review.projectCheckReview.missing].map(({ name, command }) => {
     const same = row => row.name === name && JSON.stringify(row.command) === JSON.stringify(command);
     const author = delivery.namedChecks?.find(same);
-    const observed = recorded?.source === 'host-journal' && recorded.checks.find(same);
+    const observed = ['host-journal', 'child-turn'].includes(recorded?.source) && recorded.checks.find(same);
     return { name, command, author: result(author), observed: observed ?
       { verification: observed.verification, ran: observed.ran, lastExitCode: observed.lastExitCode } : unavailable,
       reviewer: result(declared.find(same)), reviewerObserved: review.reviewerCommandChecks?.find(same) ?? unavailable };
