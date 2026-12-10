@@ -137,3 +137,40 @@ test('independent reader checks the actual bytes and retries only a missing layo
     throw Error("EPERM: operation not permitted, lstat 'C:\\Users\\Test User'");
   }), /lstat.*EPERM.*Test User.*kit-resume/);
 });
+
+test('brief pages contain the verified delta or the current body once and retain source access', t => {
+  const root = directory(t);
+  for (const mode of ['full', 'incremental']) {
+    const plan = { version: 2, body: 'original body', markdown: 'generated duplicate', contract: { kind: 'modify' } };
+    const planDelta = mode === 'incremental' ? { changedLines: ['updated'] } : undefined;
+    const descriptor = publishReviewMaterials(root, { id: mode }, { taskId: 'test' },
+      { requirement: 'intended outcome', decisions: ['confirmed'], plan, planDelta });
+    const source = { ...descriptor, file: join(root, descriptor.file) };
+    let offset = 0, output = '';
+    do {
+      const page = readReviewMaterial(source, '@brief', offset, 19);
+      output += page.text;
+      offset = page.nextOffset;
+    } while (offset !== null);
+    const brief = JSON.parse(output);
+    assert.equal(brief.requirement, 'intended outcome');
+    assert.deepEqual(brief.decisions, ['confirmed']);
+    assert.equal(brief.plan.body, mode === 'full' ? plan.body : undefined);
+    assert.deepEqual(brief.planDelta, planDelta);
+    assert.equal(brief.plan.markdown, undefined);
+    assert.equal(readReviewMaterial(source, 'plan.body').text, plan.body);
+  }
+});
+
+test('incremental brief omits only previously reviewed unaffected rows and preserves the full ledger', t => {
+  const root = directory(t);
+  const coverage = { recheck: { mode: 'incremental', paths: ['src', 'caller'] }, files:
+    ['src', 'caller', 'stable', 'unknown', 'unread'].map(path => ({ path,
+      status: path === 'unread' ? 'unread' : 'reviewed', fileRole: path === 'unknown' ? 'unknown' : 'code' })) };
+  const descriptor = publishReviewMaterials(root, { id: 'fix' }, { taskId: 'test' }, { coverage });
+  const source = { ...descriptor, file: join(root, descriptor.file) };
+  const brief = JSON.parse(readReviewMaterial(source, '@brief').text).coverage;
+  assert.equal(brief.inheritedFiles, 1);
+  assert.deepEqual(brief.files.map(row => row.path), ['src', 'caller', 'unknown', 'unread']);
+  assert.deepEqual(JSON.parse(readReviewMaterial(source, 'coverage.files').text), coverage.files);
+});

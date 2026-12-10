@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { beginReview, childExecution, gate, readSnapshot, readTask, runView, saveReview, snapshot, taskDir, Unchanged, updateTask, verifiedChild } from './store.mjs';
+import { beginReview, childExecution, gate, planInputHash, planReviewDelta, readSnapshot, readTask, runView, saveReview, snapshot, taskDir, Unchanged, updateTask, verifiedChild } from './store.mjs';
 import { prepareTaskSnapshot } from './snapshot-backup.mjs';
 import { installedFiles, installationChanges } from './package-files.mjs';
 import { rulesDigest } from './snapshot.mjs';
@@ -36,7 +36,8 @@ const finding = record({
   evidence: text,
 });
 function planReviewSchema(ticket, run) {
-  const item = run.reviewMaterials ? record({ ...finding.properties, severity: choice('low', 'medium', 'high', 'critical') }) : finding;
+  const item = run.reviewMaterials ? record({ ...finding.properties, severity: choice('low', 'medium', 'high', 'critical'),
+    ...(run.planReviewProtocol === 2 && { blockingBasis: list(record({ requirement: text, failureScenario: text, closesWhen: text })) }) }) : finding;
   const reviewSchema = record({
     status: choice('passed', 'changes-requested', 'blocked'),
     markdown: text,
@@ -118,6 +119,7 @@ function stagePayload(action, state, options) {
       .filter(q => q.runId === options.reviewRunId)
       .map(q => ({ id: q.id, prompt: q.prompt, answer: q.answer, submitted: !!q.submittedAt })) }),
   };
+  if (action === 'review-plan') payload.planDelta = planReviewDelta(options.root, state, options.ticket);
   if (action === 'fix') {
     const { abandonedReview, ...previousDelivery } = state.delivery;
     payload.previousDelivery = previousDelivery;
@@ -149,7 +151,7 @@ function reviewInput(dir, run, ticket, sections) {
 function promptFor(action, state, options) {
   const instructions = {
     'review-plan':
-      '在只读沙箱中独立评审计划。对照源码、原始需求、范围、验收项及已答决策。逐条提供证据，标出阻塞问题。不要修改项目。',
+      '在只读沙箱独立评审计划。阻塞项在 blockingBasis 写一组需求或用户决策原话、失败场景和关闭条件。可选建议用 suggestion，blocking:false，blockingBasis:[]。仅缺验证环境用 environment、blocked。',
     'review-result': '独立评审当前交付。对照交付项、验收条件、授权范围、已答决策和实际文件，逐文件取证。保持项目只读。先完整读取成果评审协议：' +
       fileURLToPath(new URL('../references/review-result.md', import.meta.url)),
     implement: '执行获准的当前计划，只修改约定范围内的交付物，实际运行适当测试，并逐项报告证据。',
@@ -159,10 +161,12 @@ function promptFor(action, state, options) {
   let scopeInstruction;
   if (action === 'review-plan') {
     scopeInstruction = '逐条将原始需求、补充要求、已回答决策对应到交付项 ID 和验收要求。在评审正文记录对应关系；遗漏、相互矛盾或越权的条目必须指出。';
+    if (payload.sections?.includes('planDelta')) scopeInstruction =
+      '先读 planDelta，仅复核改动、受影响调用方及全部未关闭项。证据未变时沿用原要求、场景和证据。接口契约改变或影响不明确时，读完整计划、需求及调用方重新全量核对。';
     if (options.reviewScope === 'partial') scopeInstruction = '只评审用户指定的范围，在 unreviewed 列出未审事项。局部结论不得代表整份计划。';
   } else if (action === 'review-result') {
-    scopeInstruction = '用 coverage 为每个实际审阅的文件登记路径、范围和证据。可复用同指纹记录。检查内容与必要渲染；无法完整取证时标明 partial、unread 或 excluded。分批时简短汇报已读路径、证据与余项。' +
-      '保留旧缺陷编号，重新判定时填 reassesses 和证据。记录 contractWarnings 的核验依据。涉及网页或票据要求浏览器验收时，使用本线程的 Playwright MCP 实测，' +
+    scopeInstruction = '按 coverage.recheck 确认本轮范围。首次或 full 通读交付，incremental 复核 paths、待审文件及旧发现，出现新增关联、无法界定影响时转全量。登记实际核对的 relatedPaths，无法界定填 null。检查内容与必要渲染；无法完整取证时标明 partial、unread 或 excluded。分批时简短汇报已读路径、证据与余项。' +
+      '阻塞项引用原需求、失败证据和关闭条件。保留旧编号，修复后用检查「复核 R1」及通过证据关闭。可选优化记非阻塞建议。记录 contractWarnings 的核验依据。涉及网页或票据要求浏览器验收时，使用本线程的 Playwright MCP 实测，' +
       '在 browser.tool 填实际调用的工具名，逐场景写出步骤、预期、观察和证据。缺工具、权限、地址或运行条件时填 required:true、blocked 和原因，保存 incomplete。';
   } else if (state.plan.contract.kind === 'investigate') {
     scopeInstruction = '这是只读调查。用 markdown 交付完整报告，报告由宿主保存。禁止修改项目文件。';
@@ -171,7 +175,7 @@ function promptFor(action, state, options) {
   }
   return [
     instructions[action],
-    isReview(action) && '按本轮 binding 使用材料索引，sections 列出可读字段。用 node "<reader>" "<file>" "<sha256>" 字段 [offset] [limit] 只读分页，参数取自 materials。字段支持 plan.body、plan.contract、coverage.files 及数组下标。沿 nextOffset 读至 null。取证前读完本轮范围内的需求、补充、决策、关注点、计划正文和契约，核对命名检查及前次评审依据。成果评审还要读完交付报告、既有发现、检查点和覆盖清单，按成果协议核对实际文件。材料缺失或指纹不符时报告未完成。',
+    isReview(action) && '按本轮 binding 使用材料。先运行 node "<reader>" "<file>" "<sha256>" @brief 0 16384（参数见 materials），沿 nextOffset 读至 null。一次取得需求、补充、决策、关注点、计划正文或已核实的 planDelta、契约与命名检查；成果还含交付、既有发现、检查点和覆盖清单。按协议核对实际文件。需要原文时才按 sections 读取具体字段，如 plan.body、plan.contract、coverage.files，不重复读取同一内容。材料缺失或指纹不符时报告未完成。',
     scopeInstruction,
     action === 'review-result' && payload.sections.includes('skippedPlanReview') &&
       '本次实施明确跳过计划评审。逐项对照原始需求、补充要求和已答决策，分别核对计划覆盖及实际交付证据。在 checks 中提交一项 description 为「' + requirementCheck +
@@ -451,7 +455,8 @@ export async function recoverReview(root, id, deps = {}) {
           recoveredRunId: run.id, receiptSource: response === null ? 'child-history' : 'saved-response' });
       } else {
         validateShape(parsed, planReviewSchema(issued, run));
-        report = saveReview(root, id, 'plan', issued, parsed, { recoveredRunId: run.id });
+        report = saveReview(root, id, 'plan', issued, parsed, { recoveredRunId: run.id,
+          receiptSource: response === null ? 'child-history' : 'saved-response' });
       }
       return finishReview(root, id, run, report, evidence);
     } catch (error) {
@@ -716,7 +721,9 @@ async function launchStage(root, id, action, options, deps, retry) {
       resumedThreadId: resumeThread,
       threadId: resumeThread,
       planReviewToken: action === 'review-plan' ? ticket.token : undefined,
+      ...(action === 'review-plan' && { planReviewProtocol: 2, planInputHash: planInputHash(s) }),
       resultReviewTicket: resultReview ? ticket : undefined,
+      ...(resultReview && { resultReviewMode: s.draft.coverage.recheck?.mode ?? 'full' }),
       browserRequired: resultReview ? ticket.browserRequired : undefined,
       browserReview: resultReview ? ticket.browserReview : undefined,
       focus: (resultReview ? s.draft.focus : options.focus) || undefined,
@@ -738,9 +745,10 @@ async function launchStage(root, id, action, options, deps, retry) {
     };
     if (!writing) {
       const dir = taskDir(root, id);
-      const sections = stagePayload(action, s, { ticket, taskDirectory: dir, focus: s.run.focus,
+      const sections = stagePayload(action, s, { root, ticket, taskDirectory: dir, focus: s.run.focus,
         reviewScope: ticket.reviewScope, reviewRunId: sourceRun?.id, checkpoints: s.run.reviewCheckpoints,
         projectChecks: hasChecks || configured.error ? configured : undefined });
+      if (action === 'review-plan') s.run.planReviewMode = ticket.reviewScope === 'partial' ? 'partial' : sections.planDelta ? 'incremental' : 'full';
       if (sections.verifiedChecks?.length) {
         s.run.verificationOutcomes = sections.verifiedChecks.map(({ name, receiptHash, status, exitCode }) =>
           ({ name, receiptHash, status, exitCode }));
@@ -885,7 +893,7 @@ async function launchStage(root, id, action, options, deps, retry) {
       report = saveReview(root, id, 'result', ticket, checked, { receiptSource: 'child-response' });
     } else {
       validateShape(parsed, planReviewSchema(ticket, run));
-      report = saveReview(root, id, 'plan', ticket, parsed);
+      report = saveReview(root, id, 'plan', ticket, parsed, { receiptSource: 'child-response' });
     }
     owned(root, id, runId, (s) => {
       if (writing) {

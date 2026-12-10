@@ -1,5 +1,7 @@
-# 项目配置的命名检查
+# 项目命名检查
 
-规划时读取 `projectChecks.checks`。项目根目录的 `.codex/kit.json` 使用独立 argv，例如 `{"checks":[{"name":"单元测试","command":["npm","test"]}]}`。配置文件及上级目录须为普通文件和目录。修正 `projectChecks.error` 后重新核对评审票据。
+规划读 `projectChecks.checks`。项目根的 `.codex/kit.json` 使用 argv，如 `{"checks":[{"name":"单元测试","command":["npm","test"]}]}`。配置及上级路径须为普通文件和目录。出现 `projectChecks.error` 时修正并重验票据。
 
-成果评审逐项核对作者报告、宿主原生记录与独立复跑。需要写入的检查由主会话用 `verify-check` 在隔离副本执行，详见 Kit 仓库 README。按原名和 argv 报告 `namedChecks`，例如 `{"name":"单元测试","command":["npm","test"],"status":"passed","exitCode":0,"evidence":"18 项通过"}`。失败填实际非零退出码。阻塞或跳过填 null 和具体原因。未观察到执行时标明未证实，证据冲突时列出双方结果。遗漏或无法复核的检查使评审为 incomplete。
+成果评审对照作者报告、宿主命令记录和独立复跑。按原名与 argv 填 `namedChecks`，如 `{"name":"单元测试","command":["npm","test"],"status":"passed","exitCode":0,"evidence":"18 项通过"}`。失败填实际退出码；阻塞或跳过填 null 和原因。缺观察注明未证实，冲突列双方结果，缺必要证据为 incomplete。
+
+写入报告用 `verificationRequests` 登记多步 argv 和逐步 `expectedOutput`。派发前按本次交付的命名配置、精确命令记录或用户授权在副本运行。缺回执保留 blocked。同交付、环境、命令与断言下自动复用，失败或阻塞可用 `verify-check` 重试。成功复用返回 `reused:true`；外部依赖或要求重跑传 `force:true`。回执 `detail` 传给 `context --compact` 查看证据。

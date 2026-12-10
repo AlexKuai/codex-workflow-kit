@@ -38,14 +38,37 @@ function draftReceipt(draft) {
 
 function planReceipt(plan) {
   if (!plan) return plan;
-  return { ...fields(plan, ['taskId', 'version', 'artifact', 'reviewCarriedOver', 'reviewCarryReason', 'reviewSource', 'stageModel', 'nextStep', 'nextCommand']),
+  return { ...fields(plan, ['taskId', 'version', 'artifact', 'artifactPath', 'reviewCarriedOver', 'reviewCarryReason', 'reviewSource', 'stageModel', 'nextStep', 'nextCommand']),
     dispositionCount: plan.dispositions?.length ?? 0 };
 }
 
 function reportReceipt(report) {
   if (!report) return report;
-  return { ...fields(report, ['id', 'action', 'kind', 'token', 'status', 'outcome', 'planVersion', 'version',
-    'artifact', 'deliveryId', 'hostExecution', 'runId', 'reviewerThreadId', 'receiptSource', 'changedFiles', 'kitFilesChanged', 'childExecution', 'changesDetected', 'contractWarnings', 'commandSummary', 'commandLog', 'error', 'threadId', 'model', 'effort', 'stageModel', 'reviewScope', 'unreviewed', 'approvedSuggestionIds', 'nextStep', 'nextCommand']),
+  const open = report.findings?.filter(f => f.blocking || f.kind === 'defect');
+  const openFindings = open?.slice(0, 5).map(f => {
+    const basis = f.blockingBasis?.[0];
+    const item = { id: f.id, severity: f.severity, kind: f.kind, blocking: f.blocking };
+    for (const [key, value] of Object.entries({ description: f.description, evidence: f.evidence,
+      requirement: basis?.requirement, failureScenario: basis?.failureScenario, closesWhen: basis?.closesWhen })) {
+      if (typeof value !== 'string') continue;
+      item[key] = preview(value, key === 'evidence' ? 240 : 160);
+      if (item[key] !== value) item.truncated = true;
+    }
+    return item;
+  });
+  return { ...fields(report, ['taskId', 'id', 'action', 'kind', 'token', 'status', 'outcome', 'planVersion', 'version',
+    'artifact', 'artifactPath', 'deliveryId', 'hostExecution', 'runId', 'reviewerThreadId', 'receiptSource', 'childExecution', 'changesDetected', 'contractWarnings', 'commandSummary', 'commandLog', 'error', 'threadId', 'model', 'effort', 'stageModel', 'reviewScope', 'unreviewed', 'scopeQuestion', 'approvedSuggestionIds', 'nextStep', 'nextCommand']),
+    changedFiles: report.changedFiles?.slice(0, 10), changedFileCount: report.changedFiles?.length,
+    kitFilesChanged: report.kitFilesChanged?.slice(0, 10) ?? report.kitFilesChanged, kitFilesChangedCount: report.kitFilesChanged?.length,
+    conclusion: preview(report.markdown),
+    openFindings, openFindingCount: open?.length,
+    ...(open?.length && { findingsTruncated: open.length > openFindings.length || openFindings.some(f => f.truncated),
+      findingDetail: { section: report.kind === 'plan' ? 'plan-findings' : 'result-findings', token: report.token } }),
+    checkCounts: (report.checks ?? report.verification)?.reduce((counts, check) => {
+      const status = check.status ?? 'unknown';
+      counts[status] = (counts[status] ?? 0) + 1;
+      return counts;
+    }, Object.create(null)),
     findingCount: report.findings?.length, deliverableCount: report.deliverables?.length,
     unfinishedCount: report.unfinished?.length, firstUnfinished: preview(report.unfinished?.[0]), coverage: coverageSummary(report.coverage) };
 }
@@ -111,6 +134,8 @@ export function compactOutput(action, value) {
     case 'implement':
     case 'fix': return hostWriteReceipt(value);
     case 'review-notes': return fields(value, ['revision', 'ticket']);
+    case 'verify-check': return { ...fields(value, ['taskId', 'deliveryId', 'name', 'status', 'reason', 'exitCode', 'receiptHash', 'reused']),
+      stepCount: value.steps?.length, detail: { section: 'verification', receiptHash: value.receiptHash } };
     case 'poll': return { ...value, run: runReceipt(value.run) };
     case 'reconcile': return recoveryReceipt(value);
     default: return value;
@@ -124,7 +149,7 @@ export function compactError(error) {
 }
 
 const sections = ['requirement', 'contract', 'decisions', 'draft', 'draft-lines', 'planReview', 'delivery',
-  'resultReview', 'result-findings', 'host-write', 'questions', 'reviewNotes', 'run'];
+  'resultReview', 'plan-findings', 'result-findings', 'host-write', 'questions', 'reviewNotes', 'run', 'verification'];
 
 function windowOf(items, { start = 1, count = 20 }) {
   if (!Number.isSafeInteger(start) || start < 1 || !Number.isSafeInteger(count) || count < 1 || count > 80) {
@@ -181,12 +206,18 @@ export function contextView(state, taskDir, input, readChanges) {
     case 'contract': return state.plan?.contract ?? null;
     case 'decisions': return { answers: promptDecisions(state), dispositions: state.plan?.dispositions ?? [] };
     case 'host-write': return hostWriteDetail(state, input, readChanges);
+    case 'plan-findings':
     case 'result-findings': {
-      const review = state.resultReview;
-      if (!review || (input.token !== undefined && input.token !== review.token)) throw Error('请核对当前成果评审票据。');
+      const review = input.section === 'plan-findings' ? state.planReview : state.resultReview;
+      if (!review || (input.token !== undefined && input.token !== review.token)) throw Error('请核对当前评审票据。');
       const findings = input.id === undefined ? review.findings.map(row => ({ ...fields(row, ['id', 'kind', 'severity', 'blocking']),
         description: preview(row.description), approved: review.approvedSuggestionIds?.includes(row.id) === true })) : review.findings;
       return { reviewToken: review.token, findings: rowsById(findings, input) };
+    }
+    case 'verification': {
+      const item = state.verifications?.find(v => v.receiptHash === input.receiptHash);
+      if (!item) throw Error('本任务没有该验证回执。');
+      return input.start === undefined ? item : windowOf(item.steps, input);
     }
     case 'delivery': return deliveryView();
     case 'draft':

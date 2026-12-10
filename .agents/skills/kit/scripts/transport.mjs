@@ -446,7 +446,11 @@ export async function withVerificationSandbox(root, cwd, sourceProbe, copyProbe,
         "const r=require('node:child_process').spawnSync(process.execPath,['-e','process.stdout.write(\"ok\")'],{encoding:'utf8'});",
         "if(r.error||r.status!==0||r.stdout!=='ok'){process.stderr.write(String(r.error?.code??r.status));process.exit(1)}",
       ].join('\n')]);
-      if (result.exitCode !== 0 || result.stderr) throw Error('Node test runner child process unavailable in this sandbox: ' + (result.stderr || result.exitCode));
+      if (result.exitCode !== 0 || result.stderr) {
+        const error = Error('Node test runner child process unavailable in this sandbox: ' + (result.stderr || result.exitCode));
+        if (/^(EPERM|EACCES)$/.test(result.stderr?.trim())) error.code = 'KIT_NODE_SPAWN_DENIED';
+        throw error;
+      }
     }
     return work(execute, info.userAgent ?? 'Codex app-server', checkNodeTestChildren);
   });

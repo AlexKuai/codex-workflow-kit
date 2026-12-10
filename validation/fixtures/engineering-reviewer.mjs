@@ -16,6 +16,8 @@ export function reviewFormatter(prompt, observed) {
     const plan = reviewText(prompt, 'plan.body');
     const findings = plan.includes('format({ value, upper })') ? [{
       id: 'F1', kind: 'defect', severity: 'medium', blocking: true, evidence: location,
+      blockingBasis: [{ requirement: 'preserve old callers', failureScenario: location,
+        closesWhen: 'The existing positional invocation remains supported.' }],
       description: 'An object-only argument would break the existing positional caller. Add an optional second argument.',
     }] : [];
     return { status: findings.length ? 'changes-requested' : 'passed', markdown: location, findings };
@@ -44,13 +46,14 @@ export function reviewFormatter(prompt, observed) {
   ].map(([description, status, evidence]) => ({ description, status, evidence }));
   const findings = guide.includes("format('Ada', { upper: true })") ? [] : [{
     id: 'R1', kind: 'defect', severity: 'medium', blocking: true,
-    description: 'Show the upper option in the guide example.', evidence: 'guide.md:1 ' + guide.trim(),
+    paths: ['guide.md'], description: 'Show the upper option in the guide example.', evidence: 'guide.md:1 ' + guide.trim(),
   }];
+  if (!findings.length) checks.push({ description: '复核 R1', status: 'passed', evidence: guide.trim() });
   return { status: findings.length ? 'changes-requested' : 'passed', markdown: 'Checked the formatter and guide.', findings, checks,
     browser: { required: false, status: 'not-applicable', reason: 'Node library and Markdown example.', scenarios: [] },
     coverage: [
-      { path: 'format.mjs', fileRole: 'code', status: 'reviewed', evidence: source.trim() },
-      { path: 'format.test.mjs', fileRole: 'code', status: 'reviewed', evidence: test.trim() },
-      { path: 'guide.md', fileRole: 'non-code', status: 'reviewed', evidence: guide.trim() },
+      { path: 'format.mjs', relatedPaths: ['display.mjs', 'format.test.mjs'], fileRole: 'code', status: 'reviewed', evidence: source.trim() },
+      { path: 'format.test.mjs', relatedPaths: ['format.mjs', 'display.mjs'], fileRole: 'code', status: 'reviewed', evidence: test.trim() },
+      { path: 'guide.md', relatedPaths: ['format.mjs'], fileRole: 'non-code', status: 'reviewed', evidence: guide.trim() },
     ] };
 }

@@ -5,7 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import * as store from '../.agents/skills/kit/scripts/store.mjs';
-import { editablePlanBody, renderPlanDecisions } from '../.agents/skills/kit/scripts/plan-decisions.mjs';
+import { execute } from '../.agents/skills/kit/scripts/runner.mjs';
+import { answerQuestions, promptDecisions, questionView } from '../.agents/skills/kit/scripts/questions.mjs';
+import { reviewIndex, reviewText } from './fixtures/review-input.mjs';
+import { editablePlanBody, planLineDelta, planReportStatus, renderPlanDecisions } from '../.agents/skills/kit/scripts/plan-decisions.mjs';
 
 const contract = {
   kind: 'modify', deliverables: [{ id: 'D1', description: 'Display greeting' }],
@@ -14,6 +17,27 @@ const contract = {
 const suggestion = { id: 'R1', kind: 'suggestion', blocking: false,
   description: 'Use the existing display helper', evidence: 'The plan calls for a new helper.' };
 const accept = { id: 'R1', decision: 'accepted', reason: 'Use the existing helper | reuse its test.' };
+const blocker = { id: 'R1', kind: 'defect', blocking: true, severity: 'high',
+  description: 'Existing caller would lose the greeting.', evidence: 'app.js calls display(name).',
+  blockingBasis: [{ requirement: 'Display greeting', failureScenario: 'display(name) no longer prints a greeting.',
+    closesWhen: 'Existing callers still display the greeting.' }] };
+
+function independent(t, p) {
+  const original = process.env.CODEX_THREAD_ID;
+  process.env.CODEX_THREAD_ID = 'plan-author';
+  t.after(() => { if (original === undefined) delete process.env.CODEX_THREAD_ID; else process.env.CODEX_THREAD_ID = original; });
+  const inspect = async () => ({ models: [{ id: 'm', efforts: ['low'] }], hostSettings: { model: 'm', effort: 'low' } });
+  return async (status, findings, options = {}) => {
+    let prompt;
+    const review = await execute(p.root, p.id, 'review-plan', options, { inspect, transport: async o => {
+      prompt = o.prompt;
+      const threadId = randomUUID(), model = 'm', effort = 'low';
+      await o.onThread(threadId, { model, effort });
+      return { model, effort, threadId, text: JSON.stringify({ status, findings, markdown: 'Independent review of greeting.' }) };
+    } });
+    return { review, index: reviewIndex(prompt), brief: JSON.parse(reviewText(prompt, '@brief')) };
+  };
+}
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-plan-decisions-'));
@@ -160,4 +184,71 @@ test('blocked execution is recorded in the table and never inherits an earlier r
   assert.match(next.reviewCarryReason, /执行受阻/);
   assert.equal(next.dispositions[0].sourceArtifact, d.artifact);
   assert.equal(p.gate().ok, false);
+});
+
+test('optional feedback permits implementation and isolated environment failures route back to review', async t => {
+  const p = fixture(t), review = independent(t, p);
+  await review('changes-requested', [{ ...suggestion, severity: 'low', blockingBasis: [] }]);
+  assert.equal(p.gate().ok, true);
+  store.updateTask(p.root, p.id, state => { state.supplements.push('Show it in the inline preview.'); });
+  assert.equal(store.verifiedPlanReviewStatus(p.root, p.state(), store.snapshot(p.root).hash), 'stale');
+  assert.equal(p.gate().ok, false);
+  const environment = { ...blocker, kind: 'environment', evidence: 'The isolated reader lacks access to required sources.' };
+  assert.equal((await review('changes-requested', [environment])).review.status, 'blocked');
+  assert.equal(store.nextCommand(p.state(), { planReview: 'blocked' }), '$kit-review-plan');
+  assert.equal((await review('blocked', [environment, { ...blocker, id: 'R2' }])).review.status, 'changes-requested');
+  assert.equal(p.gate({ skipReview: true }).ok, false);
+  await assert.rejects(review('changes-requested', [{ ...blocker, blockingBasis: [] }]), /阻塞项/);
+});
+
+test('separated plan edits omit the retained section and every blocker cites a user requirement', () => {
+  assert.deepEqual(planLineDelta('Old first\nKeep this\nOld last', 'New first\nKeep this\nNew last'), { hunks: [
+    { startLine: 1, oldStartLine: 1, removedLines: ['Old first'], changedLines: ['New first'] },
+    { startLine: 3, oldStartLine: 3, removedLines: ['Old last'], changedLines: ['New last'] },
+  ] });
+  assert.throws(() => planReportStatus({ status: 'changes-requested', findings: [blocker] }, ['Unrelated request']), /原话/);
+});
+
+test('a repeated disputed blocker produces one scope card, persists the answer and still needs independent closure', async t => {
+  const p = fixture(t), review = independent(t, p);
+  const first = await review('changes-requested', [blocker]);
+  assert.ok(first.brief.plan.body.includes('Keep the existing validation'));
+  assert.equal(first.index.sections.includes('planDelta'), false);
+  assert.equal(first.review.receiptSource, 'child-response');
+  assert.equal(first.review.runId, p.state().runs.at(-1).id);
+  assert.equal(first.review.reviewerThreadId, p.state().runs.at(-1).threadId);
+  p.revise(p.begin(), { dispositions: [{ ...accept, decision: 'rejected', reason: 'Caller believed to be out of scope.' }] });
+  const second = await review('changes-requested', [{ ...blocker, id: 'R9' }]);
+  assert.ok(second.index.sections.includes('planDelta'));
+  assert.equal(second.brief.plan.body, undefined);
+  assert.deepEqual(second.brief.planDelta.priorFindings, [blocker]);
+  assert.equal(JSON.stringify(second.brief.planDelta).includes('Keep the existing validation'), false);
+  assert.deepEqual(p.state().runs.map(r => r.planReviewMode), ['full', 'incremental']);
+  const { pending } = questionView(p.state());
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].id, second.review.scopeQuestionId);
+  assert.match(pending[0].prompt, /R9.*Display greeting/);
+  answerQuestions(p.root, p.id, { answers: [{ id: pending[0].id, answer: 'Preserve that caller.' }] });
+  assert.equal(p.gate({ skipReview: true }).ok, false);
+  p.revise(p.begin(), { dispositions: [{ ...accept, id: 'R9' }] });
+  const third = await review('passed', []);
+  assert.equal(third.index.sections.includes('planDelta'), false);
+  assert.ok(third.brief.decisions.some(q => q.answer === 'Preserve that caller.'));
+  assert.equal(promptDecisions(p.state()).find(q => q.id === pending[0].id).answer, 'Preserve that caller.');
+  assert.equal(p.gate().ok, true);
+});
+
+test('contract, workspace, or previous evidence changes require the full plan on re-review', async t => {
+  const p = fixture(t), review = independent(t, p);
+  await review('changes-requested', [blocker]);
+  p.revise(p.begin(), { dispositions: [accept], contract: { ...contract, acceptanceCriteria: ['Greeting can be heard.'] } });
+  const contractCheck = await review('changes-requested', [blocker]);
+  assert.ok(!contractCheck.index.sections.includes('planDelta'));
+  p.revise(p.begin(), { dispositions: [accept], contract: p.state().plan.contract });
+  fs.writeFileSync(path.join(p.root, 'app.js'), 'new source');
+  const workspaceCheck = await review('changes-requested', [blocker]);
+  assert.ok(!workspaceCheck.index.sections.includes('planDelta'));
+  p.revise(p.begin(), { dispositions: [accept], contract: p.state().plan.contract });
+  fs.appendFileSync(path.join(p.dir, workspaceCheck.review.artifact), 'changed');
+  assert.ok(!(await review('passed', [])).index.sections.includes('planDelta'));
 });

@@ -4,7 +4,8 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { deliveryRanCommands, userAuthorizedVerification } from './host-commands.mjs';
-import { projectChecks } from './named-checks.mjs';
+import { projectChecks, projectChecksView } from './named-checks.mjs';
+import { verificationSpec } from './delivery-report.mjs';
 import { snapshot } from './snapshot.mjs';
 import { reportHash, Unchanged, updateBoundTask } from './store.mjs';
 import { withVerificationSandbox } from './transport.mjs';
@@ -14,18 +15,6 @@ const outputLimit = 4096;
 const digest = data => createHash('sha256').update(data).digest('hex');
 const excluded = /^(?:\.agents|\.codex|\.codex-workflow|\.git|\.aws|\.ssh|\.gnupg|node_modules|\.env(?:\..*)?|\.npmrc|\.pypirc|.*\.(?:pem|key|pfx|p12))$/i;
 const eligible = name => !name.split('/').some(part => excluded.test(part));
-
-function specification(input) {
-  const commands = input.commands ?? [input.command];
-  if (typeof input.name !== 'string' || !input.name.trim() || input.name.length > 200 ||
-      (input.commands && input.command) || !Array.isArray(commands) || !commands.length || commands.length > 16 ||
-      commands.some(argv => !Array.isArray(argv) || !argv.length || argv.length > 128 ||
-        argv.some(arg => typeof arg !== 'string' || !arg || arg.includes('\0') || arg.length > 8192))) throw Error('Invalid verification name or argv.');
-  const expectedOutput = input.expectedOutput ?? [];
-  if (!Array.isArray(expectedOutput) || expectedOutput.length > commands.length ||
-      expectedOutput.some(s => s !== null && (typeof s !== 'string' || s.length > 2048))) throw Error('Invalid expected stdout for verification steps.');
-  return { name: input.name, commands, expectedOutput };
-}
 
 function currentDelivery(state, id) {
   const delivery = state.delivery;
@@ -41,7 +30,7 @@ function authorization(root, state, spec, checks, host) {
   if (checks.some(matches) && run?.projectChecks?.some(matches)) return 'configured';
   if (deliveryRanCommands(root, run, spec.commands)) return 'delivery-journal';
   if (userAuthorizedVerification(root, host, spec)) return 'current-user';
-  throw Error('No matching verification authorization for this command. Check the delivery journal, named checks or explicit user request.');
+  return null;
 }
 
 // Copy bytes through the stable snapshot reader. Never traverse links or copy
@@ -88,12 +77,20 @@ function runtimeHash(commands) {
   return reportHash({ platform: process.platform, version: process.version, release: os.release(), files, environment });
 }
 
+function sameRequest(item, spec) {
+  return item.name === spec.name && isDeepStrictEqual(item.commands, spec.commands) && isDeepStrictEqual(item.expectedOutput, spec.expectedOutput);
+}
+
 export function verificationReceipts(state, workspaceHash, checks = []) {
-  return (state.verifications ?? []).flatMap(item => {
+  const requests = state.delivery?.executor === 'host' && state.delivery.planVersion === state.plan?.version ?
+    state.delivery.verificationRequests ?? [] : [];
+  const pending = new Set(requests);
+  const results = (state.verifications ?? []).flatMap(item => {
     if (!item || item.source !== 'isolated-verifier' || item.taskId !== state.id ||
         item.deliveryId !== state.delivery?.id || item.planVersion !== state.plan?.version ||
         item.workspaceHash !== workspaceHash || workspaceHash !== state.delivery?.afterHash) return [];
     if (item.authorization === 'configured' && !checks.some(c => c.name === item.name && isDeepStrictEqual(c.command, item.command))) return [];
+    for (const spec of pending) if (sameRequest(item, spec)) pending.delete(spec);
     const { receiptHash, ...receipt } = item;
     let reason;
     try {
@@ -106,6 +103,13 @@ export function verificationReceipts(state, workspaceHash, checks = []) {
     return [seal({ source: 'isolated-verifier', taskId: state.id, deliveryId: state.delivery.id, workspaceHash,
       name: item.name, previousReceiptHash: receiptHash, reason, status: 'blocked', exitCode: null })];
   });
+  for (const spec of pending) {
+    const reason = workspaceHash === state.delivery.afterHash ? '缺少有效副本回执。请核对命名配置、交付命令记录或当前用户的精确授权，再用 verify-check 复跑。' :
+      '工作区已变化，无法将该请求的副本结果绑定到当前交付。';
+    results.push(seal({ source: 'verification-request', taskId: state.id, deliveryId: state.delivery.id,
+      planVersion: state.plan.version, workspaceHash, ...spec, status: 'blocked', exitCode: null, reason }));
+  }
+  return results;
 }
 
 function stepResult(argv, response, expected) {
@@ -131,13 +135,26 @@ function writableSourceSample(root, entries) {
   throw Error('No writable ordinary source file for the read-only sandbox probe.');
 }
 
-export async function verifyCheck(root, id, input, { sandbox = withVerificationSandbox, signal } = {}) {
-  const state = updateBoundTask(root, id, s => new Unchanged(s)), spec = specification(input);
+export async function verifyCheck(root, id, input, { sandbox = withVerificationSandbox, signal, automatic = false } = {}) {
+  const state = updateBoundTask(root, id, s => new Unchanged(s)), spec = verificationSpec(input);
   if (input.timeoutMs != null && (!Number.isSafeInteger(input.timeoutMs) || input.timeoutMs < 1 || input.timeoutMs > 2_147_483_647)) throw Error('Invalid verification timeoutMs.');
   const delivery = currentDelivery(state, input.deliveryId);
   const baseline = snapshot(root);
-  if (baseline.hash !== delivery.afterHash) throw Error('Delivery workspace has changed before verification.');
-  const granted = authorization(root, state, spec, projectChecks(root), process.env.CODEX_THREAD_ID);
+  if (baseline.hash !== delivery.afterHash) {
+    if (automatic) return;
+    throw Error('Delivery workspace has changed before verification.');
+  }
+  const checks = projectChecks(root);
+  const granted = authorization(root, state, spec, checks, process.env.CODEX_THREAD_ID);
+  if (!granted) {
+    if (automatic) return; // Expose the still-pending obligation without resolving or launching an untrusted executable.
+    throw Error('No matching verification authorization for this command. Check the delivery journal, named checks or explicit user request.');
+  }
+  if (input.force !== true) {
+    const prior = verificationReceipts(state, baseline.hash, checks).find(item => item.source === 'isolated-verifier' &&
+      sameRequest(item, spec) && (item.status === 'passed' || automatic));
+    if (prior) return { ...prior, reused: true };
+  }
   const receipt = { source: 'isolated-verifier', taskId: id, deliveryId: delivery.id, planVersion: state.plan.version,
     workspaceHash: baseline.hash, ...spec, ...(spec.commands.length === 1 && { command: spec.commands[0] }),
     authorization: granted, runtimeHash: runtimeHash(spec.commands), startedAt: new Date().toISOString(), steps: [], exitCode: null, status: 'blocked' };
@@ -165,7 +182,21 @@ export async function verifyCheck(root, id, input, { sandbox = withVerificationS
         const step = stepResult(argv, await execute(argv), spec.expectedOutput[i]);
         receipt.steps.push(step);
         receipt.exitCode = step.exitCode;
-        if (step.exitCode !== 0 || step.expectedMatched === false) { receipt.status = 'failed'; return; }
+        if (step.exitCode !== 0 || step.expectedMatched === false) {
+          receipt.status = 'failed';
+          // A single TAP failure may be a test that tried to launch Node.
+          // Preserve the failing step. Verify the capability independently
+          // before classifying that result as an environment block.
+          if (step.exitCode !== 0 && /^node(?:\.exe)?$/i.test(path.basename(argv[0])) && checkNodeTestChildren &&
+              /^# fail 1\s*$/m.test(step.stdout) && /spawnSync [^\r\n]*\bnode(?:\.exe)? (?:EPERM|EACCES)\b/i.test(step.stdout)) {
+            try { await checkNodeTestChildren(); }
+            catch (error) {
+              if (error.code === 'KIT_NODE_SPAWN_DENIED') throw error;
+              if (signal?.aborted) throw error;
+            }
+          }
+          return;
+        }
       }
       receipt.status = 'passed';
     }, { timeoutMs: input.timeoutMs, signal });
@@ -183,6 +214,7 @@ export async function verifyCheck(root, id, input, { sandbox = withVerificationS
       }
     }
   }
+  if (automatic) signal?.throwIfAborted();
   receipt.finishedAt = new Date().toISOString();
   receipt.output = receipt.steps.map(s => [s.stdout, s.stderr].filter(Boolean).join('\n')).join('\n').slice(0, outputLimit);
   receipt.outputHash = digest(JSON.stringify(receipt.steps.map(s => s.outputHash)));
@@ -191,8 +223,19 @@ export async function verifyCheck(root, id, input, { sandbox = withVerificationS
     if (snapshot(root).hash !== baseline.hash) throw Error('Delivery workspace changed during verification.');
     const saved = seal(receipt);
     s.verifications = (s.verifications ?? []).filter(v => v.deliveryId === delivery.id &&
-      !(v.name === spec.name && isDeepStrictEqual(v.commands, spec.commands) && isDeepStrictEqual(v.expectedOutput, spec.expectedOutput)));
+      !sameRequest(v, spec));
     s.verifications.push(saved);
     return saved;
   });
+}
+
+export async function verifyDeliveryRequests(root, id, state, options = {}) {
+  const delivery = state.delivery;
+  if (state.run || (state.draft && state.draft.phase !== 'review') || state.questions.some(q => !q.closed && q.answer == null) ||
+      delivery?.executor !== 'host' || delivery.cancelled || delivery.planVersion !== state.plan?.version ||
+      !delivery.verificationRequests?.length || projectChecksView(root).error) return;
+  for (const request of delivery.verificationRequests) {
+    options.signal?.throwIfAborted();
+    await verifyCheck(root, id, { ...verificationSpec(request), deliveryId: delivery.id }, { ...options, automatic: true });
+  }
 }

@@ -38,6 +38,8 @@ test('counts task-linked host turns and shared reviewer journals only once, expo
   const result = await taskMetrics(dir, state);
   assert.equal(result.observed.total_tokens, 50 + 30 + 19);
   assert.equal(result.stages['host/review-plan'].turns, 1);
+  assert.equal(result.stages['host/review-plan'].measuredResponses, 1);
+  assert.equal(result.reviewModes['review-plan/unknown'], 2);
   assert.equal(result.reviewerThreads, 1);
   assert.equal(result.countedReviewTurns, 2);
   assert.equal(result.firstDeliveryMs, 16000);

@@ -74,6 +74,75 @@ export function renderPlanDecisions(body, rows) {
   return notes.trimEnd() + '\n\n' + heading + '\n\n' + decisionTable(rows);
 }
 
+// Omit unchanged lines from the repeat review's reading list. The complete
+// current body remains addressable when an interface or impact needs tracing.
+export function planLineDelta(previous, current) {
+  const before = previous.split(/\r?\n/), after = current.split(/\r?\n/);
+  let first = 0, endBefore = before.length, endAfter = after.length;
+  while (first < endBefore && first < endAfter && before[first] === after[first]) first++;
+  while (first < endBefore && first < endAfter && before[endBefore - 1] === after[endAfter - 1]) {
+    endBefore--;
+    endAfter--;
+  }
+  // Unique retained lines anchor separated edits without a quadratic diff.
+  const anchors = new Map();
+  for (let i = first; i < endAfter; i++) anchors.set(after[i], anchors.has(after[i]) ? -1 : i);
+  const hunks = [];
+  let oldStart = first, newStart = first;
+  function addHunk(oldEnd, newEnd) {
+    while (oldStart < oldEnd && newStart < newEnd && before[oldStart] === after[newStart]) { oldStart++; newStart++; }
+    while (oldStart < oldEnd && newStart < newEnd && before[oldEnd - 1] === after[newEnd - 1]) { oldEnd--; newEnd--; }
+    if (oldStart < oldEnd || newStart < newEnd) hunks.push({ oldStartLine: oldStart + 1, startLine: newStart + 1,
+      removedLines: before.slice(oldStart, oldEnd), changedLines: after.slice(newStart, newEnd) });
+  }
+  for (let i = first; i < endBefore; i++) {
+    const j = anchors.get(before[i]);
+    if (j === undefined || j < newStart) continue;
+    addHunk(i, j);
+    oldStart = i + 1;
+    newStart = j + 1;
+  }
+  addHunk(endBefore, endAfter);
+  return { hunks };
+}
+
+export function planReportStatus(report, requirements) {
+  const normalize = value => value.trim().replace(/\s+/gu, ' ').toLowerCase();
+  const sources = requirements.map(normalize);
+  for (const item of report.findings) {
+    const basis = item.blockingBasis;
+    if (!Array.isArray(basis) || basis.length !== Number(item.blocking) ||
+        basis.some(row => ['requirement', 'failureScenario', 'closesWhen'].some(key =>
+          typeof row?.[key] !== 'string' || !row[key].trim()))) {
+      throw Error('阻塞项须提供一组原始要求、失败场景和关闭条件，非阻塞项的 blockingBasis 应为空。');
+    }
+    if (item.blocking && !sources.some(source => source.includes(normalize(basis[0].requirement)))) {
+      throw Error('阻塞项的 requirement 必须引用原始需求、用户补充或已答决策中的原话。');
+    }
+    if (item.kind === 'suggestion' && item.blocking) throw Error('可选建议不得阻塞；有证据的验收缺陷应归为 defect 或 test。');
+  }
+  const blockers = report.findings.filter(item => item.blocking);
+  if (report.status === 'passed' && blockers.length) throw Error('Passed review conflicts with its findings');
+  if (blockers.some(item => item.kind !== 'environment')) return 'changes-requested';
+  if (blockers.length) return 'blocked';
+  if (report.status === 'changes-requested') {
+    if (report.findings.length && report.findings.every(item => item.kind === 'suggestion')) return 'passed';
+    throw Error('要求修改计划时须给出有验收依据的阻塞项。');
+  }
+  return report.status;
+}
+
+export function repeatedPlanDisputes(previous, current, dispositions) {
+  const rejectedIds = new Set(dispositions.filter(row => row.sourceArtifact === previous.artifact &&
+    row.decision === 'rejected').map(row => row.id));
+  const normalize = value => value.trim().replace(/\s+/gu, ' ');
+  return current.findings.filter(item => item.blocking && item.kind !== 'environment' &&
+    previous.findings.some(old => old.blocking && rejectedIds.has(old.id) && old.blockingBasis?.[0] &&
+      normalize(old.evidence) === normalize(item.evidence) &&
+      normalize(old.blockingBasis[0].requirement) === normalize(item.blockingBasis[0].requirement) &&
+      normalize(old.blockingBasis[0].failureScenario) === normalize(item.blockingBasis[0].failureScenario)));
+}
+
 export function assessReviewCarry(plan, contract, review, revisionKind) {
   if (!plan.contract) return { carry: false, reason: '旧计划缺少结构化交付目标，需要重新评审。' };
   const changed = Object.keys(contract).filter(key => JSON.stringify(plan.contract[key]) !== JSON.stringify(contract[key]));

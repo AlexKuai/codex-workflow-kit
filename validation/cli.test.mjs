@@ -181,7 +181,9 @@ for (const git of [false, true])
     assert.deepEqual(fix.ids, ['R1']);
     writeFileSync(file, '你好');
     cli('finish-write', { runId: fix.runId, report: { ...deliveryReport, markdown: '修复 R1' } });
-    reviewer.reply(textReview(checkedFile));
+    const fixedReview = textReview(checkedFile);
+    fixedReview.checks.push({ description: '复核 R1', status: 'passed', evidence: 'hello.txt now contains the requested greeting.' });
+    reviewer.reply(fixedReview);
     const passed = cli('$kit-review-result');
     assert.equal(passed.status, 'passed');
     const invocation = JSON.parse(readFileSync(join(reviewer.env.CODEX_HOME, 'invocation.json'), 'utf8'));

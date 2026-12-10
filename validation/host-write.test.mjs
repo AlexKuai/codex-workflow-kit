@@ -169,8 +169,16 @@ test('author starts before editing, recovers the original scope, and submits one
   assert.equal(resumed.runId, runId);
   assert.deepEqual(resumed.plan.contract, contract);
   assert.deepEqual(resumed.changedFiles, ['note.md']);
-  const request = { runId, report };
+  const verificationRequests = [{ name: 'example', command: ['node', 'example.mjs'], expectedOutput: ['done'] }];
+  for (const entry of [{ force: true }, { commands: ['node example.mjs'] }, { expectedOutput: ['one', 'two'] }]) {
+    assert.throws(() => writer.finishHostWrite(root, id, { runId, report: { ...report,
+      verificationRequests: [{ ...verificationRequests[0], ...entry }] } }), /verification|expected stdout/);
+  }
+  const request = { runId, report: { ...report, verificationRequests: [
+    ...verificationRequests, { name: 'example', commands: [['node', 'example.mjs']], expectedOutput: ['done'] },
+  ] } };
   const delivery = writer.finishHostWrite(root, id, request);
+  assert.deepEqual(delivery.verificationRequests, [{ name: 'example', commands: [['node', 'example.mjs']], expectedOutput: ['done'] }]);
   assert.equal(delivery.hostExecution.executor, 'host');
   assert.equal(delivery.hostExecution.receiptSource, 'host-report');
   assert.equal(delivery.childExecution, undefined);

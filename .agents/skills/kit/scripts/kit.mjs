@@ -125,7 +125,13 @@ async function withRunEvents(start, readCurrentRun) {
   const controller = new AbortController();
   let monitor;
   function notify(event) {
-    process.stderr.write(JSON.stringify(event) + '\n');
+    // Full output remains available to interactive inspectors. The compact
+    // dispatch exposes only a run handle and events requiring host action.
+    if (!compact || event.event === 'questions' || event.event === 'started' ||
+        (event.event === 'approval' && ['pending', 'unsupported', 'denied', 'withdrawn'].includes(event.status))) {
+      const message = compact && event.event === 'started' ? { event: 'started', runId: event.runId } : event;
+      process.stderr.write(JSON.stringify(message) + '\n');
+    }
     if (event.event !== 'started') return;
     clearInterval(monitor);
     monitor = setInterval(() => {
@@ -304,6 +310,21 @@ async function main(action, args, views) {
     const task = await summary();
     return { commands, task, next: task.nextCommand };
   }
+  if (action === 'wait') {
+    if (typeof p.runId !== 'string' || !p.runId) fail('请提供派发回执中的 runId');
+    const { waitForReview } = await import('./review-wait.mjs');
+    const stopped = await waitForReview(() => runner.pollRun(root, id, { runId: p.runId }));
+    if (stopped.event !== 'finished') return stopped;
+    state = store.readTask(root, id);
+    const run = state.runs.find(item => item.id === p.runId);
+    const token = run?.planReviewToken ?? run?.resultReviewTicket?.token;
+    const report = token && state.reviews.find(review => review.token === token);
+    if (report) {
+      const receipt = await stageReceipt(report);
+      return { ...stopped, report: views ? views.compactOutput(run.action, receipt) : receipt, nextCommand: receipt.nextCommand };
+    }
+    return { ...stopped, nextCommand: (await summary()).nextCommand };
+  }
   if (action === 'poll') {
     const polled = runner.pollRun(root, id, { runId: p.runId });
     if (polled.run?.executor === 'host') polled.live = null;
@@ -344,7 +365,7 @@ async function main(action, args, views) {
       state = store.readTask(root, id);
     }
     if (state.draft?.phase === 'review' && !state.run && !unanswered.length) {
-      const result = await withRunEvents(deps => runner.execute(root, id, 'review-result', {}, deps), () => store.readTask(root, id).run);
+      const result = await dispatchReview('review-result', {});
       state = store.readTask(root, id);
       return { ...await summary(), recovery: { review: result } };
     }
@@ -355,7 +376,7 @@ async function main(action, args, views) {
   if (action === 'status') return summary();
   if (action === 'context') {
     const taskDir = store.taskDir(root, id);
-    const reader = views ?? (['host-write', 'result-findings'].includes(p.section) ? await import('./output-view.mjs') : null);
+    const reader = views ?? (['host-write', 'plan-findings', 'result-findings'].includes(p.section) ? await import('./output-view.mjs') : null);
     return reader ? reader.contextView(state, taskDir, p, run => host.hostWriteChanges(root, id, run)) : { id, taskDir, state };
   }
   if (action === 'read-backup') {
@@ -413,10 +434,24 @@ async function main(action, args, views) {
   if (action === 'checkpoint-plan') return store.checkpointPlan(root, id, p);
   if (['review-notes', 'save-review'].includes(action)) fail('成果报告和取证由独立评审线程提交。用 review-result 发起或 resume 接续。');
   if (action === 'revise-plan') return { ...store.beginRevision(root, id, p.focus ?? ''), projectChecks: projectChecksView(root) };
+  function dispatchReview(stage, options) {
+    return withRunEvents(async deps => {
+      if (stage === 'review-result' && state.delivery?.verificationRequests?.length) {
+        const { verifyDeliveryRequests } = await import('./isolated-verification.mjs');
+        await verifyDeliveryRequests(root, id, state, { signal: deps.signal });
+        deps.signal.throwIfAborted();
+      }
+      return runner.execute(root, id, stage, options, deps);
+    }, () => store.readTask(root, id).run);
+  }
+
   async function stageReceipt(report) {
     state = store.readTask(root, id);
-    const { nextStep, nextCommand } = await summary();
-    return { ...report, nextStep, nextCommand };
+    const { nextStep, nextCommand, pending } = await summary();
+    const scopeQuestion = report.scopeQuestionId && pending.find(q => q.id === report.scopeQuestionId);
+    return { ...report, taskId: id, nextStep, nextCommand,
+      ...(report.artifact && { artifactPath: join(store.taskDir(root, id), report.artifact) }),
+      ...(scopeQuestion && { scopeQuestion }) };
   }
   if (action === 'save-plan') return stageReceipt(store.savePlan(root, id, p, { requireDraft: true }));
   if (action === 'implement' || action === 'fix') return host.startHostWrite(root, id, action, p);
@@ -424,7 +459,7 @@ async function main(action, args, views) {
   if (['review-plan', 'review-result', 'restart-review'].includes(action)) {
     const stage = action === 'restart-review' ? 'review-result' : action;
     const options = action === 'restart-review' ? { ...p, restart: true } : p;
-    return stageReceipt(await withRunEvents(deps => runner.execute(root, id, stage, options, deps), () => store.readTask(root, id).run));
+    return stageReceipt(await dispatchReview(stage, options));
   }
   fail('未知操作 ' + action);
 }

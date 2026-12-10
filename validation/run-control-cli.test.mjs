@@ -36,6 +36,7 @@ test('installed use and poll are read-only for a live run; resume transfers its 
   const revision = readTask(root, id).revision;
   cli('bob', 'use', { id });
   assert.equal(cli('bob', 'poll', { runId }).run.id, runId);
+  assert.equal(cli('bob', 'wait', { runId }).event, 'questions');
   assert.equal(readTask(root, id).revision, revision);
   assert.throws(() => cli('bob', 'answer', answer), /主会话/);
   assert.throws(() => cli('bob', 'resume', { runId: randomUUID() }), /运行已变化/);
@@ -54,6 +55,18 @@ test('installed use and poll are read-only for a live run; resume transfers its 
   writeFileSync(join(root, '.codex', 'kit.json'), '{"transport":"unknown"}');
   assert.equal(cli('bob', 'status').transport.selected, 'app-server');
   assert.ok(cli('bob', 'cancel-run', { runId }).cancelRequestedAt);
+  updateTask(root, id, s => {
+    s.runs = [{ ...s.run, status: 'completed', planReviewToken: 'original' }];
+    s.run = null;
+    s.reviews = [
+      { token: 'original', status: 'passed', artifact: 'first.md' },
+      { token: 'newer', status: 'changes-requested', artifact: 'second.md' },
+    ];
+  });
+  const completed = cli('bob', 'wait', { runId });
+  assert.equal(completed.event, 'finished');
+  assert.equal(completed.report.artifact, 'first.md');
+  assert.throws(() => cli('bob', 'wait'));
 });
 
 test('doctor reports an unavailable App Server and probes exec only as an explicit alternative', t => {
@@ -84,4 +97,18 @@ test('doctor reports an unavailable App Server and probes exec only as an explic
   assert.equal(changed.ok, true);
   assert.deepEqual(changed.packageExtras, ['kit/references/obsolete.md']);
   assert.equal(changed.availableModels, null);
+});
+
+test('wait ignores progress and answered questions and returns only the bound review event', async () => {
+  const { waitForReview } = await import('../.agents/skills/kit/scripts/review-wait.mjs');
+  const run = { action: 'review-result', status: 'waiting', threadId: 'reviewer' };
+  const state = { taskId: 'task', runId: 'id', run, current: true, live: true, questions: [{ answer: 'yes' }] };
+  let reads = 0;
+  const terminal = await waitForReview(() => ({ ...state, current: ++reads < 3 }), async () => {});
+  assert.equal(reads, 3);
+  assert.equal(terminal.event, 'finished');
+  const approval = await waitForReview(() => ({ ...state, run: { ...run, pendingApprovals: [{ status: 'pending' }] } }));
+  assert.equal(approval.threadId, 'reviewer');
+  assert.equal(approval.event, 'approval');
+  assert.equal((await waitForReview(() => ({ ...state, live: false }))).nextCommand, '$kit-resume');
 });

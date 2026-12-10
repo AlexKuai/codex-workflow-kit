@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { gate, hostExecution, hostStageModel, readHostDeliveryReceipt, readSnapshot, reportHash, snapshot, stageHostDeliveryReceipt,
   taskDir, Unchanged, updateBoundTask } from './store.mjs';
 import { observedPaths, scanScope } from './coverage.mjs';
-import { completeReport, deliveryWithChecks } from './delivery-report.mjs';
+import { completeReport, declaredVerificationRequests, deliveryWithChecks } from './delivery-report.mjs';
 import { hostCommandEvidence, startCommandWindow } from './host-commands.mjs';
 import { projectChecks } from './named-checks.mjs';
 import { installedFiles, installationChanges } from './package-files.mjs';
@@ -109,7 +109,7 @@ function archiveDelivery(state, run, { delivery, submissionHash, finishedAt }) {
 export function finishHostWrite(root, id, { runId, report } = {}, { cancel = false } = {}) {
   return updateBoundTask(root, id, (state, host) => {
     if (!runId || (!cancel && (!report || typeof report !== 'object' || Array.isArray(report) ||
-        Object.keys(report).some(key => !Object.hasOwn(deliveryWithChecks.properties, key))))) {
+        Object.keys(report).some(key => key !== 'verificationRequests' && !Object.hasOwn(deliveryWithChecks.properties, key))))) {
       throw Error('请提交当前写入 runId 和完整的交付报告。');
     }
     const submissionHash = reportHash(cancel ? { cancelled: true } : report);
@@ -142,6 +142,7 @@ export function finishHostWrite(root, id, { runId, report } = {}, { cancel = fal
       deliverables: state.plan.contract.deliverables.map(item => ({ id: item.id, status: outcome, evidence: stopReason })),
       verification: [{ description: '交付验收', status: 'blocked', evidence: stopReason }],
     } : structuredClone(report);
+    if (parsed.verificationRequests !== undefined) parsed.verificationRequests = declaredVerificationRequests(parsed.verificationRequests);
     completeReport(parsed, state);
     const observed = hostCommandEvidence(root, run, parsed.namedChecks);
     const conflicts = observed.summary.checks.filter(check => check.verification === 'conflict');

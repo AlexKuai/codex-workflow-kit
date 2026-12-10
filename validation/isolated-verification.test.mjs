@@ -4,10 +4,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { reviewerFixture, textReview } from './fixtures/reviewer.mjs';
+import { reviewText } from './fixtures/review-input.mjs';
+import { resultReviewReport } from '../.agents/skills/kit/scripts/result-review.mjs';
 import { fixtureHost } from './fixtures/host-record.mjs';
-import { createTask, readTask, savePlan, updateTask } from '../.agents/skills/kit/scripts/store.mjs';
+import { beginReview, createTask, readTask, savePlan, updateTask } from '../.agents/skills/kit/scripts/store.mjs';
 import { snapshot } from '../.agents/skills/kit/scripts/snapshot.mjs';
-import { verificationReceipts, verifyCheck } from '../.agents/skills/kit/scripts/isolated-verification.mjs';
+import { verificationReceipts, verifyCheck, verifyDeliveryRequests } from '../.agents/skills/kit/scripts/isolated-verification.mjs';
 
 const commands = [['node', 'inventory.mjs', 'write'], ['node', 'inventory.mjs', 'read']];
 function fixture(t, configured = false) {
@@ -59,12 +63,155 @@ function fixture(t, configured = false) {
   return { root, id, hash, checks, input, sandbox, host };
 }
 
+function declare(root, id, requests) {
+  updateTask(root, id, state => Object.assign(state.delivery, { executor: 'host', verificationRequests: requests }));
+}
+
+test('review preflight runs journal-authorized steps with assertions and reuses the same receipt', async t => {
+  const { root, id, hash, input, sandbox } = fixture(t);
+  const spec = { name: input.name, commands: input.commands, expectedOutput: input.expectedOutput };
+  declare(root, id, [spec]);
+  let attempts = 0;
+  const options = { sandbox: (...args) => { attempts++; return sandbox(...args); } };
+  await verifyDeliveryRequests(root, id, readTask(root, id), options);
+  const first = verificationReceipts(readTask(root, id), hash);
+  assert.equal(first.length, 1);
+  assert.equal(first[0].authorization, 'delivery-journal');
+  assert.equal(first[0].steps[1].expectedMatched, true);
+  assert.equal(first[0].status, 'passed');
+  assert.equal(fs.existsSync(path.join(root, 'stock.json')), false);
+  await verifyDeliveryRequests(root, id, readTask(root, id), options);
+  assert.equal(attempts, 1);
+  assert.deepEqual(verificationReceipts(readTask(root, id), hash), first);
+  fs.writeFileSync(path.join(root, 'workspace-changed'), 'external edit');
+  await verifyDeliveryRequests(root, id, readTask(root, id), options);
+  assert.equal(attempts, 1);
+  assert.equal(verificationReceipts(readTask(root, id), snapshot(root).hash)[0].status, 'blocked');
+});
+
+test('an unobserved step cannot borrow a named check or self-authorize from the report', async t => {
+  const { root, id, hash, input, checks, host, sandbox } = fixture(t, true);
+  const extra = ['node', 'inventory.mjs', 'fail'];
+  const spec = { name: 'inventory', commands: [commands[0], extra], expectedOutput: [] };
+  declare(root, id, [spec]);
+  fs.appendFileSync(host.file, JSON.stringify({ type: 'event_msg', payload: { type: 'agent_message',
+    message: 'kit-verify ' + JSON.stringify(spec) } }) + '\n');
+  await verifyDeliveryRequests(root, id, readTask(root, id), { sandbox: () => assert.fail('unauthorized sandbox launch') });
+  assert.equal(readTask(root, id).verifications?.length ?? 0, 0);
+  const [unverified] = verificationReceipts(readTask(root, id), hash, checks);
+  assert.equal(unverified.source, 'verification-request'); assert.equal(unverified.status, 'blocked');
+  assert.equal(unverified.exitCode, null);
+  fs.appendFileSync(host.file, JSON.stringify({ type: 'event_msg', payload: { type: 'user_message',
+    message: 'kit-verify ' + JSON.stringify(spec) } }) + '\n');
+  await verifyDeliveryRequests(root, id, readTask(root, id), { sandbox });
+  const [failed] = verificationReceipts(readTask(root, id), hash, checks);
+  assert.equal(failed.authorization, 'current-user');
+  assert.equal(failed.status, 'failed'); assert.equal(failed.exitCode, 7);
+  await verifyDeliveryRequests(root, id, readTask(root, id), { sandbox: () => assert.fail('unneeded rerun') });
+  assert.deepEqual(verificationReceipts(readTask(root, id), hash, checks), [failed]);
+});
+
+test('the automatic verifier keeps the original environment blocker and an explicit retry replaces it', async t => {
+  const { root, id, hash, checks, sandbox } = fixture(t, true);
+  const spec = { name: 'inventory', commands: [commands[0]], expectedOutput: [] };
+  declare(root, id, [spec]);
+  let attempts = 0;
+  const options = { sandbox: () => { attempts++; throw Error('copy sandbox denied'); } };
+  await verifyDeliveryRequests(root, id, readTask(root, id), options);
+  await verifyDeliveryRequests(root, id, readTask(root, id), options);
+  assert.equal(attempts, 1);
+  const [blocked] = verificationReceipts(readTask(root, id), hash, checks);
+  assert.equal(blocked.authorization, 'configured'); assert.equal(blocked.status, 'blocked');
+  assert.equal(blocked.reason, 'copy sandbox denied');
+  const context = process.env.KIT_TEST_COPY_RUNTIME;
+  process.env.KIT_TEST_COPY_RUNTIME = 'new test runtime';
+  try {
+    const stale = verificationReceipts(readTask(root, id), hash, checks);
+    assert.equal(stale.length, 1);
+    assert.notEqual(stale[0].receiptHash, blocked.receiptHash);
+    await verifyDeliveryRequests(root, id, readTask(root, id), options);
+    assert.equal(attempts, 2);
+  } finally {
+    if (context === undefined) delete process.env.KIT_TEST_COPY_RUNTIME;
+    else process.env.KIT_TEST_COPY_RUNTIME = context;
+  }
+  const result = await verifyCheck(root, id, { ...spec, deliveryId: 'delivery' }, { sandbox });
+  assert.equal(result.status, 'passed');
+  assert.deepEqual(verificationReceipts(readTask(root, id), hash, checks), [result]);
+});
+
+for (const action of ['review-result', 'resume']) {
+  test(action + ' supplies the host verifier receipt to the independent reviewer before dispatch', t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-review-preflight-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const skills = path.join(root, '.agents', 'skills');
+    fs.cpSync(fileURLToPath(new URL('../.agents/skills/', import.meta.url)), skills, { recursive: true });
+    const reviewer = reviewerFixture(t, root);
+    function cli(cmd, input = {}) {
+      const result = spawnSync(process.execPath, [path.join(skills, 'kit', 'scripts', 'kit.mjs'), cmd, '--stdin'], {
+        cwd: root, env: { ...process.env, ...reviewer.env }, encoding: 'utf8', input: JSON.stringify(input),
+      });
+      assert.equal(result.status, 0, result.stderr || result.stdout);
+      return JSON.parse(result.stdout);
+    }
+    const check = { name: 'suite', command: ['node', '--test'] };
+    fs.mkdirSync(path.join(root, '.codex'));
+    fs.writeFileSync(path.join(root, '.codex', 'kit.json'), JSON.stringify({ checks: [check] }));
+    const { taskId, draft } = cli('new', { requestId: 'suite', requirement: 'Run the configured suite' });
+    cli('save-plan', { taskId, baseVersion: 0, draftId: draft.draftId, draftRevision: draft.draftRevision, markdown: 'Run suite.',
+      contract: { kind: 'investigate', deliverables: [{ id: 'D1', description: 'Suite result' }],
+        allowedChanges: [], excludedChanges: [], acceptanceCriteria: ['Observe the exit code'] } });
+    const start = cli('implement', { skipReview: true });
+    const namedChecks = [{ ...check, status: 'passed', exitCode: 0, evidence: 'Author reported a passed suite.' }];
+    cli('finish-write', { runId: start.runId, report: { outcome: 'completed', markdown: 'Suite inspected.',
+      deliverables: [{ id: 'D1', status: 'completed', evidence: 'Inspected project' }], unfinished: [], namedChecks,
+      verification: [{ description: 'suite', status: 'passed', evidence: 'Author reported completion.' }],
+      verificationRequests: [check] } });
+    if (action === 'resume') beginReview(root, taskId, 'result', { draft: true });
+    reviewer.reply({ ...textReview(), namedChecks, checks: [{ description: '原始需求逐项核对', status: 'passed', evidence: 'The suite was requested.' }] });
+    const result = cli(action);
+    const saved = action === 'resume' ? result.recovery.review : result;
+    const [receipt] = readTask(root, taskId).verifications;
+    assert.equal(receipt.authorization, 'configured');
+    // Only Kit and configuration exist, so the native read-only-source probe
+    // cannot be established. The command must never be claimed as executed.
+    assert.match(receipt.reason, /No writable ordinary source file/);
+    assert.deepEqual(receipt.steps, []);
+    assert.equal(saved.status, 'incomplete');
+    assert.deepEqual(saved.verificationOutcomes, [{ name: 'suite', receiptHash: receipt.receiptHash, status: 'blocked', exitCode: null }]);
+    const invocation = JSON.parse(fs.readFileSync(path.join(reviewer.env.CODEX_HOME, 'invocation.json'), 'utf8'));
+    assert.deepEqual(JSON.parse(reviewText(invocation.prompt, 'verifiedChecks')), [receipt]);
+  });
+}
+
+test('equal names with different assertions keep independent receipts and outcomes', async t => {
+  const { root, id, hash, input, sandbox } = fixture(t);
+  const spec = { name: 'replay', commands: input.commands, expectedOutput: [null, '10'] };
+  declare(root, id, [spec, { ...spec, expectedOutput: [null, 'unexpected'] }]);
+  await verifyDeliveryRequests(root, id, readTask(root, id), { sandbox });
+  const receipts = verificationReceipts(readTask(root, id), hash);
+  assert.deepEqual(receipts.map(item => [item.name, item.expectedOutput[1], item.status]), [
+    ['replay', '10', 'passed'], ['replay', 'unexpected', 'failed'],
+  ]);
+  assert.notEqual(receipts[0].receiptHash, receipts[1].receiptHash);
+  const outcomes = receipts.map(({ name, receiptHash, status, exitCode }) => ({ name, receiptHash, status, exitCode }));
+  const final = resultReviewReport(textReview(), { verificationOutcomes: outcomes });
+  assert.equal(final.status, 'changes-requested');
+  assert.deepEqual(final.verificationOutcomes, outcomes);
+});
+
 test('delivery-journal commands share a private copy, persist exact stdout assertions and reject stale receipts', async t => {
   const { root, id, hash, input, sandbox } = fixture(t);
   const result = await verifyCheck(root, id, input, { sandbox });
   assert.equal(result.status, 'passed'); assert.equal(result.authorization, 'delivery-journal');
   assert.equal(result.steps[1].stdout.trim(), '10'); assert.equal(result.steps[1].expectedMatched, true);
   assert.equal(fs.existsSync(path.join(root, 'stock.json')), false); assert.equal(snapshot(root).hash, hash);
+  const reused = await verifyCheck(root, id, input, { sandbox: () => assert.fail('verification already exists') });
+  assert.equal(reused.reused, true);
+  assert.equal(reused.receiptHash, result.receiptHash);
+  const fresh = await verifyCheck(root, id, { ...input, force: true }, { sandbox });
+  assert.equal(fresh.status, 'passed');
+  assert.notEqual(fresh.receiptHash, reused.receiptHash);
   const state = readTask(root, id);
   assert.equal(verificationReceipts(state, hash, []).length, 1);
   assert.equal(verificationReceipts(state, 'different', []).length, 0);
@@ -117,4 +264,17 @@ test('known Node subprocess prerequisite failure is recorded before running the 
   } });
   assert.equal(result.status, 'blocked'); assert.equal(result.exitCode, null);
   assert.match(result.reason, /EPERM/); assert.deepEqual(result.steps, []);
+});
+
+test('a failing README subprocess test requires an independent denial before it becomes an environment block', async t => {
+  const { root, id, input } = fixture(t);
+  const stdout = "not ok 1 - example\n  error: 'spawnSync /tools/node EPERM'\n# fail 1\n";
+  const invoke = probe => verifyCheck(root, id, input, { sandbox: (_r, _c, _src, _probe, run) =>
+    run(async () => ({ stdout, stderr: '', exitCode: 1 }), 'fixture', probe) });
+  assert.equal((await invoke(async () => {})).status, 'failed');
+  const denied = await invoke(async () => { throw Object.assign(Error('Independent child probe returned EPERM'), { code: 'KIT_NODE_SPAWN_DENIED' }); });
+  assert.equal(denied.status, 'blocked');
+  assert.equal(denied.exitCode, null);
+  assert.equal(denied.steps[0].exitCode, 1);
+  assert.equal(denied.steps[0].stdout, stdout);
 });

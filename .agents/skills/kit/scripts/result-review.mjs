@@ -34,10 +34,10 @@ const inspection = record({ status: choice('reviewed', 'partial', 'unread', 'not
 export const resultReviewSchema = record({
   status: choice('passed', 'changes-requested', 'incomplete'), markdown: text,
   findings: list(record({ id: findingId, kind: choice('defect', 'test', 'environment', 'suggestion'), blocking: { type: 'boolean' },
-    severity: choice('low', 'medium', 'high', 'critical'), description: text, evidence: text, reassesses: nullable(findingId), approval: nullable(record({ inScope: { type: 'boolean' },
+    severity: choice('low', 'medium', 'high', 'critical'), description: text, evidence: text, paths: nullable(list(text)), reassesses: nullable(findingId), approval: nullable(record({ inScope: { type: 'boolean' },
       userRequest: text, deliverableId: text, scopeEvidence: text })) })),
   coverage: list(record({ path: text, status: choice('reviewed', 'partial', 'unread', 'excluded'), evidence: text,
-    fileRole: choice('code', 'non-code', 'unknown'),
+    fileRole: choice('code', 'non-code', 'unknown'), relatedPaths: nullable(list(text)),
     inspection: nullable(record({ content: inspection, rendering: inspection })) })),
   checks: list(record({ description: text, status: state, evidence: text })),
   browser: record({ required: { type: 'boolean' }, status: state, reason: text, tool: nullable(text), url: nullable(text),
@@ -105,6 +105,7 @@ export function resultReviewReport(input, run, observations = [], root, task) {
     if (row.inspection === null) delete row.inspection;
   }
   for (const item of report.findings) {
+    if (item.paths === null) delete item.paths;
     if (item.approval === null) delete item.approval;
     if (item.reassesses === null) delete item.reassesses;
   }
