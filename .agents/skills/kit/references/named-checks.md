@@ -1,9 +1,5 @@
 # 项目配置的命名检查
 
-## 规划和修订
+规划时读取 `projectChecks.checks`。项目根目录的 `.codex/kit.json` 使用独立 argv，例如 `{"checks":[{"name":"单元测试","command":["npm","test"]}]}`。配置文件及上级目录须为普通文件和目录。修正 `projectChecks.error` 后重新核对评审票据。
 
-项目可在根目录的 `.codex/kit.json` 中声明命名检查。例如 `{"checks":[{"name":"单元测试","command":["npm","test"]}]}`。每项命令都用独立参数表示。项目有命名检查时，配置和上级目录使用快照能跟踪内容的普通文件及目录。规划或修订时从返回的 `projectChecks.checks` 取名称和原始参数，将它们纳入测试计划。配置错误可从 `status` 或 `doctor` 的 `projectChecks.error` 定位。修正配置后重新核对评审票据。
-
-## 成果评审
-
-项目配置了命名检查时，独立评审线程在获准的环境中按原参数从项目根目录逐项复跑，保留原有断言。将结果随独立评审报告的 `namedChecks` 数组提交。例如 `{"name":"单元测试","command":["npm","test"],"status":"passed","exitCode":0,"evidence":"执行了 18 项测试，全部通过"}`。失败填写 `failed` 和实际非零退出码；没有退出码时，填写 `blocked` 或 `skipped`、`exitCode:null` 和具体原因。分别标明作者自报、本轮命令记录和评审者独立复跑。缺少可信命令记录时，作者执行情况写为未证实。有冲突时列出双方退出码和证据，保留独立复跑结论。失败须解释对交付的影响，漏项或无法复核的检查使结论为 `incomplete`。相关命令由负责该阶段的会话执行，runner 只校验配置和记录。
+成果评审逐项核对作者报告、宿主原生记录与独立复跑。需要写入的检查由主会话用 `verify-check` 在隔离副本执行，详见 Kit 仓库 README。按原名和 argv 报告 `namedChecks`，例如 `{"name":"单元测试","command":["npm","test"],"status":"passed","exitCode":0,"evidence":"18 项通过"}`。失败填实际非零退出码。阻塞或跳过填 null 和具体原因。未观察到执行时标明未证实，证据冲突时列出双方结果。遗漏或无法复核的检查使评审为 incomplete。

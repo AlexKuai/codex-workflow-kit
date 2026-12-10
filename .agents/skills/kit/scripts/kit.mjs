@@ -203,6 +203,11 @@ async function main(action, args, views) {
   }
   if (action === 'plan') return { ...store.continuePlan(root, id, p.focus ?? p.requirement ?? '', p), projectChecks: projectChecksView(root) };
   let state = store.readTask(root, id);
+  if (action === 'verify-check') {
+    const { verifyCheck } = await import('./isolated-verification.mjs');
+    return withRunEvents(({ signal }) => verifyCheck(root, id, p, { signal }), () => null);
+  }
+  if (action === 'metrics') return (await import('./metrics.mjs')).taskMetrics(root, state);
   const update = (fn) => store.updateTask(root, id, fn);
   if (action === 'recover-lock') return store.recoverStateLock(root, id);
   const unanswered = state.questions.filter((q) => !q.answer && !q.closed);

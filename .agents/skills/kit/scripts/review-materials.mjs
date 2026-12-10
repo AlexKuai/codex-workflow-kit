@@ -22,8 +22,37 @@ export function publishReviewMaterials(dir, run, ticket, sections) {
 
 function loadMaterials({ file, sha256 }) {
   const data = readFileSync(file);
-  if (digest(data) !== sha256) throw Error('评审材料内容与运行指纹不符');
+  if (digest(data) !== sha256) throw Object.assign(Error('评审材料内容与运行指纹不符'), { code: 'FINGERPRINT' });
   return JSON.parse(data);
+}
+
+// The transport supplies a command executor with the review's native read-only
+// policy. Only the already-published task file can replace a missing layout.
+export async function preflightReviewMaterials(source, projectFile, execute) {
+  let file = source.file;
+  for (;;) {
+    let result;
+    try {
+      result = await execute([process.execPath, source.reader, file, source.sha256, '--probe']);
+    } catch (error) {
+      if (error.name === 'AbortError' || error.name === 'TimeoutError') throw error;
+      result = { stderr: error.code + ' ' + error.message };
+    }
+    if (result.exitCode === 0 && result.stdout?.trim() === source.sha256) return file;
+    const diagnostic = (result.stderr ?? '').slice(0, 4096);
+    const readerFailure = /^KIT_MATERIAL (open|read) (ENOENT|ENOTDIR)\r?$/mu.test(diagnostic);
+    const code = /\b(EPERM|EACCES|ENOENT|ENOTDIR|FINGERPRINT|MODULE_NOT_FOUND|EINVAL)\b/u.exec(diagnostic)?.[1];
+    const failedPath = /\b(open|realpath|lstat|stat)\s+'([^'\u0000-\u001f]{1,320})'/u.exec(diagnostic);
+    const operation = failedPath?.[1] ?? /\b(open|read|realpath|lstat|stat|spawn)\b/u.exec(diagnostic)?.[1] ?? '运行读取器';
+    if (projectFile && file !== projectFile && readerFailure && !/\b(EPERM|EACCES)\b/u.test(diagnostic)) {
+      file = projectFile;
+      continue;
+    }
+    const nativeError = /\bos error \d+\b/iu.exec(diagnostic)?.[0];
+    const detail = result.exitCode === 0 || code === 'FINGERPRINT' ? 'SHA-256 指纹不符' :
+      code ?? nativeError ?? (result.exitCode == null ? '沙箱命令未完成' : '退出状态 ' + result.exitCode);
+    throw Error('评审材料预检失败（' + operation + '，' + detail + '）：' + (failedPath?.[2] ?? file) + '。请核对只读路径或材料指纹后用 $kit-resume 恢复。');
+  }
 }
 
 export function verifyReviewMaterials(dir, run, ticket) {
@@ -55,10 +84,15 @@ export function readReviewMaterial(source, section, offset = 0, limit = 4096) {
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   const [file, sha256, section, offset, limit] = process.argv.slice(2);
   try {
-    console.log(JSON.stringify(readReviewMaterial({ file, sha256 }, section,
-      offset === undefined ? 0 : Number(offset), limit === undefined ? 4096 : Number(limit))));
+    if (section === '--probe') {
+      loadMaterials({ file, sha256 });
+      console.log(sha256);
+    } else {
+      console.log(JSON.stringify(readReviewMaterial({ file, sha256 }, section,
+        offset === undefined ? 0 : Number(offset), limit === undefined ? 4096 : Number(limit))));
+    }
   } catch (error) {
-    console.error(error.message);
+    console.error(section === '--probe' ? 'KIT_MATERIAL ' + (error.syscall ?? 'read') + ' ' + (error.code ?? 'EINVAL') : error.message);
     process.exitCode = 1;
   }
 }

@@ -44,6 +44,13 @@ function configuredTask(t) {
   return { root, id, inspect: async () => ({ models: [{ id: 'm', efforts: ['low'] }] }) };
 }
 
+test('a denied reviewer CLI launch gives the retry entry before creating a run', async t => {
+  const { root, id } = configuredTask(t);
+  const inspect = async () => { throw Object.assign(Error('spawn EPERM'), { code: 'EPERM', syscall: 'spawn' }); };
+  await assert.rejects(execute(root, id, 'review-plan', {}, { inspect }), /app-server.*spawn.*EPERM.*\$kit-review-plan/);
+  assert.equal(readTask(root, id).run, null);
+});
+
 test('a write records Kit changes even outside project snapshot scope; recap selects the archived child turn', async t => {
   const { root, id, inspect } = configuredTask(t);
   mkdirSync(join(root, '.codex'), { recursive: true });

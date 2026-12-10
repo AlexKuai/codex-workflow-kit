@@ -7,7 +7,7 @@ import { nativeCommand } from './transport.mjs';
 import { commandObservation } from './command-evidence.mjs';
 import { childGroup, watchChild } from './child-lifecycle.mjs';
 
-import { checkHostScope, hostRecord, journal, uuid7 } from './session-record.mjs';
+import { checkHostScope, hostRecord, journal, sameWorkspace, uuid7 } from './session-record.mjs';
 const samePath = (a, b) => typeof a === 'string' && typeof b === 'string' && path.isAbsolute(a) && path.relative(a, b) === '';
 const featureArgs = ['apps', 'plugins', 'browser_use', 'computer_use', 'hooks', 'skill_mcp_dependency_install',
   'multi_agent', 'multi_agent_v2'].flatMap(name => ['--disable', name]);
@@ -22,13 +22,20 @@ export function requireExecSettings(model, effort) {
 
 // Probes never run a model turn. MCP inventory can contain secrets. Discard
 // stderr and expose only the strictly validated server names to the stage.
-async function probe(command, cwd, args, signal) {
+async function probe(command, cwd, args, signal, material = false) {
   signal?.throwIfAborted();
   const child = spawn(command[0], [...command.slice(1), ...args], {
-    cwd, shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
+    cwd, shell: false, windowsHide: true, stdio: ['pipe', 'pipe', material ? 'pipe' : 'ignore'],
   });
   const processState = watchChild(child);
   const chunks = [];
+  const diagnostics = [];
+  let diagnosticBytes = 0;
+  child.stderr?.on('data', chunk => {
+    const remaining = Math.max(0, 4096 - diagnosticBytes);
+    if (remaining) diagnostics.push(chunk.subarray(0, remaining));
+    diagnosticBytes += chunk.length;
+  });
   let size = 0;
   child.stdout.on('data', chunk => {
     size += chunk.length;
@@ -43,6 +50,8 @@ async function probe(command, cwd, args, signal) {
   try {
     const result = await processState.ended;
     signal?.throwIfAborted();
+    if (material) return { exitCode: result.code, stdout: size <= 4096 ? Buffer.concat(chunks).toString('utf8') : '',
+      stderr: result.error?.code ?? Buffer.concat(diagnostics).toString('utf8') };
     if (result.error || result.code !== 0 || size > 4 * 1024 * 1024) throw Error('Codex exec 配置或 CLI 探测失败。');
     return Buffer.concat(chunks).toString('utf8').trim();
   } finally { clearTimeout(timer); signal?.removeEventListener('abort', stop); }
@@ -84,10 +93,14 @@ export async function runExec(options) {
   requireExecSettings(options.model, options.effort);
   const command = options.command ?? nativeCommand();
   const cwd = await realpath(options.cwd);
-  checkHostScope(await hostRecord(), cwd, options.writing);
+  const host = await hostRecord();
+  checkHostScope(host, cwd, options.writing);
+  if (options.preflightReview && !sameWorkspace(host.context.cwd, cwd)) throw Error('评审材料预检无法核实活跃主会话的项目目录。请用 $kit-resume 恢复。');
   const signals = [options.signal, options.timeoutMs === undefined ? undefined : AbortSignal.timeout(options.timeoutMs)].filter(Boolean);
   const signal = AbortSignal.any(signals);
   const mcpArgs = await isolatedMcpArgs(command, cwd, signal);
+  const prompt = options.preflightReview ? await options.preflightReview(argv => probe(command, cwd,
+    ['sandbox', '--cd', cwd, '--permission-profile', ':read-only', '--include-managed-config', '--', ...argv], signal, true), cwd) : options.prompt;
   const temp = await mkdtemp(path.join(os.tmpdir(), 'codex-kit-exec-'));
   const schema = path.join(temp, 'schema.json'), receipt = path.join(temp, 'final.txt');
   try {
@@ -159,7 +172,7 @@ export async function runExec(options) {
     try {
       signal.throwIfAborted();
       options.onTurnSending?.();
-      child.stdin.end(options.prompt, 'utf8');
+      child.stdin.end(prompt, 'utf8');
       const exit = await life.ended;
       await events;
       if (failure) throw failure;

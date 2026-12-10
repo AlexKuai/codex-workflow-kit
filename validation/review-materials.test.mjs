@@ -3,11 +3,12 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { execute } from '../.agents/skills/kit/scripts/runner.mjs';
 import { createTask, savePlan, updateTask } from '../.agents/skills/kit/scripts/store.mjs';
 import { finishHostWrite, startHostWrite } from '../.agents/skills/kit/scripts/host-write.mjs';
-import { publishReviewMaterials, readReviewMaterial, verifyReviewMaterials } from '../.agents/skills/kit/scripts/review-materials.mjs';
+import { preflightReviewMaterials, publishReviewMaterials, readReviewMaterial, verifyReviewMaterials } from '../.agents/skills/kit/scripts/review-materials.mjs';
 import { reviewIndex, reviewText } from './fixtures/review-input.mjs';
 
 function directory(t) {
@@ -103,4 +104,36 @@ test('indexed plan and repeat-fix result prompts stay bounded with 720 plan line
   assert.deepEqual(JSON.parse(reviewText(result, 'coverage.files')).map(row => row.path).sort(), files);
   assert.match(reviewText(prompts[1], 'delivery.markdown'), /revision 0/);
   assert.notEqual(reviewIndex(result).binding.ticket, reviewIndex(prompts[1]).binding.ticket);
+});
+
+test('independent reader checks the actual bytes and retries only a missing layout', async t => {
+  const root = directory(t);
+  const run = { id: '材料 有空格', planVersion: 1, beforeHash: 'workspace' };
+  const descriptor = publishReviewMaterials(root, run, { taskId: 'task' }, { plan: '不输出正文' });
+  const projectFile = join(root, descriptor.file);
+  const source = { ...descriptor, file: join(root, '旧目录', descriptor.file),
+    reader: fileURLToPath(new URL('../.agents/skills/kit/scripts/review-materials.mjs', import.meta.url)) };
+  const paths = [];
+  const probe = argv => {
+    paths.push(argv[2]);
+    const { status: exitCode, stdout, stderr } = spawnSync(argv[0], argv.slice(1), { encoding: 'utf8' });
+    assert.doesNotMatch(stdout + stderr, /不输出正文/);
+    return { exitCode, stdout, stderr };
+  };
+  assert.equal(await preflightReviewMaterials(source, projectFile, probe), projectFile);
+  assert.deepEqual(paths, [source.file, projectFile]);
+  for (const code of ['EPERM', 'EACCES']) {
+    let count = 0;
+    await assert.rejects(preflightReviewMaterials(source, projectFile, () => {
+      count++;
+      return { exitCode: 1, stderr: 'open ' + code, stdout: '' };
+    }), new RegExp(code + '.*kit\\-resume'));
+    assert.equal(count, 1);
+  }
+  writeFileSync(projectFile, '{}');
+  await assert.rejects(preflightReviewMaterials(source, projectFile, probe), /SHA-256.*kit-resume/);
+  assert.equal(paths.length, 4);
+  await assert.rejects(preflightReviewMaterials(source, projectFile, () => {
+    throw Error("EPERM: operation not permitted, lstat 'C:\\Users\\Test User'");
+  }), /lstat.*EPERM.*Test User.*kit-resume/);
 });
