@@ -2,6 +2,36 @@ import { commandEvidence, sameCommandWorkspace, verifyCheckObservations } from '
 
 export const requirementCheck = '原始需求逐项核对';
 
+function excerpt(value) {
+  return value.length > 400 ? value.slice(0, 200) + '…' + value.slice(-200) : value;
+}
+
+// Use the same bounded evidence in saved reports, compact receipts and stage recovery.
+export function verificationOutcome(receipt) {
+  const { name, status, receiptHash, exitCode, authorization } = receipt;
+  const outcome = { name, status, receiptHash, exitCode };
+  if (authorization !== undefined) outcome.authorization = authorization;
+  if (receipt.reason) outcome.reason = receipt.reason;
+  else if (status === 'failed' && receipt.steps?.length) {
+    const step = receipt.steps.at(-1);
+    const prefix = '第 ' + receipt.steps.length + ' 步 ' + excerpt(JSON.stringify(step.command)) + ' ';
+    if (step.exitCode === 0 && step.expectedMatched === false) {
+      outcome.reason = prefix + '输出不符，预期 ' + excerpt(JSON.stringify(receipt.expectedOutput[receipt.steps.length - 1])) +
+        '，实际 ' + excerpt(JSON.stringify(step.stdout));
+    } else {
+      const output = step.stderr?.trim() || step.stdout?.trim();
+      outcome.reason = prefix + '退出码 ' + step.exitCode + (output ? '，' + excerpt(output) : '，无输出');
+    }
+  }
+  if (authorization === null && status === 'blocked') {
+    if (receipt.source === 'verification-request' && receipt.commands?.length) {
+      const spec = receipt.commands.length === 1 ? { name, command: receipt.commands[0] } : { name, commands: receipt.commands };
+      outcome.authorizationLine = 'kit-verify ' + JSON.stringify(spec);
+    } else if (receipt.authorizationLine) outcome.authorizationLine = receipt.authorizationLine;
+  }
+  return outcome;
+}
+
 const engineeringDimensions = [
   '模块与接口', '方案与取舍', '架构一致性', '数据与状态', '可维护性', '可扩展性', '兼容与迁移',
   '安全', '稳定性', '可观测性', '性能与容量', '测试计划', '发布、风险与回滚',
@@ -81,10 +111,10 @@ export function resultReviewReport(input, run, observations = [], root, task) {
   }
   delete report.verificationOutcomes;
   if (run.verificationOutcomes?.length) {
-    report.verificationOutcomes = structuredClone(run.verificationOutcomes);
-    for (const result of run.verificationOutcomes) {
+    report.verificationOutcomes = run.verificationOutcomes.map(verificationOutcome);
+    for (const result of report.verificationOutcomes) {
       report.checks.push({ description: '副本验证 · ' + result.name, status: result.status,
-        evidence: 'receipt ' + result.receiptHash + '，退出码 ' + (result.exitCode ?? '未知') });
+        evidence: [result.reason, 'receipt ' + result.receiptHash, '退出码 ' + (result.exitCode ?? '未取得')].filter(Boolean).join('，') });
     }
     if (run.verificationOutcomes.some(row => row.status === 'blocked')) report.status = 'incomplete';
     else if (report.status === 'passed' && run.verificationOutcomes.some(row => row.status === 'failed')) report.status = 'changes-requested';

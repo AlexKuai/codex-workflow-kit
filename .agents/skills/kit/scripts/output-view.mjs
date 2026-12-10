@@ -1,5 +1,6 @@
 import { childExecution, readDraftBody, runView } from './store.mjs';
 import { promptDecisions } from './questions.mjs';
+import { verificationOutcome } from './result-review.mjs';
 
 const guidanceFields = ['nextStep', 'nextCommand', 'nextActions', 'nextMessage'];
 
@@ -41,7 +42,7 @@ function draftReceipt(draft) {
     ...(draft.phase === 'review' && { executor: draft.ticket?.hostThreadId ? 'host' : undefined,
       skippedPlanReview: draft.skippedPlanReview, planArtifact: draft.plan?.artifact, planVersion: draft.ticket?.version,
       detail: { section: 'review-files', token: draft.ticket?.token },
-      verificationOutcomes: draft.verificationOutcomes?.map(row => fields(row, ['name','status','exitCode','reason','receiptHash'])) }) };
+      deliveryOutcome: draft.delivery?.outcome, verificationOutcomes: draft.verificationOutcomes?.map(verificationOutcome) }) };
 }
 
 function planReceipt(plan) {
@@ -69,7 +70,8 @@ function reportReceipt(report) {
     ...(report.freshReviewRunId && { focus: report.focus ?? '' }),
     changedFiles: report.changedFiles?.slice(0, 10), changedFileCount: report.changedFiles?.length,
     kitFilesChanged: report.kitFilesChanged?.slice(0, 10) ?? report.kitFilesChanged, kitFilesChangedCount: report.kitFilesChanged?.length,
-    conclusion: preview(report.markdown),
+    conclusion: preview(report.markdown), deliveryOutcome: report.deliveryOutcome,
+    verificationOutcomes: report.verificationOutcomes?.map(verificationOutcome),
     openFindings, openFindingCount: open?.length,
     ...(open?.length && { findingsTruncated: open.length > openFindings.length || openFindings.some(f => f.truncated),
       findingDetail: { section: report.kind === 'plan' ? 'plan-findings' : 'result-findings', token: report.token } }),
@@ -146,7 +148,7 @@ export function compactOutput(action, value) {
     case 'implement':
     case 'fix': return value.hostExecution && value.plan ? hostWriteReceipt(value) : reportReceipt(value);
     case 'review-notes': return fields(value, ['revision', 'ticket']);
-    case 'verify-check': return { ...fields(value, ['taskId', 'deliveryId', 'name', 'status', 'reason', 'exitCode', 'receiptHash', 'reused']),
+    case 'verify-check': return { ...fields(value, ['taskId', 'deliveryId', 'reused']), ...verificationOutcome(value),
       stepCount: value.steps?.length, detail: { section: 'verification', receiptHash: value.receiptHash } };
     case 'poll': return { ...value, run: runReceipt(value.run) };
     case 'reconcile': return recoveryReceipt(value);

@@ -221,6 +221,16 @@ test('incomplete, changed artifacts and failed scans retain distinct planning ro
   assert.equal(store.gate(p.root, p.id, 'fix').ok, false);
 });
 
+test('a completed delivery identifies the copy evidence still blocking its review', t => {
+  const p = fixture(t);
+  p.deliver({ edit: () => p.write('app.txt', 'Hello') });
+  const review = p.review({ status: 'incomplete', verificationOutcomes: [
+    { name: '库存回放', receiptHash: 'pending', status: 'blocked', exitCode: null },
+  ] });
+  assert.equal(review.deliveryOutcome, 'completed');
+  assert.match(verifiedSummary(p).nextMessage, /交付已完成.*成果评审.*库存回放/u);
+});
+
 test('read files awaiting classification or engineering checks resume review even with a confirmed defect', t => {
   const p = fixture(t);
   p.deliver({ edit: () => p.write('app.txt', 'Hello') });

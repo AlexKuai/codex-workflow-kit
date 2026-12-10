@@ -14,6 +14,6 @@
 ## 保存结论
 
 - 用 `review-notes` 传本轮 `ticket`、`notesRevision`（首次为 0）和 `markdown` 保存进度。`resume` 恢复原票据及笔记。结论用 `save-review` 传完整 `ticket`、`status`、`markdown`、`coverage`、`checks`、`browser`、`namedChecks`、`changeAssessment`、`findings`。回执丢失且报告已暂存时，可用原票据重试。只有正式报告的发现可交给修复线程。
-- 受阻、抽查、限定范围、待审文件或 `coverage.issues` 有缺口时保存 `incomplete`，列出已读数量、剩余路径和已确认缺陷。下次 `$kit-review-result` 接续。完整评审按实际结论记 `passed` 或 `changes-requested`。
+- 受阻、抽查、限定范围、待审文件或 `coverage.issues` 有缺口时保存 `incomplete`，列出已读数量、剩余路径和已确认缺陷。分别报告交付结果与评审结论，按名称说明缺哪项副本证据及原因。下次 `$kit-review-result` 接续。完整评审记 `passed` 或 `changes-requested`。
 - 发现填 id、kind、severity、blocking、description 和 evidence。kind 为 defect、environment、test 或 suggestion，severity 为 low、medium、high 或 critical。使用唯一编号 R1、R2 等。阻塞项写原要求、失败证据和关闭条件，建议标非阻塞。代码缺陷在 evidence 写 `文件:行号`，在 description 写影响和修改建议。删除或运行时问题可用旧位置、符号或复现步骤。用户明确批准范围内建议时，加 `approval:{inScope:true,userRequest:"批准原话",deliverableId:"D1",scopeEvidence:"对应的范围依据"}`。越界需求转入规划。
 - 复测沿用旧编号，已关闭的缺陷用 checks 行 `description:"复核 R1",status:"passed"` 记录实际证据。仍存在的列入 findings，新发现给新编号。改变原判断时写 `reassesses:"R1"` 和依据。向用户展示保存结果、报告位置和下一步。

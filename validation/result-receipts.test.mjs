@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { resultReviewReport, resultReviewSchema } from '../.agents/skills/kit/scripts/result-review.mjs';
+import { compactOutput } from '../.agents/skills/kit/scripts/output-view.mjs';
 
 const environment = { id: 'E1', kind: 'environment', severity: 'high', blocking: true,
   description: 'The test service did not start.', evidence: 'Log entry E1: address already in use.' };
@@ -73,4 +74,35 @@ test('the independent conclusion respects bound execution and assertion outcomes
     assert.equal(result.checks.at(-1).status, status);
   }
   assert.equal(resultReviewReport(child, run).verificationOutcomes, undefined);
+});
+
+test('open and saved reviews identify the missing copy evidence and preserve the actual failure', () => {
+  const commands = [['node', 'seed.mjs'], ['node', 'replay.mjs', 'two words']];
+  const pending = { source: 'verification-request', name: 'replay', status: 'blocked', receiptHash: 'pending',
+    exitCode: null, reason: '缺少匹配的命令证据。', commands, authorization: null };
+  const failed = { source: 'isolated-verifier', name: 'suite', status: 'failed', receiptHash: 'failed',
+    exitCode: 7, authorization: 'delivery-journal', steps: [
+      { command: commands[0], exitCode: 0 }, { command: commands[1], exitCode: 7, stdout: '', stderr: 'missing fixture' },
+    ] };
+  const mismatch = { ...failed, name: 'assert', exitCode: 0, expectedOutput: ['expected'], steps: [
+    { command: commands[0], exitCode: 0, expectedMatched: false, stdout: 'actual', stderr: '' },
+  ] };
+  const blocked = { ...failed, name: 'sandbox', status: 'blocked', exitCode: null, steps: [],
+    reason: 'Cannot start isolated process: EPERM' };
+  const verificationOutcomes = [pending, failed, mismatch, blocked];
+  const draft = compactOutput('review-result', { phase: 'review', delivery: { outcome: 'completed' }, verificationOutcomes });
+  const checked = resultReviewReport(report, { ...run, verificationOutcomes });
+  const saved = compactOutput('save-review', { ...checked, deliveryOutcome: 'completed' });
+  for (const receipt of [draft, saved]) {
+    assert.equal(receipt.deliveryOutcome, 'completed');
+    const [request, error, assertion, sandbox] = receipt.verificationOutcomes;
+    assert.deepEqual(JSON.parse(request.authorizationLine.slice('kit-verify '.length)), { name: 'replay', commands });
+    assert.ok(request.authorizationLine.startsWith('kit-verify '));
+    assert.match(error.reason, /第 2 步.*missing fixture/s);
+    assert.match(assertion.reason, /预期.*expected.*实际.*actual/s);
+    assert.match(sandbox.reason, /EPERM/);
+    for (const row of [error, assertion, sandbox]) assert.equal(row.authorizationLine, undefined);
+  }
+  assert.match(checked.checks.find(check => check.description.endsWith('suite')).evidence, /missing fixture/);
+  assert.match(compactOutput('verify-check', failed).reason, /missing fixture/);
 });

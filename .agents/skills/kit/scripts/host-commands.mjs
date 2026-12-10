@@ -139,6 +139,42 @@ export function deliveryRanCommands(root, run, commands) {
   finally { if (fd !== undefined) closeSync(fd); }
 }
 
+// Each request needs a complete sequence from this one writer turn. Keep only
+// progress and native IDs in memory; unrelated argv and output stay in the journal.
+export function childJournalCommands(root, run, requests) {
+  if (!requests.length || !['implement', 'fix'].includes(run?.action) || run.executor === 'host' ||
+      run.threadId === run.hostThreadId || typeof run.turnId !== 'string' || !run.turnId) return [];
+  let fd;
+  try {
+    const file = sessionFile(run.threadId, true);
+    if (!file) return [];
+    fd = openSync(file, 'r');
+    const entries = records(fd, 0, fstatSync(fd).size);
+    const first = entries.next().value;
+    if (first?.type !== 'session_meta' || first.payload?.id !== run.threadId ||
+        !sameCommandWorkspace(first.payload.cwd, root)) return [];
+    const seen = new Set();
+    const progress = requests.map(({ commands }) => ({ commands, next: 0 }));
+    for (const { type, payload } of entries) {
+      if (type === 'session_meta') return [];
+      const item = payload?.item;
+      if (type !== 'event_msg' || payload?.type !== 'item_completed' || payload.thread_id !== run.threadId ||
+          payload.turn_id !== run.turnId || item?.type !== 'CommandExecution' || !sameCommandWorkspace(item.cwd, root) ||
+          typeof item.id !== 'string' || !item.id || seen.has(item.id) ||
+          !['completed', 'failed'].includes(item.status) || !Number.isSafeInteger(item.exit_code) ||
+          !Array.isArray(item.command) || !item.command.length || !item.command.every(arg => typeof arg === 'string')) continue;
+      seen.add(item.id);
+      for (const request of progress) {
+        if (request.next < request.commands.length && matchesCommand({ argv: item.command }, request.commands[request.next])) {
+          request.next++;
+        }
+      }
+    }
+    return progress.filter(({ commands, next }) => next > 0 && next === commands.length).map(({ commands }) => commands);
+  } catch { return []; }
+  finally { if (fd !== undefined) closeSync(fd); }
+}
+
 export function userAuthorizedVerification(root, host, spec) {
   let fd;
   try {

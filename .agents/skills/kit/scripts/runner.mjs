@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { beginReview, childExecution, gate, planInputHash, planReviewDelta, readSnapshot, readTask, tryRecoverArchivedPlanReview, runView, saveReview, snapshot, taskDir, Unchanged, updateTask, verifiedChild } from './store.mjs';
 import { prepareTaskSnapshot } from './snapshot-backup.mjs';
+import { childJournalCommands } from './host-commands.mjs';
 import { installedFiles, installationChanges } from './package-files.mjs';
 import { rulesDigest } from './snapshot.mjs';
 import { inspectCodex, readChildTurn, runCodex } from './transport.mjs';
@@ -13,7 +14,7 @@ import { projectTransport } from './project-config.mjs';
 import { commandEvidence, matchesCommand, sameCommandWorkspace, verifyCheckObservations } from './command-evidence.mjs';
 import { completeReport, declaredVerificationRequests, deliveryWithChecks, writerSchema } from './delivery-report.mjs';
 import { observedPaths } from './coverage.mjs';
-import { interruptedResultReport, requirementCheck, resultReviewReport, resultReviewSchema } from './result-review.mjs';
+import { interruptedResultReport, requirementCheck, resultReviewReport, resultReviewSchema, verificationOutcome } from './result-review.mjs';
 import { materialBinding, preflightReviewMaterials, publishReviewMaterials, verifyReviewMaterials } from './review-materials.mjs';
 import { projectChecksView } from './named-checks.mjs';
 import { verificationReceipts } from './isolated-verification.mjs';
@@ -120,7 +121,7 @@ function stagePayload(action, state, options) {
   }
   if (action === 'review-result') {
     const { abandonedReview, ...delivery } = state.delivery;
-    const receipts = verificationReceipts(state, options.ticket?.hash, options.projectChecks?.checks ?? []);
+    const receipts = verificationReceipts(state, options.ticket?.hash, options.projectChecks?.checks ?? [], options.root);
     if (receipts.length) payload.verifiedChecks = receipts;
     Object.assign(payload, { delivery, skippedPlanReview: state.run.skippedPlanReview, ticket: options.ticket, coverage: state.draft.coverage,
       previousFindings: state.resultReview?.findings, taskDirectory: options.taskDirectory,
@@ -309,27 +310,34 @@ function completeWriterReport(report, state) {
   completeReport(report, state);
 }
 
-function writerCommandEvidence(root, run, report) {
-  if (!run.observedItems) return {};
+function writerCommandEvidence(root, run, report, receiptSource) {
+  const items = run.observedItems ?? [];
   const checks = run.projectChecks ?? [];
-  const completed = run.observedItems.filter(item => item.type === 'command' && sameCommandWorkspace(item.cwd, root) &&
+  const completed = items.filter(item => item.type === 'command' && sameCommandWorkspace(item.cwd, root) &&
     ['completed', 'failed'].includes(item.status) && Number.isSafeInteger(item.exitCode));
   const commands = new Set(completed);
-  const observed = commandEvidence(run.observedItems.map(item => item.type === 'command' ? {
+  const observed = commandEvidence(items.map(item => item.type === 'command' ? {
     ...item, checkNames: commands.has(item) ? checks.filter(check => matchesCommand(item, check.command)).map(c => c.name) : [],
   } : item), checks);
   observed.summary.source = 'child-turn';
   observed.summary.checks = verifyCheckObservations(observed.summary, report?.namedChecks)
     .map((row, index) => ({ ...row, command: checks[index].command }));
-  const verifiedRequestCommands = (report?.verificationRequests ?? []).filter(request => {
+  const verifiedRequestCommands = [];
+  const unmatched = [];
+  for (const request of report?.verificationRequests ?? []) {
     let start = 0;
-    return request.commands.every(argv => {
+    const matched = request.commands.every(argv => {
       const index = completed.findIndex((item, i) => i >= start && matchesCommand(item, argv));
       start = index + 1;
       return index >= 0;
     });
-  }).map(request => request.commands);
-  return { observed, verifiedRequestCommands };
+    if (matched) verifiedRequestCommands.push(request.commands);
+    else unmatched.push(request);
+  }
+  if (unmatched.length && verifiedChild(run) && ['child-response', 'child-history', 'saved-response'].includes(receiptSource)) {
+    verifiedRequestCommands.push(...childJournalCommands(root, run, unmatched));
+  }
+  return { observed: run.observedItems ? observed : undefined, verifiedRequestCommands };
 }
 
 function deliveryRecord(root, id, run, contract, parsed, error, receiptSource, before = baseline(root, id, run), after = prepareTaskSnapshot(root, id).publish()) {
@@ -348,7 +356,7 @@ function deliveryRecord(root, id, run, contract, parsed, error, receiptSource, b
   } else if (contract && contract.kind !== 'investigate' && !changesDetected) {
     contractWarnings.push('修改任务执行前后的项目快照相同。请独立核对交付项是否已满足，并记录无需修改或尚未交付的证据。');
   }
-  const { observed, verifiedRequestCommands } = writerCommandEvidence(root, run, parsed);
+  const { observed, verifiedRequestCommands } = writerCommandEvidence(root, run, parsed, receiptSource);
   const conflicts = observed?.summary.checks.filter(check => check.verification === 'conflict') ?? [];
   if (parsed && conflicts.length) {
     const reason = '作者报告与子线程命令记录不一致：' + conflicts.map(check => check.name).join('、');
@@ -829,8 +837,7 @@ async function launchStage(root, id, action, options, deps, retry) {
         projectChecks: hasChecks || configured.error ? configured : undefined });
       if (action === 'review-plan') s.run.planReviewMode = ticket.reviewScope === 'partial' ? 'partial' : sections.planDelta ? 'incremental' : 'full';
       if (sections.verifiedChecks?.length) {
-        s.run.verificationOutcomes = sections.verifiedChecks.map(({ name, receiptHash, status, exitCode }) =>
-          ({ name, receiptHash, status, exitCode }));
+        s.run.verificationOutcomes = sections.verifiedChecks.map(verificationOutcome);
       }
       s.run.reviewMaterials = publishReviewMaterials(dir, s.run, ticket, sections);
       reviewPromptInput = reviewInput(dir, s.run, ticket, sections);

@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import { reviewText } from './fixtures/review-input.mjs';
 import { textReview } from './fixtures/reviewer.mjs';
+import { fixtureHost } from './fixtures/host-record.mjs';
+import { observeHost } from './fixtures/host-observations.mjs';
 import { test } from 'node:test';
 import { askHost, answerQuestions } from '../.agents/skills/kit/scripts/questions.mjs';
 import { compactOutput } from '../.agents/skills/kit/scripts/output-view.mjs';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { pathToFileURL } from 'node:url';
 import { execute, requireSupportedEffort, reconcile, resumeWrite, recapRun } from '../.agents/skills/kit/scripts/runner.mjs';
 import {
   createTask, continuePlan, beginRevision, cancelPlanDraft, gate, useTask, activeTask,
@@ -311,6 +314,46 @@ const noteReport = {
   deliverables: [{ id: 'D1', status: 'completed', evidence: 'note.txt' }],
   verification: [{ description: 'read note', status: 'passed', evidence: 'note.txt' }],
 };
+
+for (const interrupted of [false, true]) test('writer archive attributes native argv when App Server serializes PowerShell, interrupted=' + interrupted, async t => {
+  const { root, id, inspect } = configuredTask(t);
+  const home = mkdtempSync(join(tmpdir(), 'kit-writer-home-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const previous = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = home;
+  t.after(() => { if (previous === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = previous; });
+  const writer = fixtureHost(home, root);
+  const argv = ['C:/Program Files/Python/python.exe', '-m', 'zipfile', '-t', '库存 报告.pptx'];
+  const shell = 'C:\\Program Files\\PowerShell\\7\\pwsh.exe';
+  const script = '& "C:/Program Files/Python/python.exe" -m zipfile -t "库存 报告.pptx"';
+  const cwd = pathToFileURL(root).href;
+  const command = { id: 'inspect-package', type: 'command', cwd, status: 'completed', exitCode: 0,
+    command: '"' + shell + '" -Command ' + script };
+  const report = { ...noteReport, verificationRequests: [
+    { name: '检查包', command: argv },
+    { name: '检查其他包', command: [...argv.slice(0, -1), '其他.pptx'] },
+  ] };
+  const running = execute(root, id, 'implement', { skipReview: true }, { inspect, transport: async options => {
+    await options.onThread(writer.id, { model: 'm', effort: 'low' });
+    options.onTurnSending();
+    options.onTurnAcknowledged(writer.context.turn_id);
+    writeFileSync(join(root, 'note.txt'), 'Text');
+    observeHost(writer, { id: command.id, argv: [shell, '-Command', script], cwd, exitCode: 0 });
+    options.onObservation(command);
+    if (interrupted) throw Error('final response lost');
+    return { threadId: writer.id, model: 'm', effort: 'low', text: JSON.stringify(report) };
+  } });
+  let delivery;
+  if (interrupted) {
+    await assert.rejects(running, /final response lost/);
+    ({ delivery } = await reconcile(root, id, { readTurn: async () => ({ turnId: writer.context.turn_id, status: 'completed',
+      text: JSON.stringify(report), observations: [command] }) }));
+  } else delivery = await running;
+  const archived = readTask(root, id).runs.at(-1);
+  assert.equal(archived.receiptSource, interrupted ? 'child-history' : 'child-response');
+  assert.deepEqual(delivery.verifiedRequestCommands, [[argv]]);
+  assert.deepEqual(archived.delivery.verifiedRequestCommands, [[argv]]);
+});
 
 for (const interrupted of [false, true]) test('observed command failures survive through the review entry, interrupted=' + interrupted, async t => {
   const { root, id, inspect } = configuredTask(t);
