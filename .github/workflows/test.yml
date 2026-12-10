@@ -17,7 +17,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        os:
+          - windows-latest
+          - ubuntu-latest
+          # Keep Apple Silicon coverage on main and use the Intel pool for PRs.
+          - ${{ github.event_name == 'pull_request' && 'macos-15-intel' || 'macos-latest' }}
         node: ['20', '22']
     steps:
       - uses: actions/checkout@v4
