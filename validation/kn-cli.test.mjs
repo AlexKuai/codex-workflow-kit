@@ -30,6 +30,34 @@ function fixture(t) {
   return {root,call};
 }
 
+test('copied skills include the root MIT license and reject missing or different notices', t => {
+  const { root } = fixture(t);
+  const installed = path.join(root, '.agents', 'skills');
+  const license = path.join(installed, 'kn', 'LICENSE');
+  const original = fs.readFileSync(new URL('../LICENSE', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+  assert.deepEqual(fs.readdirSync(installed).sort(), ['kn', 'kn-fix', 'kn-implement', 'kn-plan', 'kn-review']);
+  assert.equal(fs.readFileSync(license, 'utf8').replace(/\r\n/g, '\n'), original);
+
+  // Exercise the distribution checker in the fixture, including its regeneration path.
+  fs.mkdirSync(path.join(root, 'validation'));
+  const checker = path.join(root, 'validation', 'manifest.mjs');
+  fs.copyFileSync(new URL('./manifest.mjs', import.meta.url), checker);
+  fs.writeFileSync(path.join(root, 'LICENSE'), original);
+  const run = (...args) => spawnSync(process.execPath, [checker, ...args], { cwd: root, encoding: 'utf8' });
+  fs.writeFileSync(license, original.replace(/\n/g, '\r\n'));
+  const valid = run();
+  assert.equal(valid.status, 0, valid.stderr);
+
+  fs.unlinkSync(license);
+  const missing = run('--write');
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /缺少 kn\/LICENSE/);
+  fs.writeFileSync(license, original.replace('AlexKuai', 'Someone else'));
+  const different = run('--write');
+  assert.equal(different.status, 1);
+  assert.match(different.stderr, /kn\/LICENSE 与仓库根目录 LICENSE 内容不一致/);
+});
+
 test('copied skills keep explicit stages, recover raw Markdown and route code fixes',t=>{
   const {root,call}=fixture(t);
   const p=call('plan',{slug:'sort-names',requirement:'Sort user names.'});

@@ -6,7 +6,7 @@ KN 把需求到代码交付分成两个由你手动推进的循环。主会话�
 
 ## 开始使用
 
-1. 将本仓库 `.agents/skills/` 中的 `kn`、`kn-plan`、`kn-review`、`kn-implement` 和 `kn-fix` 五个目录一并复制到目标项目的 `.agents/skills/`。保留各目录的相对位置。
+1. 将本仓库 `.agents/skills/` 中的 `kn`、`kn-plan`、`kn-review`、`kn-implement` 和 `kn-fix` 五个目录一并复制到目标项目的 `.agents/skills/`。保留各目录的相对位置。MIT 许可证随 [kn/LICENSE](.agents/skills/kn/LICENSE) 一起复制。
 2. 在目标项目根目录，以可写的 Codex Default 模式开启会话。使用 Node.js 20 或更高版本；Codex 需要能派发原生子 Agent。涉及用户可观察的网页行为时，在 Codex 中配置 Playwright MCP。
 3. 输入 `$kn-plan 为订单列表增加状态筛选，刷新后保留当前筛选条件`。KN 创建任务并生成计划。每次停止会给出结论、依据和下一步。
 

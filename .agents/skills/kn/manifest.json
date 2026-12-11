@@ -7,6 +7,7 @@
     "kn-review"
   ],
   "files": {
+    "kn/LICENSE": "28436626659250987e9654d4a9a9c1b47beb357392fe7975e973cf1b05eef855",
     "kn/SKILL.md": "6f660d249f1ed618f7a5597c30871996b0e416d6fafc1e24e4d49f262efe1784",
     "kn/agents/openai.yaml": "5ff0eefdb2b46cfc6e3a12b4ecdd0aa00038b3b23caca3367eed7b2e06a7ef61",
     "kn/references/browser.md": "2f3846c9e1e2572412e4eb03e1457936ed361921599ff0dde043a5e0d0de2fb3",
