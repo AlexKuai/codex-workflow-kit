@@ -4,9 +4,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const cases = new Map([
-  ['lock-wait', ['lock-wait.test.mjs', 'a waiting editor observes the preceding process commit and acquires its released lock']],
-  ['writer-race', ['store.test.mjs', 'simultaneous claims from separate processes admit exactly one workspace writer']],
-  ['launch-drift', ['launch-snapshot.test.mjs', 'workspace changes between the baseline and final claim block dispatch']],
+  ['concurrent-saves', ['kn-project.test.mjs', 'concurrent saves never overwrite another session']],
+  ['writer-recovery', ['kn-cli.test.mjs', 'binding and interrupted writer takeover require the observed workspace and ticket']],
 ]);
 
 const [scenario = 'all', count = '20', ...extra] = process.argv.slice(2);

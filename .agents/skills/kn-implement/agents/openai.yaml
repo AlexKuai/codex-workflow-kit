@@ -1,0 +1,6 @@
+interface:
+  display_name: "KN 实现计划"
+  short_description: "根据当前版本计划修改项目代码，并记录实际运行的验证结果"
+  default_prompt: "用 $kn-implement 实现当前计划。"
+policy:
+  allow_implicit_invocation: false

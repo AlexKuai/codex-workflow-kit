@@ -1,0 +1,6 @@
+interface:
+  display_name: "KN 独立评审"
+  short_description: "独立评审当前计划或代码交付，核验文件、行为和浏览器场景"
+  default_prompt: "用 $kn-review 独立评审当前版本。"
+policy:
+  allow_implicit_invocation: false

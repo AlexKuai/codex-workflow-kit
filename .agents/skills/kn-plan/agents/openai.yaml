@@ -1,0 +1,6 @@
+interface:
+  display_name: "KN 代码计划"
+  short_description: "从原始需求建立项目代码计划，保留决定并按独立评审修订"
+  default_prompt: "用 $kn-plan 为我的代码需求制订计划。"
+policy:
+  allow_implicit_invocation: false
